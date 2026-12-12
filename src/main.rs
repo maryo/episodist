@@ -76,12 +76,6 @@ enum Command {
     Formats,
     /// Give the files of the last renaming their names back
     Undo,
-    /// The window; not listed: `episodist <files or folders>` opens it (as the context menu does)
-    #[command(hide = true)]
-    Gui {
-        /// Episode files, subtitle files or folders (none: an empty window to drop them on)
-        paths: Vec<PathBuf>,
-    },
 }
 
 #[cfg(windows)]
@@ -99,9 +93,21 @@ fn started_outside_terminal() -> bool {
     unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) == 1 }
 }
 
-#[cfg(not(windows))]
-fn started_outside_terminal() -> bool {
-    false
+
+/// Whether to open the window, and with what: no arguments from Explorer, or only files and
+/// folders (optionally after `--config <file>`). Anything else is the command line.
+#[cfg(windows)]
+fn window_args(args: &[std::ffi::OsString]) -> Option<(Option<PathBuf>, Vec<PathBuf>)> {
+    let mut rest = &args[1.min(args.len())..];
+    let mut config = None;
+    if rest.first().is_some_and(|a| a == "--config") && rest.len() >= 2 {
+        config = Some(PathBuf::from(&rest[1]));
+        rest = &rest[2..];
+    }
+    if rest.is_empty() {
+        return (args.len() == 1 && started_outside_terminal()).then_some((config, Vec::new()));
+    }
+    rest.iter().all(|a| Path::new(a).exists()).then(|| (config, rest.iter().map(PathBuf::from).collect()))
 }
 
 fn main() -> ExitCode {
@@ -114,11 +120,20 @@ fn main() -> ExitCode {
     // From a terminal it stays a command line tool and shows its help.
     // Files or folders without a command (the context menu, a folder dropped on the program's
     // icon): the window with them.
-    let mut args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    if args.len() == 1 && started_outside_terminal() {
-        args.push("gui".into());
-    } else if cfg!(windows) && args.len() > 1 && args[1..].iter().all(|a| std::path::Path::new(a).exists()) {
-        args.insert(1, "gui".into());
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    #[cfg(windows)]
+    if let Some((config, paths)) = window_args(&args) {
+        let Some(config_path) = config.or_else(Config::default_path) else {
+            eprintln!("error: cannot find the config folder; use --config");
+            return ExitCode::FAILURE;
+        };
+        return match gui::run(paths, config_path) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e:#}");
+                ExitCode::FAILURE
+            }
+        };
     }
     match run(Cli::parse_from(args)) {
         Ok(code) => code,
@@ -137,18 +152,6 @@ fn run(cli: Cli) -> Result<ExitCode> {
     let mut config = Config::load(&config_path)?;
 
     match cli.command {
-        Command::Gui { paths } => {
-            #[cfg(windows)]
-            {
-                gui::run(paths, config_path)?;
-                Ok(ExitCode::SUCCESS)
-            }
-            #[cfg(not(windows))]
-            {
-                let _ = paths;
-                bail!("the window is only available on Windows for now")
-            }
-        }
         Command::Formats => {
             print_formats(&config);
             Ok(ExitCode::SUCCESS)
