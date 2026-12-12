@@ -375,8 +375,9 @@ enum Msg {
     ChangeCancel,
     // own format
     CustomText(String),
-    /// own format: use it (true) or not
-    CustomDone(bool),
+    /// own format: typed (and used when it is right), back to the list
+    CustomApply(String),
+    CustomDone,
     // files or folders dropped on the window
     Dropped(DroppedData),
     // ask TVmaze again
@@ -429,6 +430,8 @@ struct RenameWindow {
     pick_found: Vec<Show>,
     /// Waiting a moment after typing before asking TVmaze
     pick_timer: Option<ComponentTimer>,
+    /// Waiting a moment after typing an own format before using it
+    custom_timer: Option<ComponentTimer>,
     /// Planning: folders done, of all, the show now
     progress: Option<(usize, usize, String)>,
     config: Config,
@@ -679,6 +682,9 @@ impl RenameWindow {
         }
         // Remember the format, the checkbox and the shows picked by hand.
         self.config.naming.template = self.template.clone();
+        if !PRESETS.iter().any(|(_, p)| *p == self.template) && !self.config.naming.custom_templates.contains(&self.template) {
+            self.config.naming.custom_templates.push(self.template.clone());
+        }
         self.config.naming.subtitle_language =
             if self.remove_language { SubtitleLanguage::Remove } else { SubtitleLanguage::Keep };
         for p in &self.plans {
@@ -828,7 +834,8 @@ impl RenameWindow {
             "Placeholders: {show} {year} {season} {episode} {title} {airdate}\n\
              Padded numbers: {episode:2} = 05. An empty value takes the separator in front of it along.",
         );
-        // the label above, the box with ✓ (use) and ✕ (back to the list) inside at its right end
+        // the label above, the box with ✕ (back to the list) inside at its right end; what is
+        // typed is used as soon as it is right
         let small = |glyph: &'static str| FontIcon::new().glyph(glyph).font_size(12.0);
         StackPanel::new()
             .spacing(8.0)
@@ -837,33 +844,20 @@ impl RenameWindow {
                 Grid::new().children((
                     TextBox::new()
                         .text(text)
-                        .padding(Thickness::new(10.0, 5.0, 64.0, 6.0))
+                        .padding(Thickness::new(10.0, 5.0, 36.0, 6.0))
                         .on_text_changed(context.callback(|t: std::rc::Rc<str>| Msg::CustomText(t.to_string())))
                         .tooltip(help.lines().map(|l| wrap(l, 44)).collect::<Vec<_>>().join("\n")),
-                    StackPanel::new()
-                        .orientation(Orientation::Horizontal)
+                    Button::new()
                         .horizontal_alignment(HorizontalAlignment::Right)
                         .vertical_alignment(VerticalAlignment::Center)
                         .margin(Thickness::new(0.0, 0.0, 4.0, 0.0))
-                        .children((
-                            Button::new()
-                                .style(ButtonStyle::Subtle)
-                                .width(28.0)
-                                .height(24.0)
-                                .padding(Thickness::uniform(0.0))
-                                .content(small("\u{E73E}").foreground(ThemeBrush::AccentText))
-                                .is_enabled(valid.is_ok())
-                                .on_click(context.callback(|()| Msg::CustomDone(true)))
-                                .tooltip(tr("Použít", "Use")),
-                            Button::new()
-                                .style(ButtonStyle::Subtle)
-                                .width(28.0)
-                                .height(24.0)
-                                .padding(Thickness::uniform(0.0))
-                                .content(small("\u{E711}"))
-                                .on_click(context.callback(|()| Msg::CustomDone(false)))
-                                .tooltip(tr("Zpět na výběr", "Back to the list")),
-                        )),
+                        .style(ButtonStyle::Subtle)
+                        .width(28.0)
+                        .height(24.0)
+                        .padding(Thickness::uniform(0.0))
+                        .content(small("\u{E711}"))
+                        .on_click(context.callback(|()| Msg::CustomDone))
+                        .tooltip(tr("Zpět na výběr formátů", "Back to the formats")),
                 )),
             ))
             .into()
@@ -892,6 +886,7 @@ impl Component for RenameWindow {
             refresh: false,
             open: HashMap::new(),
             progress: None,
+            custom_timer: None,
             history: episodist::history::default_path(),
             last_renamed: 0,
             notice: None,
@@ -1138,16 +1133,13 @@ impl Component for RenameWindow {
                 self.update(Msg::PickSearch(g, name), context);
             }
             Msg::ChangeCancel => self.changing = None,
-            Msg::CustomText(t) => self.custom = Some(t),
-            Msg::CustomDone(use_it) => {
-                if let Some(t) = self.custom.take()
-                    && use_it
-                    && validate(&t).is_ok()
-                {
-                    if !self.config.naming.custom_templates.contains(&t) && !PRESETS.iter().any(|(_, p)| *p == t) {
-                        self.config.naming.custom_templates.push(t.clone());
-                    }
-                    self.formats = Self::all_formats(&self.config);
+            Msg::CustomText(t) => {
+                // used as soon as it is right, a moment after the typing stops
+                self.custom = Some(t.clone());
+                self.custom_timer = Some(context.set_local_timeout(Duration::from_millis(500), move || Msg::CustomApply(t)));
+            }
+            Msg::CustomApply(t) => {
+                if self.custom.as_deref() == Some(t.as_str()) && validate(&t).is_ok() && t != self.template {
                     if !self.formats.contains(&t) {
                         self.formats.push(t.clone());
                     }
@@ -1155,6 +1147,8 @@ impl Component for RenameWindow {
                     self.replan(context);
                 }
             }
+            // back to the list; what was typed stays in use (and in the list)
+            Msg::CustomDone => self.custom = None,
         }
     }
 
