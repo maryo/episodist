@@ -14,6 +14,21 @@ use windows_reactor::*;
 
 // ------------------------------------------------------------------ language
 
+/// The show of a section: name, what TVmaze says about it, and the folder.
+fn show_tip(plan: &GroupPlan) -> String {
+    let mut lines = Vec::new();
+    if let Some(show) = &plan.show {
+        lines.push(show.label());
+        let summary = show.summary_text();
+        if !summary.is_empty() {
+            let short: String = summary.chars().take(300).collect();
+            lines.push(if summary.chars().count() > 300 { format!("{short}…") } else { short });
+        }
+    }
+    lines.push(plan.dir.display().to_string());
+    lines.join("\n\n")
+}
+
 /// Small grey texts side by side, a thin line between them ("16 to rename | 8 fine").
 fn quiet(parts: Vec<String>, size: f64) -> StackPanel {
     let mut items: Vec<View> = Vec::new();
@@ -600,10 +615,13 @@ impl RenameWindow {
     fn change_row(&self, g: usize, context: &ViewContext<Self>) -> Grid {
         Grid::new().columns([GridLength::Pixel(340.0), GridLength::Auto, GridLength::STAR]).column_spacing(8.0).children((
             self.show_box(g, &self.pick_found, context),
-            HyperlinkButton::new()
+            Button::new()
                 .grid_column(1)
-                .content(tr("Zrušit", "Cancel"))
-                .on_click(context.callback(|()| Msg::ChangeCancel)),
+                .style(ButtonStyle::Subtle)
+                .padding(Thickness::new(6.0, 4.0, 6.0, 4.0))
+                .content(FontIcon::new().glyph("\u{E711}").font_size(12.0))
+                .on_click(context.callback(|()| Msg::ChangeCancel))
+                .tooltip(tr("Nechat seriál", "Keep the show")),
         ))
     }
 
@@ -999,6 +1017,8 @@ impl Component for RenameWindow {
         // its own with the same columns, above the scrolling part, so it stays in view.
         let mut cells: Vec<View> = Vec::new();
         let mut row: i32 = -1;
+        // the shows' lines: as high as the lines of the list of shows to pick, with or without the box
+        let mut section_rows: Vec<i32> = Vec::new();
         // A name; the whole of it in a tooltip, as long ones end with "…".
         let cell = |text: String, r: i32, column: i32, bold: bool| -> View {
             TextBlock::new()
@@ -1065,8 +1085,6 @@ impl Component for RenameWindow {
                 .grid_row(0)
                 .grid_column(column + 1)
                 .text(text)
-                .font_size(12.0)
-                .font_weight(FontWeight::SEMI_BOLD)
                 .vertical_alignment(VerticalAlignment::Center)
                 .into()
         };
@@ -1129,6 +1147,17 @@ impl Component for RenameWindow {
             if sections {
                 let (renames, _) = self.group_counts(g);
                 row += 1;
+                section_rows.push(row);
+                // the show's line, set apart a little from its files
+                cells.push(
+                    Border::new()
+                        .grid_row(row)
+                        .grid_column_span(5)
+                        .margin(Thickness::new(-6.0, 0.0, -6.0, 0.0))
+                        .background(ThemeBrush::SolidBackground)
+                        .opacity(0.5)
+                        .into(),
+                );
                 cells.push(line(row));
                 // ▾ / ▸ opens or closes the section, e.g. once looked through
                 cells.push(
@@ -1138,7 +1167,6 @@ impl Component for RenameWindow {
                         .padding(Thickness::uniform(0.0))
                         .width(16.0)
                         .height(24.0)
-                        .margin(Thickness::new(0.0, 6.0, 0.0, 0.0))
                         .content(FontIcon::new().glyph(if expanded { "\u{E70D}" } else { "\u{E76C}" }).font_size(10.0))
                         .on_click(context.callback(move |()| Msg::Toggle(g)))
                         .tooltip(if expanded { tr("Sbalit", "Fold") } else { tr("Rozbalit", "Unfold") }),
@@ -1152,7 +1180,6 @@ impl Component for RenameWindow {
                             .width(20.0)
                             .min_width(0.0)
                             .min_height(24.0)
-                            .margin(Thickness::new(0.0, 6.0, 0.0, 0.0))
                             .is_enabled(!self.loading)
                             .vertical_alignment(VerticalAlignment::Center)
                             .on_is_checked_changed(
@@ -1161,7 +1188,7 @@ impl Component for RenameWindow {
                             .into(),
                     );
                 } else if plan.error.is_none() {
-                    cells.push(tick(row).margin(Thickness::new(0.0, 6.0, 0.0, 0.0)).into());
+                    cells.push(tick(row).into());
                 }
                 // "Nocturne (2026, Apple TV) · Season 1", the whole folder in the tooltip
                 let folder = file_name(&plan.dir);
@@ -1182,7 +1209,7 @@ impl Component for RenameWindow {
                         .grid_column_span(3)
                         .columns([GridLength::Auto.max(460.0), GridLength::Auto, GridLength::Auto, GridLength::STAR])
                         .column_spacing(12.0)
-                        .margin(Thickness::new(0.0, 6.0, 0.0, 0.0))
+                        .vertical_alignment(VerticalAlignment::Center)
                         .children((
                             StackPanel::new()
                                 .orientation(Orientation::Horizontal)
@@ -1201,20 +1228,30 @@ impl Component for RenameWindow {
                                     }))
                                     .collect::<Vec<View>>(),
                                 )
-                                .tooltip(plan.dir.display().to_string()),
+                                .tooltip(show_tip(plan)),
                             quiet(counts, 12.0).grid_column(1).vertical_alignment(VerticalAlignment::Center),
-                            HyperlinkButton::new()
+                            Button::new()
                                 .grid_column(2)
-                                .content(tr("Změnit…", "Change…"))
+                                .style(ButtonStyle::Subtle)
+                                .padding(Thickness::new(6.0, 4.0, 6.0, 4.0))
+                                .content(FontIcon::new().glyph("\u{E70F}").font_size(12.0).opacity(0.7))
                                 .is_enabled(!self.loading)
-                                .on_click(context.callback(move |()| Msg::OtherOpen(g))),
+                                .on_click(context.callback(move |()| Msg::OtherOpen(g)))
+                                .tooltip(tr("Jiný seriál…", "Other show…")),
                         ))
                         .into(),
                 );
                 // "Change…": the box to pick another show in place of the title
                 if self.changing == Some(g) {
                     cells.pop();
-                    cells.push(self.change_row(g, context).grid_row(row).grid_column(2).grid_column_span(3).margin(Thickness::new(0.0, 4.0, 0.0, 2.0)).into());
+                    cells.push(
+                        self.change_row(g, context)
+                            .grid_row(row)
+                            .grid_column(2)
+                            .grid_column_span(3)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .into(),
+                    );
                 }
             }
             if sections && !expanded {
@@ -1354,7 +1391,12 @@ impl Component for RenameWindow {
             let text = if n == 1 {
                 tr("Tenhle seriál potřebuje vybrat, o který jde:", "Pick which show this is:").to_string()
             } else {
-                format!("{n} {}", tr("seriálů potřebuje vybrat, o který jde:", "shows need the right one picked:"))
+                // 2 seriály potřebují, 5 seriálů potřebuje
+                let word = match n {
+                    2..=4 => tr("seriály potřebují vybrat, o který jde:", "shows need the right one picked:"),
+                    _ => tr("seriálů potřebuje vybrat, o který jde:", "shows need the right one picked:"),
+                };
+                format!("{n} {word}")
             };
             let message = Border::new()
                 .background(Color::argb(0x26, 0x00, 0x78, 0xD4))
@@ -1423,7 +1465,7 @@ impl Component for RenameWindow {
         };
         let table = Grid::new()
             .columns(columns())
-            .rows(vec![GridLength::Auto.min(26.0); (row + 1).max(0) as usize])
+            .rows((0..=row).map(|r| GridLength::Auto.min(if section_rows.contains(&r) { 36.0 } else { 26.0 })).collect::<Vec<_>>())
             .column_spacing(8.0)
             // one show: the empty fold column still has its spacing, take it back
             .margin(Thickness::new(if fold_width > 0.0 { 6.0 } else { -2.0 }, 0.0, 6.0, 0.0))
