@@ -111,9 +111,13 @@ fn main() -> ExitCode {
     }
     // Started without anything from Explorer (a double click, a shortcut): the window.
     // From a terminal it stays a command line tool and shows its help.
+    // Files or folders without a command (the context menu, a folder dropped on the program's
+    // icon): the window with them.
     let mut args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if args.len() == 1 && started_outside_terminal() {
         args.push("gui".into());
+    } else if cfg!(windows) && args.len() > 1 && args[1..].iter().all(|a| std::path::Path::new(a).exists()) {
+        args.insert(1, "gui".into());
     }
     match run(Cli::parse_from(args)) {
         Ok(code) => code,
