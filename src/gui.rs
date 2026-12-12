@@ -1370,8 +1370,8 @@ impl Component for RenameWindow {
         // Shows that could not be told apart: their own list above the table (they have nothing
         // to show in its columns yet), the candidates right there to pick from. Picked, a show
         // moves down into the table.
-        let pick_bar: View = if self.pending.is_empty() {
-            Border::new().into()
+        let pick_bar: Option<View> = if self.pending.is_empty() {
+            None
         } else {
             let n = self.pending.len();
             let text = if n == 1 {
@@ -1393,55 +1393,74 @@ impl Component for RenameWindow {
                         .vertical_alignment(VerticalAlignment::Center),
                     TextBlock::new().text(text).vertical_alignment(VerticalAlignment::Center),
                 )));
-            let mut rows: Vec<View> = Vec::new();
+            // one grid for all of them, so the name column is as wide as the longest name
+            let mut cells: Vec<View> = Vec::new();
             let mut pending: Vec<&Ambiguous> = self.pending.iter().collect();
             pending.sort_by_key(|a| a.hint.name.to_lowercase());
-            for a in pending {
+            let count = pending.len();
+            for (r, a) in pending.into_iter().enumerate() {
                 let g = a.group;
+                let r = r as i32;
                 let dir = self.plans.get(g).map(|p| p.dir.display().to_string()).unwrap_or_default();
-                rows.push(
-                    Border::new()
-                        .border_brush(ThemeBrush::CardStroke)
-                        .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
-                        .padding(Thickness::new(10.0, 2.0, 6.0, 2.0))
-                        .content(
-                            Grid::new()
-                                .columns([GridLength::Pixel(220.0), GridLength::Pixel(300.0), GridLength::Auto, GridLength::STAR])
-                                .column_spacing(12.0)
-                                .children((
-                                    TextBlock::new()
-                                        .text(a.hint.name.clone())
-                                        .font_weight(FontWeight::SEMI_BOLD)
-                                        .text_trimming(TextTrimming::CharacterEllipsis)
-                                        .vertical_alignment(VerticalAlignment::Center)
-                                        .tooltip(dir),
-                                    ComboBox::new()
-                                        .grid_column(1)
-                                        .placeholder_text(tr("Vyber seriál…", "Pick the show…"))
-                                        .items_source(a.candidates.iter().map(|s| s.label()).collect::<Vec<_>>())
-                                        .horizontal_alignment(HorizontalAlignment::Stretch)
-                                        .min_height(28.0)
-                                        .is_enabled(!self.loading)
-                                        .on_selection_changed(context.callback(move |i: Option<usize>| Msg::PickInline(g, i))),
-                                    // none of them: search TVmaze
-                                    Button::new()
-                                        .grid_column(2)
-                                        .min_height(28.0)
-                                        .padding(Thickness::new(10.0, 2.0, 10.0, 3.0))
-                                        .content(StackPanel::new().orientation(Orientation::Horizontal).spacing(6.0).children((
-                                            FontIcon::new().glyph("\u{E721}").font_size(12.0),
-                                            TextBlock::new().text(tr("Hledat…", "Search…")),
-                                        )))
-                                        .is_enabled(!self.loading)
-                                        .on_click(context.callback(move |()| Msg::OtherOpen(g))),
-                                )),
-                        )
+                if r + 1 < count as i32 {
+                    cells.push(
+                        Border::new()
+                            .grid_row(r)
+                            .grid_column_span(3)
+                            .margin(Thickness::new(-10.0, 0.0, -6.0, 0.0))
+                            .border_brush(ThemeBrush::CardStroke)
+                            .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
+                            .into(),
+                    );
+                }
+                cells.push(
+                    TextBlock::new()
+                        .grid_row(r)
+                        .text(a.hint.name.clone())
+                        .font_weight(FontWeight::SEMI_BOLD)
+                        .text_trimming(TextTrimming::CharacterEllipsis)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .tooltip(dir)
+                        .into(),
+                );
+                cells.push(
+                    ComboBox::new()
+                        .grid_row(r)
+                        .grid_column(1)
+                        .margin(Thickness::new(0.0, 2.0, 0.0, 2.0))
+                        .placeholder_text(tr("Vyber seriál…", "Pick the show…"))
+                        .items_source(a.candidates.iter().map(|s| s.label()).collect::<Vec<_>>())
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .is_enabled(!self.loading)
+                        .on_selection_changed(context.callback(move |i: Option<usize>| Msg::PickInline(g, i)))
+                        .into(),
+                );
+                // none of them: search TVmaze
+                cells.push(
+                    Button::new()
+                        .grid_row(r)
+                        .grid_column(2)
+                        .margin(Thickness::new(0.0, 2.0, 0.0, 2.0))
+                        .content(StackPanel::new().orientation(Orientation::Horizontal).spacing(6.0).children((
+                            FontIcon::new().glyph("\u{E721}").font_size(12.0),
+                            TextBlock::new().text(tr("Hledat…", "Search…")),
+                        )))
+                        .is_enabled(!self.loading)
+                        .on_click(context.callback(move |()| Msg::OtherOpen(g)))
                         .into(),
                 );
             }
-            StackPanel::new()
-                .children((message, ScrollViewer::new().max_height(200.0).content(StackPanel::new().children(rows))))
-                .into()
+            let list = Grid::new()
+                .columns([GridLength::Auto.max(320.0), GridLength::Pixel(300.0), GridLength::Auto])
+                .rows(vec![GridLength::Auto; count])
+                .column_spacing(16.0)
+                .margin(Thickness::new(10.0, 0.0, 6.0, 0.0))
+                .children(cells);
+            Some(
+                StackPanel::new()
+                    .children((message, ScrollViewer::new().max_height(200.0).content(list)))
+                    .into(),
+            )
         };
         let table = Grid::new()
             .columns(columns())
@@ -1460,20 +1479,30 @@ impl Component for RenameWindow {
                 .children(self.progress_view())
                 .into()
         } else {
-            Border::new()
+            let card = || {
+                Border::new()
+                    .background(ThemeBrush::CardBackground)
+                    .border_brush(ThemeBrush::CardStroke)
+                    .border_thickness(Thickness::uniform(1.0))
+                    .corner_radius(CornerRadius::uniform(6.0))
+            };
+            let table_card = card().grid_row(1).content(Grid::new().rows([GridLength::Auto, GridLength::STAR]).children((
+                table_header,
+                ScrollViewer::new()
+                    .grid_row(1)
+                    .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+                    .content(table),
+            )));
+            let mut parts: Vec<View> = Vec::new();
+            if let Some(p) = pick_bar {
+                parts.push(card().content(p).into());
+            }
+            parts.push(table_card.into());
+            Grid::new()
                 .grid_row(2)
-                .background(ThemeBrush::CardBackground)
-                .border_brush(ThemeBrush::CardStroke)
-                .border_thickness(Thickness::uniform(1.0))
-                .corner_radius(CornerRadius::uniform(6.0))
-                .content(Grid::new().rows([GridLength::Auto, GridLength::Auto, GridLength::STAR]).children((
-                    pick_bar,
-                    table_header.grid_row(1),
-                    ScrollViewer::new()
-                        .grid_row(2)
-                        .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
-                        .content(table),
-                )))
+                .rows([GridLength::Auto, GridLength::STAR])
+                .row_spacing(6.0)
+                .children(parts)
                 .into()
         };
 
@@ -1515,7 +1544,7 @@ impl Component for RenameWindow {
                     .grid_column(1)
                     .min_width(120.0)
                     .style(ButtonStyle::Accent)
-                    .content(if rename > 0 { format!("{} {rename}", tr("Přejmenovat", "Rename")) } else { tr("Přejmenovat", "Rename").to_string() })
+                    .content(if rename > 0 { format!("{} ({rename})", tr("Přejmenovat", "Rename")) } else { tr("Přejmenovat", "Rename").to_string() })
                     .is_enabled(!self.loading && rename > 0)
                     .on_click(context.callback(|()| Msg::Rename)),
                 Button::new()
