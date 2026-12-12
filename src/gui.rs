@@ -1166,8 +1166,8 @@ impl Component for RenameWindow {
         head.push(header_cell(tr("Současný název", "Current name"), 1));
         head.push(header_cell(tr("Nový název", "New name"), 3));
         // Set apart from the rows: the window's own (darker) colour and a firmer line under it.
+        // the header on the card's own colour; the shows' lines carry the darker one
         let table_header = Border::new()
-            .background(ThemeBrush::SolidBackground)
             .border_brush(ThemeBrush::CardStroke)
             .border_thickness(Thickness::new(0.0, 0.0, 0.0, 2.0))
             .corner_radius(CornerRadius::new(6.0, 6.0, 0.0, 0.0))
@@ -1225,7 +1225,6 @@ impl Component for RenameWindow {
                             .grid_column_span(6)
                             .margin(Thickness::new(-6.0, 0.0, -6.0, 0.0))
                             .background(ThemeBrush::SolidBackground)
-                            .opacity(0.5)
                             .into(),
                     );
                     cells.push(line(row));
@@ -1329,7 +1328,6 @@ impl Component for RenameWindow {
                             .grid_column_span(6)
                             .margin(Thickness::new(-6.0, 0.0, -6.0, 0.0))
                             .background(ThemeBrush::SolidBackground)
-                            .opacity(0.5)
                             .into(),
                     );
                 }
