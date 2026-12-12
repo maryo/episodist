@@ -124,9 +124,17 @@ fn show_tip(plan: &GroupPlan) -> String {
 
 
 
+/// The language from config.json ("cs", "en"; anything else: as Windows is set).
+static LANGUAGE: OnceLock<String> = OnceLock::new();
+
 fn czech() -> bool {
     static CZECH: OnceLock<bool> = OnceLock::new();
     *CZECH.get_or_init(|| {
+        match LANGUAGE.get().map(String::as_str) {
+            Some("cs") => return true,
+            Some("en") => return false,
+            _ => {}
+        }
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn GetUserDefaultUILanguage() -> u16;
@@ -135,6 +143,50 @@ fn czech() -> bool {
         let lang = unsafe { GetUserDefaultUILanguage() } & 0x3ff;
         lang == 0x05
     })
+}
+
+/// The core's notes and errors (English) in the window's language.
+fn note_text(text: &str) -> String {
+    if !czech() {
+        return text.to_string();
+    }
+    static RULES: OnceLock<Vec<(regex::Regex, &'static str)>> = OnceLock::new();
+    let rules = RULES.get_or_init(|| {
+        [
+            (r"^no episode number in the file name$", "v názvu není číslo dílu"),
+            (r"^folder says season (\d+), the file says season (\d+)$", "podle složky je to série $1, podle souboru série $2"),
+            (r"^unknown season \(no S01E05 in the name, no season folder\)$", "není poznat série (v názvu chybí S01E05 a není ve složce série)"),
+            (r#"^the name contains the title of (S\d+E\d+) \("(.*)"\) – check the numbering$"#, "název obsahuje název dílu $1 („$2“) – zkontroluj číslování"),
+            (r#"^(S\d+E\d+) has no title yet \("(.*)"\)$"#, "$1 zatím nemá název („$2“)"),
+            (r"^(S\d+E\d+) is not on TVmaze$", "$1 na TVmaze není"),
+            (r"^the template produced an empty name$", "ze šablony vyšel prázdný název"),
+            (r"^template: (.*)$", "šablona: $1"),
+            (r"^paired with the only episode without subtitles$", "spárováno s jediným dílem bez titulků"),
+            (r#"^another file would also be named "(.*)"$"#, "jiný soubor by se jmenoval také „$1“"),
+            (r#"^"(.*)" already exists$"#, "„$1“ už existuje"),
+            (r"^cannot tell the show name \(use --show\)$", "není poznat název seriálu"),
+            (r#"^no show called "(.*)" on TVmaze$"#, "na TVmaze není seriál „$1“"),
+            (r"^TVmaze request failed \((.*)\): (.*)$", "TVmaze neodpověděl ($2)"),
+        ]
+        .into_iter()
+        .map(|(re, cs)| (regex::Regex::new(re).unwrap(), cs))
+        .collect()
+    });
+    // with the date it airs, Czech style: 25. 12. 2026
+    static AIRS: OnceLock<regex::Regex> = OnceLock::new();
+    let airs = AIRS.get_or_init(|| {
+        regex::Regex::new(r#"^(S\d+E\d+) has no title yet \("(.*)", airs (\d{4})-(\d{2})-(\d{2})\)$"#).unwrap()
+    });
+    if let Some(c) = airs.captures(text) {
+        let n = |i: usize| c[i].parse::<u32>().unwrap_or(0);
+        return format!("{} zatím nemá název („{}“, vyjde {}. {}. {})", &c[1], &c[2], n(5), n(4), n(3));
+    }
+    for (re, cs) in rules {
+        if re.is_match(text) {
+            return re.replace(text, *cs).into_owned();
+        }
+    }
+    text.to_string()
 }
 
 /// Czech or English text, by the Windows display language.
@@ -167,6 +219,7 @@ impl PartialEq for Input {
 
 pub fn run(paths: Vec<PathBuf>, config_path: PathBuf) -> anyhow::Result<()> {
     hide_console();
+    let _ = LANGUAGE.set(Config::load(&config_path).map(|c| c.language).unwrap_or_default());
     let policy = WindowPolicy::new().client_size(780.0, 480.0).minimum_client_size(560.0, 380.0);
     App::run_component_with_policy::<RenameWindow>(Input { paths, config_path }, policy)
         .map_err(|e| anyhow::anyhow!("cannot open the window: {e}"))
@@ -646,7 +699,6 @@ impl RenameWindow {
     }
 
     /// Whether a section is open: by hand, or by default when there is something to do in it.
-    /// With one show (no sections): whether the files already named right are shown.
     fn is_open(&self, g: usize) -> bool {
         self.open.get(&g).copied().unwrap_or_else(|| {
             let Some(plan) = self.plans.get(g) else { return false };
@@ -1320,11 +1372,10 @@ impl Component for RenameWindow {
                     .children(head),
             );
         // every show has its line in the table, also when there is only one
-        let sections = !self.plans.is_empty();
         for g in 0..self.plans.len() {
             let plan = &self.plans[g];
             // the files sit a step right of their show's line (the same under a season)
-            let indent = if sections { 16.0 } else { 0.0 };
+            let indent = 16.0;
             // the shows still to be picked are in their own list above the table
             if self.is_pending(g) {
                 continue;
@@ -1334,20 +1385,9 @@ impl Component for RenameWindow {
                 Action::Skip(_) => true,
                 Action::Unchanged => false,
             });
-            // the files already named right: at the end of the section, with a tick
-            let mut fine: Vec<String> = Vec::new();
-            for i in &plan.items {
-                match &i.action {
-                    Action::Unchanged => fine.push(file_name(&i.src)),
-                    Action::Rename(dst) if *dst == i.src => fine.push(file_name(&i.src)),
-                    _ => {}
-                }
-                fine.extend(i.companions.iter().filter(|c| c.from == c.to).map(|c| file_name(&c.from)));
-            }
-            fine.sort();
             // a section shows its files when there is something to do, or when opened by hand
             let expanded = self.is_open(g);
-            if sections {
+            {
                 // A show with several seasons: one line for the show, its seasons under it.
                 let key = show_key(plan);
                 let seasons: Vec<usize> = per_show.get(&key).cloned().unwrap_or_default();
@@ -1577,7 +1617,7 @@ impl Component for RenameWindow {
                     );
                 }
             }
-            if sections && !expanded {
+            if !expanded {
                 continue;
             }
             if let Some(err) = &plan.error {
@@ -1587,7 +1627,7 @@ impl Component for RenameWindow {
                         .grid_row(row)
                         .grid_column(2)
                         .grid_column_span(3)
-                        .text(format!("⚠ {err}"))
+                        .text(format!("⚠ {}", note_text(err)))
                         .foreground(ThemeBrush::SystemCritical)
                         .text_wrapping(TextWrapping::Wrap)
                         .margin(Thickness::new(0.0, 6.0, 0.0, 6.0))
@@ -1602,8 +1642,6 @@ impl Component for RenameWindow {
                 (ep.is_none(), ep, !is_video(&it.src), file_name(&it.src))
             });
             // the files already named right: in their place among the others, with a tick
-            // (one show: only when opened with the line at the end)
-            let show_fine = if sections { true } else { self.open.get(&g).copied().unwrap_or(false) };
             let fine_row = |cells: &mut Vec<View>, row: &mut i32, name: String| {
                 *row += 1;
                 cells.push(line(*row));
@@ -1644,10 +1682,10 @@ impl Component for RenameWindow {
                         if checkable {
                             cells.push(check(item.checked, row, indent, Box::new(move |on| Msg::Check(g, i, on))));
                             if let Some(n) = note {
-                                cells.push(icon(n, row, false));
+                                cells.push(icon(note_text(&n), row, false));
                             }
                         } else {
-                            cells.push(warn(row, indent, note.unwrap_or_default()));
+                            cells.push(warn(row, indent, note.as_deref().map(note_text).unwrap_or_default()));
                         }
                         // what cannot be renamed is grey, like what needs no renaming
                         cells.push(if checkable { cell(old, row, 1, false, indent) } else { dim(old, row, indent) });
@@ -1656,14 +1694,11 @@ impl Component for RenameWindow {
                             cells.push(cell(new, row, 3, true, 0.0));
                         }
                     }
-                    None if show_fine => fine_row(&mut cells, &mut row, old),
-                    None => {}
+                    None => fine_row(&mut cells, &mut row, old),
                 }
                 for (c, sub) in item.companions.iter().enumerate() {
                     if sub.from == sub.to {
-                        if show_fine {
-                            fine_row(&mut cells, &mut row, file_name(&sub.from));
-                        }
+                        fine_row(&mut cells, &mut row, file_name(&sub.from));
                         continue;
                     }
                     row += 1;
@@ -1673,36 +1708,10 @@ impl Component for RenameWindow {
                     cells.push(cell(file_name(&sub.to), row, 3, true, 0.0));
                 }
             }
-            // One show: the files done open with a line at the end.
-            if !sections && !fine.is_empty() {
-                row += 1;
-                cells.push(line(row));
-                cells.push(tick(row).into());
-                cells.push(
-                    HyperlinkButton::new()
-                        .grid_row(row)
-                        .grid_column(2)
-                        .grid_column_span(3)
-                        .content(StackPanel::new().orientation(Orientation::Horizontal).spacing(6.0).children((
-                            TextBlock::new().text(format!(
-                                "{} {}",
-                                fine.len(),
-                                if show_fine {
-                                    tr("už pojmenováno správně (skrýt)", "already named right (hide)")
-                                } else {
-                                    tr("už pojmenováno správně", "already named right")
-                                }
-                            )),
-                            FontIcon::new().glyph(if show_fine { "\u{E70E}" } else { "\u{E70D}" }).font_size(10.0),
-                        )))
-                        .on_click(context.callback(move |()| Msg::Toggle(g)))
-                        .into(),
-                );
-            }
         }
         // Files given by name that are no videos or subtitles: shown, so they are not silently gone.
         if !self.ignored.is_empty() {
-            if sections {
+            if !self.plans.is_empty() {
                 row += 1;
                 cells.push(line(row));
                 cells.push(

@@ -9,14 +9,28 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Language of the window: "auto" (as Windows is set: Czech or English), "cs", "en"
+    pub language: String,
     pub naming: Naming,
     pub folders: Folders,
     /// Shows chosen by hand when the name was ambiguous, keyed by the normalized show name.
     pub shows: BTreeMap<String, ShowRef>,
     pub advanced: Advanced,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            language: "auto".into(),
+            naming: Naming::default(),
+            folders: Folders::default(),
+            shows: BTreeMap::new(),
+            advanced: Advanced::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
