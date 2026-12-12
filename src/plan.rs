@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use crate::detect::{Detection, Sibling, detect};
+use crate::fsops;
 use crate::naming::{strip_numbering, SubtitleLanguage, Vars, is_placeholder, join_titles, norm, render, split_subtitle_tags, subtitle_name};
 use crate::parse::{EpisodeRef, Rules, ShowHint, parse_show_dir};
 use crate::tvmaze::{Client, Episode, Show};
@@ -66,6 +67,8 @@ pub struct Item {
     pub episode: Option<EpisodeInfo>,
     /// The episode has no real title yet: checked only one by one, not with "all"
     pub waiting: bool,
+    /// The file is not in its folder of the library (moved there when moving is on)
+    pub misplaced: bool,
 }
 
 /// A subtitle file named like the video ("X.mkv" + "X.cs.srt"), renamed together with it.
@@ -97,6 +100,55 @@ pub struct GroupPlan {
     pub error: Option<String>,
 }
 
+/// The library: its folder, the folders in it ("{show}\\Season {season}"), and whether files
+/// are moved there (otherwise they are only marked as misplaced).
+#[derive(Clone, Debug)]
+pub struct Library {
+    pub root: PathBuf,
+    pub structure: String,
+    pub move_files: bool,
+}
+
+/// The folder of `show`'s season `season` in the library. A show or season folder that is there
+/// already is used even when named differently ("Nocturne" for "{show} ({year})", "S01" for
+/// "Season {season}"), so a library is not split in two.
+pub fn library_dir(library: &Library, show: &Show, season: u32, rules: &Rules, windows: bool) -> Option<PathBuf> {
+    let vars = Vars { show: &show.name, year: show.year(), season, episodes: &[], title: "", airdate: None };
+    let mut path = library.root.clone();
+    for part in library.structure.split(['\\', '/']).filter(|p| !p.trim().is_empty()) {
+        let name = render(part, &vars, windows).ok()?;
+        if name.is_empty() {
+            continue;
+        }
+        let existing = if part.contains("{show") {
+            find_dir(&path, |n| {
+                let h = parse_show_dir(n);
+                h.tvmaze_id == Some(show.id)
+                    || (norm(&h.name) == norm(&show.name) && h.year.is_none_or(|y| Some(y) == show.year()))
+            })
+        } else if part.contains("{season") {
+            find_dir(&path, |n| rules.season_from_dir(n) == Some(season))
+        } else {
+            None
+        };
+        path = path.join(existing.unwrap_or(name));
+    }
+    Some(path)
+}
+
+/// The name of a folder in `dir` that `wanted` accepts (the exact name first).
+fn find_dir(dir: &Path, wanted: impl Fn(&str) -> bool) -> Option<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| wanted(n))
+        .collect();
+    names.sort();
+    names.into_iter().next()
+}
+
 /// Picks a show when it cannot be determined automatically; None = skip.
 pub type ChooseShow<'a> = dyn FnMut(&Path, &ShowHint, &[Show]) -> Option<Show> + 'a;
 
@@ -113,6 +165,8 @@ pub struct Options<'a> {
     /// Use this name instead of the detected one ("Nocturne (2026)" also works)
     pub show_name: Option<String>,
     pub show_id: Option<u64>,
+    /// Folders of the library, to move the files into
+    pub library: Option<Library>,
     /// TVmaze id remembered for a show name (config.json)
     pub remembered: &'a dyn Fn(&str) -> Option<u64>,
     pub choose: &'a mut ChooseShow<'a>,
@@ -422,6 +476,7 @@ fn plan_file(src: &Path, kind: MediaKind, ctx: &FileCtx, opts: &Options, taken: 
         note: None,
         episode: None,
         waiting: false,
+        misplaced: false,
     };
     let mut pending = None;
     let dir = src.parent().unwrap_or(Path::new("."));
@@ -504,18 +559,26 @@ fn plan_file(src: &Path, kind: MediaKind, ctx: &FileCtx, opts: &Options, taken: 
         Err(e) => return skip(format!("template: {e}")),
     };
 
+    // Its folder in the library (when there is one): moved there, or only marked
+    let target = opts.library.as_ref().and_then(|l| library_dir(l, ctx.show, season, opts.rules, opts.windows_compatible));
+    let misplaced = target.as_ref().is_some_and(|t| key(t) != key(dir));
+    let to_dir: &Path = match (&target, &opts.library) {
+        (Some(t), Some(l)) if l.move_files => t,
+        _ => dir,
+    };
+
     // The file itself
     let new_name = match kind {
         MediaKind::Video if ext.is_empty() => new_stem.clone(),
         MediaKind::Video => format!("{new_stem}.{ext}"),
         MediaKind::Subtitle => {
-            match pick_subtitle_name(src, dir, &new_stem, &tags, &ext, opts.subtitle_language, taken) {
+            match pick_subtitle_name(src, to_dir, &new_stem, &tags, &ext, opts.subtitle_language, taken) {
                 Ok(n) => n,
                 Err(why) => return skip(why),
             }
         }
     };
-    let dst = dir.join(&new_name);
+    let dst = to_dir.join(&new_name);
     if let Err(why) = claim(src, &dst, taken) {
         return skip(why);
     }
@@ -531,9 +594,9 @@ fn plan_file(src: &Path, kind: MediaKind, ctx: &FileCtx, opts: &Options, taken: 
             let rest = file_name(&sub)[prefix.len()..].to_string();
             let (rest_stem, sub_ext) = rest.rsplit_once('.').unwrap_or(("", rest.as_str()));
             let sub_tags: Vec<&str> = rest_stem.split('.').filter(|t| !t.is_empty()).collect();
-            match pick_subtitle_name(&sub, dir, &new_stem, &sub_tags, sub_ext, opts.subtitle_language, taken) {
+            match pick_subtitle_name(&sub, to_dir, &new_stem, &sub_tags, sub_ext, opts.subtitle_language, taken) {
                 Ok(n) => {
-                    let to = dir.join(n);
+                    let to = to_dir.join(n);
                     if let Err(why) = claim(&sub, &to, taken) {
                         return skip(why);
                     }
@@ -555,6 +618,7 @@ fn plan_file(src: &Path, kind: MediaKind, ctx: &FileCtx, opts: &Options, taken: 
             note: None,
             episode: Some(info),
             waiting: false,
+            misplaced,
         };
     }
     let checked = pending.is_none() || opts.allow_placeholder;
@@ -563,7 +627,7 @@ fn plan_file(src: &Path, kind: MediaKind, ctx: &FileCtx, opts: &Options, taken: 
     }
     let waiting = pending.is_some();
     let note = pending.or(paired_note);
-    Item { src: src.to_path_buf(), action: Action::Rename(dst), companions, checked, note, episode: Some(info), waiting }
+    Item { src: src.to_path_buf(), action: Action::Rename(dst), companions, checked, note, episode: Some(info), waiting, misplaced }
 }
 
 /// `title` appears in the (normalized) file name as whole words.
@@ -652,26 +716,64 @@ fn exists_other(src: &Path, dst: &Path) -> bool {
     dst.exists() && key(dst) != key(src)
 }
 
-/// Rename everything planned. Returns (renamed files, errors).
-/// Renames the checked files; gives back the ones renamed (from, to) and the errors.
-pub fn apply(plans: &[GroupPlan]) -> (Vec<(PathBuf, PathBuf)>, Vec<String>) {
-    let mut done = Vec::new();
-    let mut errors = Vec::new();
+/// The checked renames and moves of the plans: (from, to).
+pub fn operations(plans: &[GroupPlan]) -> Vec<(PathBuf, PathBuf)> {
+    let mut ops = Vec::new();
     for item in plans.iter().flat_map(|p| &p.items) {
         let Action::Rename(dst) = &item.action else { continue };
         let video = item.checked.then_some((&item.src, dst));
         let subtitles = item.companions.iter().filter(|c| c.checked).map(|c| (&c.from, &c.to));
         for (from, to) in video.into_iter().chain(subtitles) {
-            if from == to {
-                continue;
-            }
-            match std::fs::rename(from, to) {
-                Ok(()) => done.push((from.clone(), to.clone())),
-                Err(e) => errors.push(format!("{}: {e}", from.display())),
+            if from != to {
+                ops.push((from.clone(), to.clone()));
             }
         }
     }
+    ops
+}
+
+/// Renames and moves the files; `progress` gets (bytes done, bytes in all). Then removes the
+/// folders left empty that were a release folder ("Show.S01.1080p…") or a season folder; no other
+/// folder, and nothing that is not empty. Gives back the ones done (from, to) and the errors.
+pub fn apply_ops(
+    ops: &[(PathBuf, PathBuf)],
+    rules: &Rules,
+    progress: &mut dyn FnMut(u64, u64),
+) -> (Vec<(PathBuf, PathBuf)>, Vec<String>) {
+    let total: u64 = ops.iter().map(|(from, _)| fsops::size(from)).sum();
+    let mut before = 0u64;
+    let mut done = Vec::new();
+    let mut errors = Vec::new();
+    let mut left = Vec::new();
+    for (from, to) in ops {
+        let file = fsops::size(from);
+        match fsops::move_file(from, to, &mut |n| progress(before + n, total)) {
+            Ok(()) => {
+                done.push((from.clone(), to.clone()));
+                if from.parent() != to.parent()
+                    && let Some(dir) = from.parent()
+                    && !left.contains(&dir.to_path_buf())
+                {
+                    left.push(dir.to_path_buf());
+                }
+            }
+            Err(e) => errors.push(format!("{}: {e}", from.display())),
+        }
+        before += file;
+        progress(before, total);
+    }
+    for dir in left {
+        let name = file_name(&dir);
+        if rules.release_dir(&name).is_some() || rules.season_from_dir(&name).is_some() {
+            fsops::remove_if_empty(&dir);
+        }
+    }
     (done, errors)
+}
+
+/// Renames (and moves) the checked files; gives back the ones done (from, to) and the errors.
+pub fn apply(plans: &[GroupPlan], rules: &Rules) -> (Vec<(PathBuf, PathBuf)>, Vec<String>) {
+    apply_ops(&operations(plans), rules, &mut |_, _| {})
 }
 
 #[cfg(test)]

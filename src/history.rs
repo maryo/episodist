@@ -72,8 +72,19 @@ pub fn undo_last(path: &Path) -> Result<(usize, Vec<String>)> {
         } else if from.exists() {
             errors.push(format!("{}: the old name is taken", from.display()));
         } else {
-            match std::fs::rename(to, from) {
-                Ok(()) => done += 1,
+            // back into its folder (made again if it was removed); a folder of the library left
+            // empty by this (season, then show) goes away
+            match crate::fsops::move_file(to, from, &mut |_| {}) {
+                Ok(()) => {
+                    done += 1;
+                    if to.parent() != from.parent()
+                        && let Some(season) = to.parent()
+                        && crate::fsops::remove_if_empty(season)
+                        && let Some(show) = season.parent()
+                    {
+                        crate::fsops::remove_if_empty(show);
+                    }
+                }
                 Err(e) => errors.push(format!("{}: {e}", to.display())),
             }
         }

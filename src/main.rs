@@ -71,6 +71,15 @@ enum Command {
         /// Ask TVmaze again instead of using the answers kept from earlier runs
         #[arg(long)]
         refresh: bool,
+        /// Move the files into the library's folders (default: as in config.json, when a library is set)
+        #[arg(long, overrides_with = "no_move")]
+        r#move: bool,
+        /// Leave the files in their folders
+        #[arg(long)]
+        no_move: bool,
+        /// The library folder, e.g. "E:\\TV Shows" (remembered)
+        #[arg(long)]
+        library: Option<PathBuf>,
     },
     /// List the name formats (presets and your own)
     Formats,
@@ -197,7 +206,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
             allow_placeholder,
             exact,
             refresh,
+            r#move,
+            no_move,
+            library,
         } => {
+            if let Some(root) = library {
+                config.library.root = Some(std::path::absolute(&root).unwrap_or(root));
+            }
+            let move_files = if no_move { false } else { r#move || config.library.move_files };
             let template = resolve_format(format.as_deref(), &config)?;
             let rules = Rules::new(&config.advanced.episode_patterns, &config.folders.season_patterns)
                 .map_err(anyhow::Error::msg)?;
@@ -224,6 +240,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 allow_placeholder,
                 ignore_minor_differences,
                 refresh,
+                move_files,
             };
             rename(req, &rules, &mut config, &config_path)
         }
@@ -242,6 +259,7 @@ struct Request {
     allow_placeholder: bool,
     ignore_minor_differences: bool,
     refresh: bool,
+    move_files: bool,
 }
 
 /// `--format 2` = second preset, `--format "{show} …"` = own template, nothing = last used.
@@ -321,6 +339,11 @@ fn rename(req: Request, rules: &Rules, config: &mut Config, config_path: &Path) 
         ignore_minor_differences: req.ignore_minor_differences,
         show_name: req.show.clone(),
         show_id: req.show_id,
+        library: config.library.root.clone().map(|root| episodist::plan::Library {
+            root,
+            structure: config.library.structure.clone(),
+            move_files: req.move_files,
+        }),
         remembered: &remembered,
         choose: &mut choose,
     };
@@ -361,7 +384,7 @@ fn rename(req: Request, rules: &Rules, config: &mut Config, config_path: &Path) 
         }
     }
 
-    let (done, errors) = apply(&plans);
+    let (done, errors) = apply(&plans, rules);
     for e in &errors {
         eprintln!("error: {e}");
     }
@@ -376,6 +399,7 @@ fn rename(req: Request, rules: &Rules, config: &mut Config, config_path: &Path) 
     config.naming.template = req.template;
     config.naming.subtitle_language = req.subtitle_language;
     config.naming.keep_generic_titles = req.keep_generic_titles;
+    config.library.move_files = req.move_files;
     for p in plans.iter().filter(|p| p.chosen_by_user) {
         if let Some(show) = &p.show {
             config.remember_show(&p.hint.name, show.id, &show.label());
@@ -389,6 +413,11 @@ fn rename(req: Request, rules: &Rules, config: &mut Config, config_path: &Path) 
 
 fn file_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// The new name; with the folder when the file moves.
+fn shown(from: &Path, to: &Path) -> String {
+    if from.parent() == to.parent() { file_name(to) } else { to.display().to_string() }
 }
 
 fn print_plan(plan: &GroupPlan, hint_source: &str) {
@@ -414,14 +443,14 @@ fn print_plan(plan: &GroupPlan, hint_source: &str) {
                 if *dst == item.src {
                     println!("  = {old}");
                 } else {
-                    println!(" {mark}{old}\n    → {}", file_name(dst));
+                    println!(" {mark}{old}\n    → {}", shown(&item.src, dst));
                 }
                 if let Some(note) = &item.note {
                     println!("    ({note})");
                 }
                 for c in &item.companions {
                     let (from, to) = (&c.from, &c.to);
-                    println!("    {}\n      → {}", file_name(from), file_name(to));
+                    println!("    {}\n      → {}", file_name(from), shown(from, to));
                 }
             }
             Action::Unchanged => println!("  = {old}"),

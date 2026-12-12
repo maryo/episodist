@@ -18,6 +18,7 @@ pub struct Config {
     pub menu_offer_dismissed: bool,
     pub naming: Naming,
     pub folders: Folders,
+    pub library: Library,
     /// Shows chosen by hand when the name was ambiguous, keyed by the normalized show name.
     pub shows: BTreeMap<String, ShowRef>,
     pub advanced: Advanced,
@@ -30,6 +31,7 @@ impl Default for Config {
             menu_offer_dismissed: false,
             naming: Naming::default(),
             folders: Folders::default(),
+            library: Library::default(),
             shows: BTreeMap::new(),
             advanced: Advanced::default(),
         }
@@ -62,6 +64,26 @@ impl Default for Naming {
             ignore_minor_differences: true,
             keep_generic_titles: false,
         }
+    }
+}
+
+/// Where shows are kept, and in which folders.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Library {
+    /// The folder with the shows, e.g. E:\TV Shows (none: files stay where they are)
+    pub root: Option<PathBuf>,
+    /// Folders inside it: "{show}\Season {season}"
+    pub structure: String,
+    /// Move files into these folders (from Downloads, or from a wrong folder)
+    pub move_files: bool,
+}
+
+pub const DEFAULT_STRUCTURE: &str = "{show}\\Season {season}";
+
+impl Default for Library {
+    fn default() -> Self {
+        Library { root: None, structure: DEFAULT_STRUCTURE.to_string(), move_files: true }
     }
 }
 
