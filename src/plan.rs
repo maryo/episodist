@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use crate::detect::{Detection, Sibling, detect};
-use crate::naming::{SubtitleLanguage, Vars, is_placeholder, join_titles, norm, render, split_subtitle_tags, subtitle_name};
+use crate::naming::{strip_numbering, SubtitleLanguage, Vars, is_placeholder, join_titles, norm, render, split_subtitle_tags, subtitle_name};
 use crate::parse::{EpisodeRef, Rules, ShowHint, parse_show_dir};
 use crate::tvmaze::{Client, Episode, Show};
 use anyhow::{Context, Result};
@@ -469,7 +469,8 @@ fn plan_file(src: &Path, kind: MediaKind, ctx: &FileCtx, opts: &Options, taken: 
                 airdate = airdate.or(ep.airdate.as_deref());
             }
             Some(ep) => {
-                titles.push(ep.name.as_str());
+                // "Capítulo 01: Cubos" → "Cubos": the number is in the file name already
+                titles.push(if opts.keep_generic_titles { ep.name.as_str() } else { strip_numbering(&ep.name) });
                 airdate = airdate.or(ep.airdate.as_deref());
             }
             None => return skip(format!("S{season:02}E{e:02} is not on TVmaze")),
@@ -645,8 +646,9 @@ fn exists_other(src: &Path, dst: &Path) -> bool {
 }
 
 /// Rename everything planned. Returns (renamed files, errors).
-pub fn apply(plans: &[GroupPlan]) -> (usize, Vec<String>) {
-    let mut done = 0;
+/// Renames the checked files; gives back the ones renamed (from, to) and the errors.
+pub fn apply(plans: &[GroupPlan]) -> (Vec<(PathBuf, PathBuf)>, Vec<String>) {
+    let mut done = Vec::new();
     let mut errors = Vec::new();
     for item in plans.iter().flat_map(|p| &p.items) {
         let Action::Rename(dst) = &item.action else { continue };
@@ -657,7 +659,7 @@ pub fn apply(plans: &[GroupPlan]) -> (usize, Vec<String>) {
                 continue;
             }
             match std::fs::rename(from, to) {
-                Ok(()) => done += 1,
+                Ok(()) => done.push((from.clone(), to.clone())),
                 Err(e) => errors.push(format!("{}: {e}", from.display())),
             }
         }

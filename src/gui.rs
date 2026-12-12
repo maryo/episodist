@@ -30,9 +30,9 @@ fn czech() -> bool {
         unsafe extern "system" {
             fn GetUserDefaultUILanguage() -> u16;
         }
-        // LANG_CZECH = 0x05, LANG_SLOVAK = 0x1b
+        // LANG_CZECH = 0x05; everything else gets English
         let lang = unsafe { GetUserDefaultUILanguage() } & 0x3ff;
-        lang == 0x05 || lang == 0x1b
+        lang == 0x05
     })
 }
 
@@ -201,6 +201,8 @@ enum Msg {
     Dropped(DroppedData),
     // ask TVmaze again
     Refresh,
+    // give the files of the last renaming their names back
+    Undo,
     // planning: folders done, of all, the show now
     Progress(usize, usize, String),
     // show or hide the files of a section that are named right
@@ -233,6 +235,12 @@ struct RenameWindow {
     refresh: bool,
     /// Sections whose files already named right are shown
     open: HashMap<usize, bool>,
+    /// Where the renamings are kept for undo
+    history: Option<PathBuf>,
+    /// Files in the last renaming (to offer undoing it), 0: nothing to undo
+    last_renamed: usize,
+    /// "Renamed 124 files." / "124 files have their names back."
+    notice: Option<String>,
     /// How many shows there were to pick when going through them started ("2 / 6")
     walk_total: usize,
     /// Planning: folders done, of all, the show now
@@ -372,7 +380,9 @@ impl RenameWindow {
                     .iter()
                     .filter(|i| matches!(i.action, Action::Rename(_)))
                     .chain(&p.items)
-                    .find_map(|i| i.episode.clone())?;
+                    .filter_map(|i| i.episode.clone())
+                    // an episode with a title shows the format best
+                    .min_by_key(|e| e.title.is_empty())?;
                 let show = p.show.as_ref()?;
                 Some((show.name.clone(), show.year(), ep))
             })
@@ -453,6 +463,21 @@ impl RenameWindow {
 
     fn do_rename(&mut self, context: &ComponentContext<Self>) {
         let (done, errors) = apply(&self.plans);
+        let count = done.len();
+        // Files given by name are known by their new names from now on.
+        for (from, to) in &done {
+            for p in self.paths.iter_mut().filter(|p| *p == from) {
+                *p = to.clone();
+            }
+        }
+        let mut problems: Vec<String> = errors;
+        if let Some(h) = &self.history {
+            match episodist::history::record(h, done) {
+                Ok(()) if count > 0 => self.last_renamed = count,
+                Ok(()) => {}
+                Err(e) => problems.push(format!("{}: {e:#}", tr("nejde uložit pro vrácení", "cannot keep for undo"))),
+            }
+        }
         // Remember the format, the checkbox and the shows picked by hand.
         self.config.naming.template = self.template.clone();
         self.config.naming.subtitle_language =
@@ -464,21 +489,38 @@ impl RenameWindow {
                 self.config.remember_show(&p.hint.name, show.id, &show.label());
             }
         }
-        let saved = self.config.save(&self.config_path);
-        if errors.is_empty() && saved.is_ok() {
-            let _ = context.close_window();
-            return;
+        if let Err(e) = self.config.save(&self.config_path) {
+            problems.push(format!("config.json: {e:#}"));
         }
-        let mut lines: Vec<String> = errors;
-        if let Err(e) = saved {
-            lines.push(format!("config.json: {e:#}"));
+        self.notice = Some(format!("{} {count}.", tr("Přejmenováno souborů:", "Files renamed:")));
+        // what is left (failed, unchecked) shows in the new plan
+        self.load(context);
+        if !problems.is_empty() {
+            self.error = Some(problems.join("\n"));
         }
-        self.error = Some(format!(
-            "{} {done}. {}",
-            tr("Přejmenováno souborů:", "Files renamed:"),
-            lines.join("\n")
-        ));
-        self.replan(context);
+    }
+
+    fn do_undo(&mut self, context: &ComponentContext<Self>) {
+        let Some(h) = self.history.clone() else { return };
+        let batch = episodist::history::last(&h);
+        match episodist::history::undo_last(&h) {
+            Ok((done, problems)) => {
+                if let Some(batch) = batch {
+                    for (from, to) in &batch.renames {
+                        for p in self.paths.iter_mut().filter(|p| *p == to) {
+                            *p = from.clone();
+                        }
+                    }
+                }
+                self.last_renamed = episodist::history::last(&h).map_or(0, |b| b.renames.len());
+                self.notice = Some(format!("{} {done}.", tr("Vráceno původních názvů:", "Names given back:")));
+                self.load(context);
+                if !problems.is_empty() {
+                    self.error = Some(problems.join("\n"));
+                }
+            }
+            Err(e) => self.error = Some(format!("{e:#}")),
+        }
     }
 
     fn is_pending(&self, g: usize) -> bool {
@@ -676,6 +718,9 @@ impl Component for RenameWindow {
             walking: false,
             progress: None,
             walk_total: 0,
+            history: episodist::history::default_path(),
+            last_renamed: 0,
+            notice: None,
             template: config.naming.template.clone(),
             formats: Self::all_formats(&config),
             remove_language: config.naming.subtitle_language == SubtitleLanguage::Remove,
@@ -690,6 +735,7 @@ impl Component for RenameWindow {
             task: None,
             config,
         };
+        me.last_renamed = me.history.as_deref().and_then(episodist::history::last).map_or(0, |b| b.renames.len());
         me.load(context);
         me
     }
@@ -737,6 +783,7 @@ impl Component for RenameWindow {
                 }
             }
             Msg::Dropped(_) => {}
+            Msg::Undo => self.do_undo(context),
             Msg::Progress(done, total, name) => {
                 if self.loading {
                     self.progress = Some((done, total, name));
@@ -1090,7 +1137,14 @@ impl Component for RenameWindow {
             .border_thickness(Thickness::new(0.0, 0.0, 0.0, 2.0))
             .corner_radius(CornerRadius::new(6.0, 6.0, 0.0, 0.0))
             .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
-            .content(Grid::new().columns(columns()).column_spacing(8.0).children(head));
+            .content(
+                Grid::new()
+                    .columns(columns())
+                    .column_spacing(8.0)
+                    // one show: the empty fold column still has its spacing, take it back
+                    .margin(Thickness::new(if fold_width > 0.0 { 0.0 } else { -8.0 }, 0.0, 0.0, 0.0))
+                    .children(head),
+            );
         let sections = self.plans.len() > 1;
         for g in 0..self.plans.len() {
             let plan = &self.plans[g];
@@ -1376,7 +1430,7 @@ impl Component for RenameWindow {
                     Border::new()
                         .border_brush(ThemeBrush::CardStroke)
                         .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
-                        .padding(Thickness::new(50.0, 0.0, 6.0, 0.0))
+                        .padding(Thickness::new(36.0, 0.0, 6.0, 0.0))
                         .content(Grid::new()
                         .columns([GridLength::Auto.max(520.0), GridLength::Auto, GridLength::STAR])
                         .column_spacing(12.0)
@@ -1403,7 +1457,8 @@ impl Component for RenameWindow {
             .columns(columns())
             .rows(vec![GridLength::Auto.min(26.0); (row + 1).max(0) as usize])
             .column_spacing(8.0)
-            .margin(Thickness::new(6.0, 0.0, 6.0, 0.0))
+            // one show: the empty fold column still has its spacing, take it back
+            .margin(Thickness::new(if fold_width > 0.0 { 6.0 } else { -2.0 }, 0.0, 6.0, 0.0))
             .children(cells);
         let body: View = if self.loading && self.plans.is_empty() {
             StackPanel::new()
@@ -1456,6 +1511,20 @@ impl Component for RenameWindow {
             left_parts.push(l.into());
         }
         left_parts.push(TextBlock::new().text(summary).font_size(12.0).into());
+        if self.last_renamed > 0 {
+            left_parts.push(
+                HyperlinkButton::new()
+                    .margin(Thickness::new(-12.0, -4.0, 0.0, -6.0))
+                    .content(TextBlock::new().font_size(12.0).text(format!(
+                        "{} ({})",
+                        tr("Vrátit poslední přejmenování", "Undo the last renaming"),
+                        self.last_renamed
+                    )))
+                    .is_enabled(!self.loading)
+                    .on_click(context.callback(|()| Msg::Undo))
+                    .into(),
+            );
+        }
         let left = StackPanel::new().vertical_alignment(VerticalAlignment::Center).children(left_parts);
         let footer = Grid::new()
             .grid_row(4)
@@ -1468,13 +1537,14 @@ impl Component for RenameWindow {
                     .grid_column(1)
                     .min_width(120.0)
                     .style(ButtonStyle::Accent)
-                    .content(tr("Přejmenovat", "Rename"))
+                    .content(if rename > 0 { format!("{} {rename}", tr("Přejmenovat", "Rename")) } else { tr("Přejmenovat", "Rename").to_string() })
                     .is_enabled(!self.loading && rename > 0)
                     .on_click(context.callback(|()| Msg::Rename)),
                 Button::new()
                     .grid_column(2)
                     .min_width(120.0)
-                    .content(tr("Zrušit", "Cancel"))
+                    // nothing done yet: cancel; renamed (or undone): close
+                    .content(if self.notice.is_some() { tr("Zavřít", "Close") } else { tr("Zrušit", "Cancel") })
                     .on_click(context.callback(|()| Msg::Cancel)),
             ));
 
@@ -1486,6 +1556,12 @@ impl Component for RenameWindow {
             .is_open(self.error.is_some())
             .is_closable(false);
 
+        let notice = InfoBar::new()
+            .severity(InfoBarSeverity::Success)
+            .message(self.notice.clone().unwrap_or_default())
+            .is_open(self.notice.is_some() && self.error.is_none())
+            .is_closable(false);
+        let error = StackPanel::new().grid_row(3).children((error, notice));
         let parts: Vec<View> = vec![header.into(), format.into(), body, error.into(), footer.into()];
         let root = Grid::new()
             .rows([GridLength::Auto, GridLength::Auto, GridLength::STAR, GridLength::Auto, GridLength::Auto])

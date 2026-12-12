@@ -74,6 +74,8 @@ enum Command {
     },
     /// List the name formats (presets and your own)
     Formats,
+    /// Give the files of the last renaming their names back
+    Undo,
     /// Open the rename window (Windows)
     Gui {
         /// Episode files, subtitle files or folders
@@ -123,6 +125,28 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Formats => {
             print_formats(&config);
             Ok(ExitCode::SUCCESS)
+        }
+        Command::Undo => {
+            let Some(history) = episodist::history::default_path() else {
+                anyhow::bail!("no place for the history (LOCALAPPDATA / HOME not set)");
+            };
+            let Some(batch) = episodist::history::last(&history) else {
+                println!("Nothing to undo.");
+                return Ok(ExitCode::SUCCESS);
+            };
+            for (from, to) in &batch.renames {
+                println!("  {}\n    → {}", file_name(to), file_name(from));
+            }
+            if std::io::stdin().is_terminal() && !confirm(&format!("Undo renaming {} file(s)? [y/N] ", batch.renames.len()))? {
+                println!("Nothing changed.");
+                return Ok(ExitCode::SUCCESS);
+            }
+            let (done, errors) = episodist::history::undo_last(&history)?;
+            for e in &errors {
+                eprintln!("skipped: {e}");
+            }
+            println!("Gave {done} file(s) their names back.");
+            Ok(if errors.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
         }
         Command::Rename {
             paths,
@@ -304,7 +328,12 @@ fn rename(req: Request, rules: &Rules, config: &mut Config, config_path: &Path) 
     for e in &errors {
         eprintln!("error: {e}");
     }
-    println!("Renamed {done} file(s).");
+    println!("Renamed {} file(s). To undo: episodist undo", done.len());
+    if let Some(history) = episodist::history::default_path()
+        && let Err(e) = episodist::history::record(&history, done)
+    {
+        eprintln!("warning: cannot keep the names for undo: {e:#}");
+    }
 
     // Remember the format and shows picked by hand.
     config.naming.template = req.template;

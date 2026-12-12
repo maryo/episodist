@@ -3,6 +3,7 @@
 
 pub mod config;
 pub mod detect;
+pub mod history;
 pub mod naming;
 pub mod parse;
 pub mod plan;

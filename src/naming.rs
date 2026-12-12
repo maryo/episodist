@@ -327,6 +327,23 @@ pub fn is_placeholder(title: &str) -> bool {
     }
 }
 
+static NUMBERING_SEP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*(?:[:–—]|\s-\s|\.\s)\s*").unwrap());
+
+/// "Capítulo 01: Cubos" → "Cubos", "Chapter 3 – The Sin" → "The Sin", "3. díl: Návrat" → "Návrat":
+/// the numbering in front of a real title. Other titles stay as they are.
+pub fn strip_numbering(title: &str) -> &str {
+    for m in NUMBERING_SEP.find_iter(title) {
+        let (prefix, rest) = (&title[..m.start()], &title[m.end()..]);
+        if prefix.len() > 30 {
+            break;
+        }
+        if !prefix.trim().is_empty() && is_placeholder(prefix) && !rest.trim().is_empty() && !is_placeholder(rest) {
+            return rest.trim();
+        }
+    }
+    title
+}
+
 static PART_SUFFIX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\s*[(\[]?\s*(?:part|pt\.?|část)?\s*\d+\s*[)\]]?\s*$").unwrap());
 
@@ -417,6 +434,21 @@ pub fn subtitle_name(new_stem: &str, tags: &[&str], ext: &str, lang: SubtitleLan
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn numbering_in_titles() {
+        use super::strip_numbering as s;
+        assert_eq!(s("Capítulo 01: Cubos"), "Cubos");
+        assert_eq!(s("Chapter 3: The Sin"), "The Sin");
+        assert_eq!(s("Chapter Three – The Sin"), "The Sin");
+        assert_eq!(s("Part 2 - Homecoming"), "Homecoming");
+        assert_eq!(s("3. díl: Návrat"), "Návrat");
+        // nothing to take off
+        assert_eq!(s("Solitude"), "Solitude");
+        assert_eq!(s("Mr. Robot: Pilot"), "Mr. Robot: Pilot");
+        assert_eq!(s("Episode 10"), "Episode 10");
+        assert_eq!(s("Star Wars: A New Hope"), "Star Wars: A New Hope");
+    }
+
     use super::*;
 
     fn vars<'a>(eps: &'a [u32], title: &'a str) -> Vars<'a> {
