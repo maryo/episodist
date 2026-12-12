@@ -228,6 +228,8 @@ enum Msg {
     Progress(usize, usize, String),
     // show or hide the files of a section that are named right
     Toggle(usize),
+    // the mouse over a show's line (its ✎ shows)
+    Hover(Option<usize>),
     // the list of shows to pick, above the table: one box each, the candidates shown on
     // entering it, typing searches TVmaze
     PickFocus(usize),
@@ -275,6 +277,8 @@ struct RenameWindow {
     error: Option<String>,
     /// The show whose name is replaced by a box to pick another one ("Change…")
     changing: Option<usize>,
+    /// The show's line under the mouse
+    hovered: Option<usize>,
     pending: Vec<Ambiguous>,
     custom: Option<String>,
     task: Option<ComponentTask>,
@@ -692,6 +696,7 @@ impl Component for RenameWindow {
             loading: false,
             error: None,
             changing: None,
+            hovered: None,
             pending: Vec::new(),
             custom: None,
             task: None,
@@ -748,6 +753,7 @@ impl Component for RenameWindow {
                     self.progress = Some((done, total, name));
                 }
             }
+            Msg::Hover(g) => self.hovered = g,
             Msg::Toggle(g) => {
                 let open = self.is_open(g);
                 self.open.insert(g, !open);
@@ -1203,12 +1209,18 @@ impl Component for RenameWindow {
                     counts.push(format!("{} {}", fine.len(), tr("v pořádku", "fine")));
                 }
                 cells.push(
-                    Grid::new()
+                    // ✎ shows when the mouse is over the line (it keeps its place, nothing moves)
+                    Border::new()
                         .grid_row(row)
                         .grid_column(2)
                         .grid_column_span(3)
-                        .columns([GridLength::Auto.max(460.0), GridLength::Auto, GridLength::Auto, GridLength::STAR])
-                        .column_spacing(12.0)
+                        .background(Color::transparent())
+                        .on_pointer_entered(context.callback(move |_| Msg::Hover(Some(g))))
+                        .on_pointer_exited(context.callback(move |_| Msg::Hover(None)))
+                        .content(Grid::new()
+                        // name, ✎ right after it, the counts at the right end
+                        .columns([GridLength::Auto.max(460.0), GridLength::Auto, GridLength::STAR, GridLength::Auto])
+                        .column_spacing(4.0)
                         .vertical_alignment(VerticalAlignment::Center)
                         .children((
                             StackPanel::new()
@@ -1229,16 +1241,17 @@ impl Component for RenameWindow {
                                     .collect::<Vec<View>>(),
                                 )
                                 .tooltip(show_tip(plan)),
-                            quiet(counts, 12.0).grid_column(1).vertical_alignment(VerticalAlignment::Center),
+                            quiet(counts, 12.0).grid_column(3).vertical_alignment(VerticalAlignment::Center),
                             Button::new()
-                                .grid_column(2)
+                                .grid_column(1)
                                 .style(ButtonStyle::Subtle)
                                 .padding(Thickness::new(6.0, 4.0, 6.0, 4.0))
-                                .content(FontIcon::new().glyph("\u{E70F}").font_size(12.0).opacity(0.7))
+                                .content(FontIcon::new().glyph("\u{E70F}").font_size(12.0))
+                                .opacity(if self.hovered == Some(g) { 0.7 } else { 0.0 })
                                 .is_enabled(!self.loading)
                                 .on_click(context.callback(move |()| Msg::OtherOpen(g)))
                                 .tooltip(tr("Jiný seriál…", "Other show…")),
-                        ))
+                        )))
                         .into(),
                 );
                 // "Change…": the box to pick another show in place of the title
