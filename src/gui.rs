@@ -588,9 +588,26 @@ impl RenameWindow {
             // A line under each show; the last one has none.
             let separator = if i + 1 < count { 1.0 } else { 0.0 };
             let poster = s.image.as_ref().and_then(|i| i.medium.clone());
-            let poster: View = match Image::new().width(48.0).height(68.0).stretch(Stretch::UniformToFill).source_optional(poster) {
-                Ok(img) => img.into(),
-                Err(_) => Border::new().width(48.0).into(),
+            let placeholder = || -> View {
+                Border::new()
+                    .width(48.0)
+                    .height(68.0)
+                    .content(
+                        FontIcon::new()
+                            .glyph("\u{E7F4}")
+                            .font_size(20.0)
+                            .opacity(0.4)
+                            .horizontal_alignment(HorizontalAlignment::Center)
+                            .vertical_alignment(VerticalAlignment::Center),
+                    )
+                    .into()
+            };
+            let poster: View = match poster {
+                Some(url) => match Image::new().width(48.0).height(68.0).stretch(Stretch::UniformToFill).source(url) {
+                    Ok(img) => img.into(),
+                    Err(_) => placeholder(),
+                },
+                None => placeholder(),
             };
             DataItem::new(i.to_string(), s.label()).content(
                 Border::new()
@@ -1522,23 +1539,9 @@ impl Component for RenameWindow {
                         )
                         .into(),
                 );
-                // none of them: search TVmaze
-                cells.push(
-                    Button::new()
-                        .grid_row(r)
-                        .grid_column(2)
-                        .margin(Thickness::new(0.0, 2.0, 0.0, 2.0))
-                        .content(StackPanel::new().orientation(Orientation::Horizontal).spacing(6.0).children((
-                            FontIcon::new().glyph("\u{E721}").font_size(12.0),
-                            TextBlock::new().text(tr("Hledat…", "Search…")),
-                        )))
-                        .is_enabled(!self.loading)
-                        .on_click(context.callback(move |()| Msg::OtherOpen(g)))
-                        .into(),
-                );
             }
             let list = Grid::new()
-                .columns([GridLength::Auto.max(320.0), GridLength::Pixel(300.0), GridLength::Auto])
+                .columns([GridLength::Auto.max(320.0), GridLength::Pixel(340.0), GridLength::STAR])
                 .rows(vec![GridLength::Auto; count])
                 .column_spacing(16.0)
                 .margin(Thickness::new(10.0, 0.0, 6.0, 0.0))
