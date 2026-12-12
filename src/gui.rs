@@ -14,6 +14,14 @@ use windows_reactor::*;
 
 // ------------------------------------------------------------------ language
 
+/// What makes folders seasons of one show: the same TVmaze show (or the same name, not found).
+fn show_key(plan: &GroupPlan) -> String {
+    match &plan.show {
+        Some(s) => format!("tvmaze:{}", s.id),
+        None => format!("name:{}", norm(&plan.hint.name)),
+    }
+}
+
 /// The show of a section: name, year and channel, genres, and its folder.
 fn show_tip(plan: &GroupPlan) -> String {
     let mut lines = Vec::new();
@@ -215,7 +223,7 @@ enum Msg {
     Check(usize, usize, bool),
     CheckSubtitle(usize, usize, usize, bool),
     /// everything (None) or one show's section
-    CheckAll(Option<usize>, bool),
+    CheckAll(Option<Vec<usize>>, bool),
     Format(Option<usize>),
     LanguageCode(bool),
     Rename,
@@ -236,6 +244,8 @@ enum Msg {
     Progress(usize, usize, String),
     // show or hide the files of a section that are named right
     Toggle(usize),
+    // fold or unfold a show with several seasons
+    ToggleShow(String),
     // the mouse over a show's line (its ✎ shows)
     Hover(Option<usize>),
     // the list of shows to pick, above the table: one box each, the candidates shown on
@@ -287,6 +297,8 @@ struct RenameWindow {
     changing: Option<usize>,
     /// The show's line under the mouse
     hovered: Option<usize>,
+    /// Shows with several seasons folded by hand
+    show_open: HashMap<String, bool>,
     pending: Vec<Ambiguous>,
     custom: Option<String>,
     task: Option<ComponentTask>,
@@ -455,9 +467,10 @@ impl RenameWindow {
 
     /// State of the "all" checkbox: everything, nothing, or some (None) of the rows that rename something.
     /// Checked state of everything (`group` None) or of one show's section.
-    fn all_checked(&self, group: Option<usize>) -> Option<bool> {
+    /// Checked state of everything (None) or of some folders.
+    fn all_checked(&self, groups: Option<&[usize]>) -> Option<bool> {
         let mut states = Vec::new();
-        let plans = self.plans.iter().enumerate().filter(|(g, _)| group.is_none_or(|x| x == *g));
+        let plans = self.plans.iter().enumerate().filter(|(g, _)| groups.is_none_or(|x| x.contains(g)));
         for item in plans.flat_map(|(_, p)| &p.items) {
             if let Action::Rename(dst) = &item.action {
                 if *dst != item.src {
@@ -705,6 +718,7 @@ impl Component for RenameWindow {
             error: None,
             changing: None,
             hovered: None,
+            show_open: HashMap::new(),
             pending: Vec::new(),
             custom: None,
             task: None,
@@ -762,6 +776,10 @@ impl Component for RenameWindow {
                 }
             }
             Msg::Hover(g) => self.hovered = g,
+            Msg::ToggleShow(k) => {
+                let open = self.show_open.get(&k).copied().unwrap_or(true);
+                self.show_open.insert(k, !open);
+            }
             Msg::Toggle(g) => {
                 let open = self.is_open(g);
                 self.open.insert(g, !open);
@@ -845,9 +863,9 @@ impl Component for RenameWindow {
                     }
                 }
             }
-            Msg::CheckAll(group, on) => {
+            Msg::CheckAll(groups, on) => {
                 // A click on a partly checked box: WinUI reports "checked" — select everything.
-                let plans = self.plans.iter_mut().enumerate().filter(|(g, _)| group.is_none_or(|x| x == *g));
+                let plans = self.plans.iter_mut().enumerate().filter(|(g, _)| groups.as_ref().is_none_or(|x| x.contains(g)));
                 for item in plans.flat_map(|(_, p)| &mut p.items) {
                     if matches!(item.action, Action::Rename(_)) {
                         item.checked = on;
@@ -1014,7 +1032,21 @@ impl Component for RenameWindow {
         }
         let (need_old, need_new) = (need_old as f64 * 7.4, need_new as f64 * 7.8);
         // first column: ▾ / ▸ to fold a show's section (none with one show)
-        let fold_width = if self.plans.len() > 1 { 16.0 } else { 0.0 };
+        // shows with several seasons: one line for the show, its seasons under it (one more fold)
+        let mut per_show: HashMap<String, Vec<usize>> = HashMap::new();
+        for (g, p) in self.plans.iter().enumerate() {
+            if !self.is_pending(g) {
+                per_show.entry(show_key(p)).or_default().push(g);
+            }
+        }
+        let mut shown_key: Option<String> = None;
+        let fold_width = if self.plans.len() <= 1 {
+            0.0
+        } else if per_show.values().any(|v| v.len() > 1) {
+            32.0
+        } else {
+            16.0
+        };
         // The two columns share the width equally, but neither takes more than it needs; what one
         // does not need goes to the other. So a short column stays whole and only the long one
         // shortens (ending with "…", the whole name in its tooltip).
@@ -1159,19 +1191,139 @@ impl Component for RenameWindow {
             // a section shows its files when there is something to do, or when opened by hand
             let expanded = self.is_open(g);
             if sections {
+                // A show with several seasons: one line for the show, its seasons under it.
+                let key = show_key(plan);
+                let seasons: Vec<usize> = per_show.get(&key).cloned().unwrap_or_default();
+                let nested = seasons.len() > 1;
+                if nested && shown_key.as_deref() != Some(key.as_str()) {
+                    shown_key = Some(key.clone());
+                    let first = seasons[0];
+                    let show_open = self.show_open.get(&key).copied().unwrap_or(true);
+                    let (mut renames, mut fine_n) = (0, 0);
+                    for &s in &seasons {
+                        let (r, f) = self.group_counts(s);
+                        renames += r;
+                        fine_n += f;
+                    }
+                    let todo_any = renames > 0;
+                    row += 1;
+                    section_rows.push(row);
+                    cells.push(
+                        Border::new()
+                            .grid_row(row)
+                            .grid_column_span(5)
+                            .margin(Thickness::new(-6.0, 0.0, -6.0, 0.0))
+                            .background(ThemeBrush::SolidBackground)
+                            .opacity(0.5)
+                            .into(),
+                    );
+                    cells.push(line(row));
+                    let k = key.clone();
+                    cells.push(
+                        Button::new()
+                            .grid_row(row)
+                            .style(ButtonStyle::Subtle)
+                            .padding(Thickness::uniform(0.0))
+                            .width(16.0)
+                            .height(24.0)
+                            .horizontal_alignment(HorizontalAlignment::Left)
+                            .content(FontIcon::new().glyph(if show_open { "\u{E70D}" } else { "\u{E76C}" }).font_size(10.0))
+                            .on_click(context.callback(move |()| Msg::ToggleShow(k.clone())))
+                            .tooltip(if show_open { tr("Sbalit", "Fold") } else { tr("Rozbalit", "Unfold") }),
+                    );
+                    if todo_any {
+                        let all = seasons.clone();
+                        cells.push(
+                            CheckBox::new()
+                                .grid_row(row)
+                                .grid_column(1)
+                                .is_checked(self.all_checked(Some(&seasons)))
+                                .width(20.0)
+                                .min_width(0.0)
+                                .min_height(24.0)
+                                .is_enabled(!self.loading)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .on_is_checked_changed(
+                                    context.callback(move |v: Option<bool>| Msg::CheckAll(Some(all.clone()), v != Some(false))),
+                                )
+                                .into(),
+                        );
+                    } else {
+                        cells.push(tick(row).into());
+                    }
+                    let name = plan.show.as_ref().map_or_else(|| plan.hint.name.clone(), |s| s.label());
+                    let mut counts = Vec::new();
+                    if renames > 0 {
+                        counts.push(format!("{renames} {}", tr("k přejmenování", "to rename")));
+                    }
+                    if fine_n > 0 {
+                        counts.push(format!("{fine_n} {}", tr("v pořádku", "fine")));
+                    }
+                    if seasons.contains(&self.changing.unwrap_or(usize::MAX)) {
+                        cells.push(
+                            self.change_row(first, context)
+                                .grid_row(row)
+                                .grid_column(2)
+                                .grid_column_span(3)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .into(),
+                        );
+                    } else {
+                        let hovered = self.hovered == Some(first);
+                        cells.push(
+                            Border::new()
+                                .grid_row(row)
+                                .grid_column(2)
+                                .grid_column_span(2)
+                                .background(Color::transparent())
+                                .on_pointer_entered(context.callback(move |_| Msg::Hover(Some(first))))
+                                .on_pointer_exited(context.callback(move |_| Msg::Hover(None)))
+                                .content(
+                                    Grid::new()
+                                        .columns([GridLength::Auto.max(460.0), GridLength::Auto, GridLength::STAR])
+                                        .column_spacing(4.0)
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .children((
+                                            TextBlock::new()
+                                                .text(name)
+                                                .font_weight(FontWeight::SEMI_BOLD)
+                                                .text_trimming(TextTrimming::CharacterEllipsis)
+                                                .vertical_alignment(VerticalAlignment::Center)
+                                                .tooltip(show_tip(plan)),
+                                            Button::new()
+                                                .grid_column(1)
+                                                .style(ButtonStyle::Subtle)
+                                                .padding(Thickness::new(6.0, 4.0, 6.0, 4.0))
+                                                .content(FontIcon::new().glyph("\u{E70F}").font_size(12.0))
+                                                .opacity(if hovered { 0.7 } else { 0.0 })
+                                                .is_enabled(!self.loading)
+                                                .on_click(context.callback(move |()| Msg::OtherOpen(first)))
+                                                .tooltip(tr("Jiný seriál…", "Other show…")),
+                                        )),
+                                )
+                                .into(),
+                        );
+                        cells.push(quiet(counts, 12.0).grid_row(row).grid_column(4).vertical_alignment(VerticalAlignment::Center).into());
+                    }
+                }
+                if nested && !self.show_open.get(&key).copied().unwrap_or(true) {
+                    continue;
+                }
                 let (renames, _) = self.group_counts(g);
                 row += 1;
                 section_rows.push(row);
-                // the show's line, set apart a little from its files
-                cells.push(
-                    Border::new()
-                        .grid_row(row)
-                        .grid_column_span(5)
-                        .margin(Thickness::new(-6.0, 0.0, -6.0, 0.0))
-                        .background(ThemeBrush::SolidBackground)
-                        .opacity(0.5)
-                        .into(),
-                );
+                // the show's line, set apart a little from its files (a season's line: not)
+                if !nested {
+                    cells.push(
+                        Border::new()
+                            .grid_row(row)
+                            .grid_column_span(5)
+                            .margin(Thickness::new(-6.0, 0.0, -6.0, 0.0))
+                            .background(ThemeBrush::SolidBackground)
+                            .opacity(0.5)
+                            .into(),
+                    );
+                }
                 cells.push(line(row));
                 // ▾ / ▸ opens or closes the section, e.g. once looked through
                 cells.push(
@@ -1181,6 +1333,8 @@ impl Component for RenameWindow {
                         .padding(Thickness::uniform(0.0))
                         .width(16.0)
                         .height(24.0)
+                        .horizontal_alignment(HorizontalAlignment::Left)
+                        .margin(Thickness::new(if nested { 16.0 } else { 0.0 }, 0.0, 0.0, 0.0))
                         .content(FontIcon::new().glyph(if expanded { "\u{E70D}" } else { "\u{E76C}" }).font_size(10.0))
                         .on_click(context.callback(move |()| Msg::Toggle(g)))
                         .tooltip(if expanded { tr("Sbalit", "Fold") } else { tr("Rozbalit", "Unfold") }),
@@ -1190,14 +1344,14 @@ impl Component for RenameWindow {
                         CheckBox::new()
                             .grid_row(row)
                             .grid_column(1)
-                            .is_checked(self.all_checked(Some(g)))
+                            .is_checked(self.all_checked(Some(&[g])))
                             .width(20.0)
                             .min_width(0.0)
                             .min_height(24.0)
                             .is_enabled(!self.loading)
                             .vertical_alignment(VerticalAlignment::Center)
                             .on_is_checked_changed(
-                                context.callback(move |v: Option<bool>| Msg::CheckAll(Some(g), v != Some(false))),
+                                context.callback(move |v: Option<bool>| Msg::CheckAll(Some(vec![g]), v != Some(false))),
                             )
                             .into(),
                     );
@@ -1207,7 +1361,7 @@ impl Component for RenameWindow {
                 // "Nocturne (2026, Apple TV) · Season 1", the whole folder in the tooltip
                 let folder = file_name(&plan.dir);
                 let name = plan.show.as_ref().map_or_else(|| plan.hint.name.clone(), |s| s.label());
-                let subfolder = (norm(&folder) != norm(&plan.hint.name) && folder != name).then_some(folder);
+                let subfolder = (norm(&folder) != norm(&plan.hint.name) && folder != name).then_some(folder.clone());
                 // what is in it, quietly: "3 to rename | 8 fine"
                 let mut counts = Vec::new();
                 if renames > 0 {
@@ -1262,8 +1416,22 @@ impl Component for RenameWindow {
                         )))
                         .into(),
                 );
-                // "Change…": the box to pick another show in place of the title (and its counts)
-                if self.changing == Some(g) {
+                if nested {
+                    // a season under its show: just the folder ("Season 2")
+                    cells.pop();
+                    cells.push(
+                        TextBlock::new()
+                            .grid_row(row)
+                            .grid_column(2)
+                            .grid_column_span(2)
+                            .text(folder)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .tooltip(plan.dir.display().to_string())
+                            .into(),
+                    );
+                    cells.push(quiet(counts, 12.0).grid_row(row).grid_column(4).vertical_alignment(VerticalAlignment::Center).into());
+                } else if self.changing == Some(g) {
+                    // "Change…": the box to pick another show in place of the title (and its counts)
                     cells.pop();
                     cells.push(
                         self.change_row(g, context)
