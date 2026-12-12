@@ -264,6 +264,8 @@ enum Msg {
     Refresh,
     // pick folders with the system's dialog
     Browse,
+    // the window got wider or narrower
+    Width(f64),
     // empty the list
     Clear,
     // give the files of the last renaming their names back
@@ -325,6 +327,8 @@ struct RenameWindow {
     changing: Option<usize>,
     /// The show's line under the mouse
     hovered: Option<usize>,
+    /// The window's width: narrow, the buttons show only their icons
+    width: f64,
     /// Shows with several seasons folded by hand
     show_open: HashMap<String, bool>,
     pending: Vec<Ambiguous>,
@@ -762,6 +766,7 @@ impl Component for RenameWindow {
             error: None,
             changing: None,
             hovered: None,
+            width: 780.0,
             show_open: HashMap::new(),
             pending: Vec::new(),
             custom: None,
@@ -825,6 +830,7 @@ impl Component for RenameWindow {
                 self.open.clear();
                 self.show_open.clear();
             }
+            Msg::Width(w) => self.width = w,
             Msg::Browse => {
                 let picked = pick_folders(tr("Vyber složky se seriály", "Pick folders with shows"));
                 let mut added = false;
@@ -1005,15 +1011,11 @@ impl Component for RenameWindow {
 
     fn view(&self, _input: &Input, context: &mut ViewContext<Self>) -> View {
         // Header: what the window is for; the shows are in the table
-        let mut header_parts: Vec<View> = vec![
-            TextBlock::new()
-                .text(tr("Přejmenování dílů", "Rename episodes"))
-                .font_size(20.0)
-                .font_weight(FontWeight::SEMI_BOLD)
-                .text_trimming(TextTrimming::CharacterEllipsis)
-                .vertical_alignment(VerticalAlignment::Center)
-                .into(),
-        ];
+        // no heading: the window's title says Episodist, the buttons stand on the right
+        // (a narrow window: their icons only, the names in tooltips)
+        let narrow = self.width < 720.0;
+        context.on_window_size(context.callback(|s: WindowSize| Msg::Width(s.width)));
+        let mut header_parts: Vec<View> = Vec::new();
         // Undo the last renaming (kept between runs).
         if self.last_renamed > 0 {
             header_parts.push(
@@ -1033,51 +1035,42 @@ impl Component for RenameWindow {
                     )),
             );
         }
-        // Ask TVmaze again: answers are kept between runs (an hour to a week).
-        if !self.paths.is_empty() {
-        header_parts.push(
-            Button::new()
-                .grid_column(4)
-                .content(StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
-                    FontIcon::new().glyph("\u{E72C}").font_size(14.0),
-                    TextBlock::new().text(tr("Načíst z TVmaze", "Reload from TVmaze")),
+        // A button with an icon and its name; in a narrow window just the icon, the name in a tooltip.
+        let tool = |column: i32, glyph: &'static str, label: &'static str, tip: Option<&'static str>, enabled: bool, msg: fn() -> Msg| -> View {
+            let button = Button::new()
+                .grid_column(column)
+                .content(StackPanel::new().orientation(Orientation::Horizontal).spacing(if narrow { 0.0 } else { 8.0 }).children((
+                    FontIcon::new().glyph(glyph).font_size(14.0),
+                    TextBlock::new().text(if narrow { "" } else { label }),
                 )))
-                .is_enabled(!self.loading && self.engine.is_some())
-                .on_click(context.callback(|()| Msg::Refresh))
-                .tooltip(tr(
+                .is_enabled(enabled)
+                .on_click(context.callback(move |()| msg()));
+            match (narrow, tip) {
+                (_, Some(tip)) => button.tooltip(tip),
+                (true, None) => button.tooltip(label),
+                (false, None) => button.into(),
+            }
+        };
+        // Pick folders with the system's dialog (besides dropping them, or the context menu).
+        header_parts.push(tool(3, "\u{E838}", tr("Přidat složku…", "Add folder…"), None, !self.loading, || Msg::Browse));
+        if !self.paths.is_empty() {
+            // Ask TVmaze again: answers are kept between runs (an hour to a week).
+            header_parts.push(tool(
+                4,
+                "\u{E72C}",
+                tr("Načíst z TVmaze", "Reload from TVmaze"),
+                Some(tr(
                     "Znovu načíst seriály a díly z TVmaze (jinak se pamatují hodinu až týden)",
                     "Load the shows and episodes from TVmaze again (otherwise kept for an hour to a week)",
                 )),
-        );
-        }
-        // Pick folders with the system's dialog (besides dropping them, or the context menu).
-        header_parts.push(
-            Button::new()
-                .grid_column(3)
-                .content(StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
-                    FontIcon::new().glyph("\u{E838}").font_size(14.0),
-                    TextBlock::new().text(tr("Přidat složku…", "Add folder…")),
-                )))
-                .is_enabled(!self.loading)
-                .on_click(context.callback(|()| Msg::Browse))
-                .into(),
-        );
-        // Empty the window, to start again with other folders.
-        if !self.paths.is_empty() {
-            header_parts.push(
-                Button::new()
-                    .grid_column(5)
-                    .content(StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
-                        FontIcon::new().glyph("\u{E894}").font_size(14.0),
-                        TextBlock::new().text(tr("Vyprázdnit", "Empty")),
-                    )))
-                    .is_enabled(!self.loading)
-                    .on_click(context.callback(|()| Msg::Clear))
-                    .into(),
-            );
+                !self.loading && self.engine.is_some(),
+                || Msg::Refresh,
+            ));
+            // Empty the window, to start again with other folders.
+            header_parts.push(tool(5, "\u{E894}", tr("Vyprázdnit", "Empty"), None, !self.loading, || Msg::Clear));
         }
         let header = Grid::new()
-            .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto, GridLength::Auto, GridLength::Auto, GridLength::Auto])
+            .columns([GridLength::Auto, GridLength::Auto, GridLength::Auto, GridLength::Auto, GridLength::Auto, GridLength::Auto])
             .column_spacing(8.0)
             .children(header_parts);
 
@@ -1085,13 +1078,18 @@ impl Component for RenameWindow {
         let mut format_items: Vec<String> = self.formats.iter().map(|t| self.example(t)).collect();
         format_items.push(tr("Vlastní…", "Own…").to_string());
         let format = ComboBox::new()
-            .grid_row(1)
             .header(tr("Formát názvu", "Name format"))
             .items_source(format_items)
             .selected_index(self.formats.iter().position(|t| *t == self.template))
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .is_enabled(!self.loading)
             .on_selection_changed(context.callback(Msg::Format));
+        // the format on the left, the buttons on its right, in one line
+        let format = Grid::new()
+            .grid_row(1)
+            .columns([GridLength::STAR, GridLength::Auto])
+            .column_spacing(16.0)
+            .children((format, header.grid_column(1).vertical_alignment(VerticalAlignment::Bottom)));
 
         // [x] | current name | (i) | new name
         // How wide each name column would like to be (about 7.8 px a character of 14 px text).
@@ -1885,9 +1883,9 @@ impl Component for RenameWindow {
             .is_open(self.notice.is_some() && self.error.is_none())
             .is_closable(false);
         let error = StackPanel::new().grid_row(3).children((error, notice));
-        let parts: Vec<View> = vec![header.into(), format.into(), body, error.into(), footer.into()];
+        let parts: Vec<View> = vec![format.into(), body, error.into(), footer.into()];
         let root = Grid::new()
-            .rows([GridLength::Auto, GridLength::Auto, GridLength::STAR, GridLength::Auto, GridLength::Auto])
+            .rows([GridLength::Pixel(0.0), GridLength::Auto, GridLength::STAR, GridLength::Auto, GridLength::Auto])
             .row_spacing(8.0)
             .margin(Thickness::new(12.0, 8.0, 12.0, 10.0))
             .children(parts);
