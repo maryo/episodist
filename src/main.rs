@@ -76,7 +76,8 @@ enum Command {
     Formats,
     /// Give the files of the last renaming their names back
     Undo,
-    /// Open the rename window (Windows)
+    /// The window; not listed: `episodist <files or folders>` opens it (as the context menu does)
+    #[command(hide = true)]
     Gui {
         /// Episode files, subtitle files or folders (none: an empty window to drop them on)
         paths: Vec<PathBuf>,
