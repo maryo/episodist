@@ -1085,20 +1085,20 @@ impl Component for RenameWindow {
                 )))
                 .is_enabled(!self.loading)
                 .on_click(context.callback(|()| Msg::Browse))
-                .tooltip(tr(
-                    "Přidat složky se seriály (i víc najednou); soubory jde sem přetáhnout",
-                    "Add folders with shows (several at once); files can be dropped here",
-                )),
+                .into(),
         );
         // Empty the window, to start again with other folders.
         if !self.paths.is_empty() {
             header_parts.push(
                 Button::new()
                     .grid_column(5)
-                    .content(FontIcon::new().glyph("\u{E894}").font_size(14.0))
+                    .content(StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
+                        FontIcon::new().glyph("\u{E894}").font_size(12.0),
+                        TextBlock::new().text(tr("Vyprázdnit", "Empty")),
+                    )))
                     .is_enabled(!self.loading)
                     .on_click(context.callback(|()| Msg::Clear))
-                    .tooltip(tr("Vyprázdnit seznam", "Empty the list")),
+                    .into(),
             );
         }
         let header = Grid::new()
@@ -1184,6 +1184,20 @@ impl Component for RenameWindow {
                 .text_trimming(TextTrimming::CharacterEllipsis)
                 .vertical_alignment(VerticalAlignment::Center)
                 .tooltip(text)
+        };
+        // cannot be renamed: an orange cross in the checkbox's place, why in its tooltip
+        let cross = |r: i32, indent: f64, why: String| -> View {
+            FontIcon::new()
+                .grid_row(r)
+                .grid_column(1)
+                .grid_column_span(2)
+                .horizontal_alignment(HorizontalAlignment::Left)
+                .margin(Thickness::new(indent + 4.0, 0.0, 0.0, 0.0))
+                .glyph("\u{E711}")
+                .font_size(12.0)
+                .foreground(Color::rgb(0xD8, 0x6A, 0x10))
+                .vertical_alignment(VerticalAlignment::Center)
+                .tooltip(why)
         };
         // a name in grey: needs no renaming, or cannot be renamed
         let dim = |text: String, r: i32, indent: f64| -> View {
@@ -1609,12 +1623,14 @@ impl Component for RenameWindow {
                         cells.push(line(row));
                         if checkable {
                             cells.push(check(item.checked, row, indent, Box::new(move |on| Msg::Check(g, i, on))));
+                            if let Some(n) = note {
+                                cells.push(icon(n, row, false));
+                            }
+                        } else {
+                            cells.push(cross(row, indent, note.unwrap_or_default()));
                         }
                         // what cannot be renamed is grey, like what needs no renaming
                         cells.push(if checkable { cell(old, row, 1, false, indent) } else { dim(old, row, indent) });
-                        if let Some(n) = note {
-                            cells.push(icon(n, row, !checkable));
-                        }
                         // nothing to put in place of a name that cannot be made
                         if checkable {
                             cells.push(cell(new, row, 3, true, 0.0));
@@ -1689,7 +1705,7 @@ impl Component for RenameWindow {
                 } else {
                     tr("není to video ani titulky", "not a video or subtitle file")
                 };
-                cells.push(icon(why.to_string(), row, true));
+                cells.push(cross(row, 0.0, why.to_string()));
 
             }
         }

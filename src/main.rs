@@ -86,13 +86,36 @@ enum Command {
 #[cfg(windows)]
 mod gui;
 
+/// Windows gives a program started from Explorer a console of its own; one started from a
+/// terminal shares the terminal's.
+#[cfg(windows)]
+fn started_outside_terminal() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+    }
+    let mut pids = [0u32; 4];
+    unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) == 1 }
+}
+
+#[cfg(not(windows))]
+fn started_outside_terminal() -> bool {
+    false
+}
+
 fn main() -> ExitCode {
     // Behave like other command line tools when the output is cut off (`episodist … | head`).
     #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
-    match run(Cli::parse()) {
+    // Started without anything from Explorer (a double click, a shortcut): the window.
+    // From a terminal it stays a command line tool and shows its help.
+    let mut args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if args.len() == 1 && started_outside_terminal() {
+        args.push("gui".into());
+    }
+    match run(Cli::parse_from(args)) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("error: {e:#}");
