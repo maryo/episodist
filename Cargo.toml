@@ -1,0 +1,28 @@
+[package]
+name = "episodist"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Rename TV episodes and their subtitles using TVmaze"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+deunicode = "1"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", features = ["json"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[target.'cfg(windows)'.dependencies]
+windows-reactor = "0.101"

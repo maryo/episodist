@@ -1,0 +1,1515 @@
+//! Windows GUI (WinUI 3 through windows-reactor): the rename dialog.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use episodist::config::Config;
+use episodist::naming::{PRESETS, SubtitleLanguage, Vars, has_language_code, norm, render, validate};
+use episodist::parse::{Rules, ShowHint};
+use episodist::plan::{Action, Group, GroupPlan, MediaKind, Options, apply, collect, plan_group};
+use episodist::tvmaze::{Client, Show};
+use windows_reactor::*;
+
+// ------------------------------------------------------------------ language
+
+/// "1 možnost", "3 možnosti", "5 možností"
+fn options(n: usize) -> String {
+    let word = match n {
+        1 => tr("možnost", "option"),
+        2..=4 => tr("možnosti", "options"),
+        _ => tr("možností", "options"),
+    };
+    format!("{n} {word}")
+}
+
+fn czech() -> bool {
+    static CZECH: OnceLock<bool> = OnceLock::new();
+    *CZECH.get_or_init(|| {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetUserDefaultUILanguage() -> u16;
+        }
+        // LANG_CZECH = 0x05, LANG_SLOVAK = 0x1b
+        let lang = unsafe { GetUserDefaultUILanguage() } & 0x3ff;
+        lang == 0x05 || lang == 0x1b
+    })
+}
+
+/// Czech or English text, by the Windows display language.
+fn tr(cs: &'static str, en: &'static str) -> &'static str {
+    if czech() { cs } else { en }
+}
+
+/// As Windows is set; for testing the look: EPISODIST_THEME=dark|light.
+fn theme() -> WindowTheme {
+    match std::env::var("EPISODIST_THEME").as_deref() {
+        Ok("dark") => WindowTheme::Dark,
+        Ok("light") => WindowTheme::Light,
+        _ => WindowTheme::System,
+    }
+}
+
+// ------------------------------------------------------------------ entry point
+
+#[derive(Clone)]
+pub struct Input {
+    paths: Vec<PathBuf>,
+    config_path: PathBuf,
+}
+
+impl PartialEq for Input {
+    fn eq(&self, other: &Self) -> bool {
+        self.paths == other.paths && self.config_path == other.config_path
+    }
+}
+
+pub fn run(paths: Vec<PathBuf>, config_path: PathBuf) -> anyhow::Result<()> {
+    hide_console();
+    let policy = WindowPolicy::new().client_size(780.0, 480.0).minimum_client_size(560.0, 380.0);
+    App::run_component_with_policy::<RenameWindow>(Input { paths, config_path }, policy)
+        .map_err(|e| anyhow::anyhow!("cannot open the window: {e}"))
+}
+
+/// Started from Explorer or by a double click, the console window would stay open behind ours.
+fn hide_console() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        fn FreeConsole() -> i32;
+    }
+    let mut pids = [0u32; 4];
+    // Only this process on the console = nobody started us from a terminal.
+    if unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) } == 1 {
+        unsafe { FreeConsole() };
+    }
+}
+
+// ------------------------------------------------------------------ planning (background)
+
+/// Everything the background planning needs; shared with the UI thread.
+struct Engine {
+    client: Client,
+    rules: Rules,
+    groups: Vec<Group>,
+}
+
+struct Settings {
+    template: String,
+    windows_compatible: bool,
+    subtitle_language: SubtitleLanguage,
+    keep_generic_titles: bool,
+    ignore_minor_differences: bool,
+    /// Show ids by normalized show name: chosen in this window, then remembered in config.json
+    ids: HashMap<String, u64>,
+}
+
+struct Ambiguous {
+    group: usize,
+    hint: ShowHint,
+    candidates: Vec<Show>,
+}
+
+struct Planned {
+    plans: Vec<GroupPlan>,
+    ambiguous: Vec<Ambiguous>,
+}
+
+/// Plans every group; `progress(done, total, name)` before each one.
+fn plan_all(engine: &Engine, s: &Settings, progress: &dyn Fn(usize, usize, &str)) -> Result<Planned, String> {
+    let remembered = |name: &str| s.ids.get(&norm(name)).copied();
+    let found: Mutex<Vec<(PathBuf, ShowHint, Vec<Show>)>> = Mutex::new(Vec::new());
+    let mut choose = |dir: &Path, hint: &ShowHint, candidates: &[Show]| {
+        found.lock().unwrap().push((dir.to_path_buf(), hint.clone(), candidates.to_vec()));
+        None
+    };
+    let mut opts = Options {
+        rules: &engine.rules,
+        template: s.template.clone(),
+        windows_compatible: s.windows_compatible,
+        subtitle_language: s.subtitle_language,
+        allow_placeholder: false,
+        keep_generic_titles: s.keep_generic_titles,
+        ignore_minor_differences: s.ignore_minor_differences,
+        show_name: None,
+        show_id: None,
+        remembered: &remembered,
+        choose: &mut choose,
+    };
+    let mut plans = Vec::new();
+    let total = engine.groups.len();
+    for (i, g) in engine.groups.iter().enumerate() {
+        progress(i, total, &g.hint.name);
+        // A failure (TVmaze down, still too many requests after waiting) stays with its folder;
+        // the other shows are planned all the same.
+        let plan = plan_group(&engine.client, g, &mut opts).unwrap_or_else(|e| GroupPlan {
+            dir: g.dir.clone(),
+            hint: g.hint.clone(),
+            show: None,
+            reason: String::new(),
+            chosen_by_user: false,
+            items: Vec::new(),
+            error: Some(format!("{e:#}")),
+        });
+        plans.push(plan);
+    }
+    drop(opts);
+    let ambiguous = found
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .filter_map(|(dir, hint, candidates)| {
+            let group = engine.groups.iter().position(|g| g.dir == dir)?;
+            Some(Ambiguous { group, hint, candidates })
+        })
+        .collect();
+    Ok(Planned { plans, ambiguous })
+}
+
+// ------------------------------------------------------------------ the window
+
+/// Values that cross from the background thread to the UI thread.
+type Slot<T> = Arc<Mutex<Option<T>>>;
+
+fn take<T>(slot: &Slot<T>) -> Option<T> {
+    slot.lock().unwrap().take()
+}
+
+enum Msg {
+    Planned(Slot<Result<Planned, String>>),
+    Check(usize, usize, bool),
+    CheckSubtitle(usize, usize, usize, bool),
+    /// everything (None) or one show's section
+    CheckAll(Option<usize>, bool),
+    Format(Option<usize>),
+    LanguageCode(bool),
+    Rename,
+    Cancel,
+    // the show could not be told apart: pick one
+    Pick(Option<usize>),
+    PickDone(ContentDialogResult),
+    // "Other show…"
+    OtherOpen(usize),
+    OtherQuery(String),
+    OtherSearch,
+    OtherResults(Slot<Result<Vec<Show>, String>>),
+    OtherDone(ContentDialogResult),
+    // own format
+    CustomText(String),
+    CustomDone(ContentDialogResult),
+    // files or folders dropped on the window
+    Dropped(DroppedData),
+    // ask TVmaze again
+    Refresh,
+    // planning: folders done, of all, the show now
+    Progress(usize, usize, String),
+    // show or hide the files of a section that are named right
+    Toggle(usize),
+    // pick the show of one section, or go through all that need it
+    PickGroup(usize),
+    PickAll,
+}
+
+/// A list of shows to pick from: the ambiguous one, or search results for "Other show…".
+struct ShowPicker {
+    group: usize,
+    title: String,
+    query: String,
+    shows: Vec<Show>,
+    selected: Option<usize>,
+    searching: bool,
+    other: bool,
+}
+
+struct RenameWindow {
+    engine: Option<Arc<Engine>>,
+    /// The files and folders in the window: from the command line, then dropped on it
+    paths: Vec<PathBuf>,
+    /// Unchecked by hand before files were dropped, to stay unchecked after the new plan
+    unchecked: Vec<PathBuf>,
+    /// Files given by name that are no video or subtitles: listed, not renamed
+    ignored: Vec<episodist::plan::Ignored>,
+    /// Next load asks TVmaze again instead of the answers kept from earlier runs
+    refresh: bool,
+    /// Sections whose files already named right are shown
+    open: HashMap<usize, bool>,
+    /// How many shows there were to pick when going through them started ("2 / 6")
+    walk_total: usize,
+    /// Planning: folders done, of all, the show now
+    progress: Option<(usize, usize, String)>,
+    /// Going through the shows to pick, one after another ("Pick…" in the bar above the table)
+    walking: bool,
+    config: Config,
+    config_path: PathBuf,
+    plans: Vec<GroupPlan>,
+    chosen: HashMap<String, Show>,
+    template: String,
+    formats: Vec<String>,
+    remove_language: bool,
+    loading: bool,
+    error: Option<String>,
+    picker: Option<ShowPicker>,
+    pending: Vec<Ambiguous>,
+    custom: Option<String>,
+    task: Option<ComponentTask>,
+}
+
+impl RenameWindow {
+    fn settings(&self) -> Settings {
+        let mut ids: HashMap<String, u64> =
+            self.config.shows.iter().map(|(k, v)| (k.clone(), v.id)).collect();
+        ids.extend(self.chosen.iter().map(|(k, v)| (k.clone(), v.id)));
+        Settings {
+            template: self.template.clone(),
+            windows_compatible: self.config.naming.windows_compatible,
+            subtitle_language: if self.remove_language { SubtitleLanguage::Remove } else { SubtitleLanguage::Keep },
+            keep_generic_titles: self.config.naming.keep_generic_titles,
+            ignore_minor_differences: self.config.naming.ignore_minor_differences,
+            ids,
+        }
+    }
+
+    /// Plan again in the background (TVmaze answers are cached, so this is quick after the first time).
+    /// "Loading 37 / 84: Severance" with a bar.
+    fn progress_view(&self) -> Vec<View> {
+        let (bar, text) = match &self.progress {
+            Some((done, total, name)) if *total > 1 => (
+                ProgressBar::new().maximum(*total as f64).value(*done as f64),
+                format!("{} {} / {total}: {name}", tr("Načítám z TVmaze", "Loading from TVmaze"), done + 1),
+            ),
+            Some((_, _, name)) => {
+                (ProgressBar::new().is_indeterminate(true), format!("{} {name}…", tr("Načítám z TVmaze", "Loading from TVmaze")))
+            }
+            None => (ProgressBar::new().is_indeterminate(true), tr("Načítám z TVmaze…", "Loading from TVmaze…").to_string()),
+        };
+        vec![
+            bar.into(),
+            TextBlock::new()
+                .text(text)
+                .text_trimming(TextTrimming::CharacterEllipsis)
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .into(),
+        ]
+    }
+
+    /// The files unchecked by hand, to keep them so through a new plan.
+    fn unchecked_now(&self) -> Vec<PathBuf> {
+        self.plans
+            .iter()
+            .flat_map(|p| &p.items)
+            .flat_map(|i| {
+                let video = (!i.checked).then(|| i.src.clone());
+                let subs = i.companions.iter().filter(|c| !c.checked).map(|c| c.from.clone());
+                video.into_iter().chain(subs)
+            })
+            .collect()
+    }
+
+    /// Finds the episodes in `paths` (grouped by folder and show) and plans them.
+    fn load(&mut self, context: &ComponentContext<Self>) {
+        self.error = None;
+        self.open.clear();
+        let rules = Rules::new(&self.config.advanced.episode_patterns, &self.config.folders.season_patterns);
+        match rules.map_err(|e| e.to_string()).and_then(|r| {
+            collect(&self.paths, &r).map(|(g, ignored)| (r, g, ignored)).map_err(|e| format!("{e:#}"))
+        }) {
+            Ok((_, groups, ignored)) if groups.is_empty() && ignored.is_empty() => {
+                self.engine = None;
+                self.plans.clear();
+                self.error = Some(tr("Nenašel jsem žádné epizody ani titulky.", "No episode or subtitle files found.").into());
+            }
+            Ok((rules, groups, ignored)) => {
+                self.ignored = ignored;
+                let client = episodist::tvmaze::new_client(std::mem::take(&mut self.refresh));
+                self.engine = Some(Arc::new(Engine { client, rules, groups }));
+                self.replan(context);
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    fn replan(&mut self, context: &ComponentContext<Self>) {
+        let Some(engine) = self.engine.clone() else { return };
+        let settings = self.settings();
+        self.loading = true;
+        self.progress = None;
+        let report = context.completion();
+        self.task = Some(context.spawn_background(move |_| {
+            // tell the window how far it is, but not for every folder of a show already fetched
+            let last = Mutex::new(String::new());
+            let progress = |done: usize, total: usize, name: &str| {
+                let mut last = last.lock().unwrap();
+                if *last != name || done % 10 == 0 {
+                    *last = name.to_string();
+                    let _ = report.clone().complete(Msg::Progress(done, total, name.to_string()));
+                }
+            };
+            Msg::Planned(Arc::new(Mutex::new(Some(plan_all(&engine, &settings, &progress)))))
+        }));
+    }
+
+    fn all_formats(config: &Config) -> Vec<String> {
+        let mut v: Vec<String> = PRESETS.iter().map(|(_, t)| t.to_string()).collect();
+        for t in &config.naming.custom_templates {
+            if !v.contains(t) {
+                v.push(t.clone());
+            }
+        }
+        if !v.contains(&config.naming.template) {
+            v.push(config.naming.template.clone());
+        }
+        v
+    }
+
+    /// How a format looks on the first episode of the list.
+    fn example(&self, template: &str) -> String {
+        let (show, year, ep) = self
+            .plans
+            .iter()
+            .find_map(|p| {
+                let ep = p
+                    .items
+                    .iter()
+                    .filter(|i| matches!(i.action, Action::Rename(_)))
+                    .chain(&p.items)
+                    .find_map(|i| i.episode.clone())?;
+                let show = p.show.as_ref()?;
+                Some((show.name.clone(), show.year(), ep))
+            })
+            .unwrap_or_else(|| {
+                let ep = episodist::plan::EpisodeInfo {
+                    season: 1,
+                    episodes: vec![5],
+                    title: "Solitude".into(),
+                    airdate: None,
+                };
+                ("Nocturne".into(), Some(2026), ep)
+            });
+        let vars = Vars {
+            show: &show,
+            year,
+            season: ep.season,
+            episodes: &ep.episodes,
+            title: &ep.title,
+            airdate: ep.airdate.as_deref(),
+        };
+        render(template, &vars, self.config.naming.windows_compatible).unwrap_or_else(|e| e)
+    }
+
+    fn has_language_codes(&self) -> bool {
+        let stem = |p: &Path| p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let in_groups = self.engine.as_ref().is_some_and(|e| {
+            e.groups
+                .iter()
+                .flat_map(|g| &g.files)
+                .any(|(p, k)| *k == MediaKind::Subtitle && has_language_code(&stem(p)))
+        });
+        let companions = self
+            .plans
+            .iter()
+            .flat_map(|p| &p.items)
+            .flat_map(|i| &i.companions)
+            .any(|c| has_language_code(&stem(&c.from)));
+        in_groups || companions
+    }
+
+    /// State of the "all" checkbox: everything, nothing, or some (None) of the rows that rename something.
+    /// Checked state of everything (`group` None) or of one show's section.
+    fn all_checked(&self, group: Option<usize>) -> Option<bool> {
+        let mut states = Vec::new();
+        let plans = self.plans.iter().enumerate().filter(|(g, _)| group.is_none_or(|x| x == *g));
+        for item in plans.flat_map(|(_, p)| &p.items) {
+            if let Action::Rename(dst) = &item.action {
+                if *dst != item.src {
+                    states.push(item.checked);
+                }
+                states.extend(item.companions.iter().filter(|c| c.from != c.to).map(|c| c.checked));
+            }
+        }
+        if states.iter().all(|s| *s) && !states.is_empty() {
+            Some(true)
+        } else if states.iter().all(|s| !*s) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    fn counts(&self) -> (usize, usize, usize) {
+        let items = || self.plans.iter().flat_map(|p| &p.items);
+        let renamed = |i: &&episodist::plan::Item| matches!(&i.action, Action::Rename(d) if *d != i.src);
+        let rename = items().filter(|i| i.checked && renamed(i)).count()
+            + items()
+                .filter(|i| matches!(i.action, Action::Rename(_)))
+                .flat_map(|i| &i.companions)
+                .filter(|c| c.checked && c.from != c.to)
+                .count();
+        let ok = items().filter(|i| matches!(i.action, Action::Unchanged)).count();
+        let skipped = items().filter(|i| matches!(i.action, Action::Skip(_))).count()
+            + items().filter(|i| !i.checked && matches!(i.action, Action::Rename(_))).count()
+            + self.ignored.len();
+        (rename, ok, skipped)
+    }
+
+    fn do_rename(&mut self, context: &ComponentContext<Self>) {
+        let (done, errors) = apply(&self.plans);
+        // Remember the format, the checkbox and the shows picked by hand.
+        self.config.naming.template = self.template.clone();
+        self.config.naming.subtitle_language =
+            if self.remove_language { SubtitleLanguage::Remove } else { SubtitleLanguage::Keep };
+        for p in &self.plans {
+            if let Some(show) = &p.show
+                && self.chosen.get(&norm(&p.hint.name)).is_some_and(|s| s.id == show.id)
+            {
+                self.config.remember_show(&p.hint.name, show.id, &show.label());
+            }
+        }
+        let saved = self.config.save(&self.config_path);
+        if errors.is_empty() && saved.is_ok() {
+            let _ = context.close_window();
+            return;
+        }
+        let mut lines: Vec<String> = errors;
+        if let Err(e) = saved {
+            lines.push(format!("config.json: {e:#}"));
+        }
+        self.error = Some(format!(
+            "{} {done}. {}",
+            tr("Přejmenováno souborů:", "Files renamed:"),
+            lines.join("\n")
+        ));
+        self.replan(context);
+    }
+
+    fn is_pending(&self, g: usize) -> bool {
+        self.pending.iter().any(|a| a.group == g)
+    }
+
+    /// Whether a section is open: by hand, or by default when there is something to do in it.
+    /// With one show (no sections): whether the files already named right are shown.
+    fn is_open(&self, g: usize) -> bool {
+        self.open.get(&g).copied().unwrap_or_else(|| {
+            let Some(plan) = self.plans.get(g) else { return false };
+            self.plans.len() > 1
+                && (plan.error.is_some()
+                    || plan.items.iter().any(|i| match &i.action {
+                        Action::Rename(dst) => *dst != i.src || i.companions.iter().any(|c| c.from != c.to),
+                        Action::Skip(_) => true,
+                        Action::Unchanged => false,
+                    }))
+        })
+    }
+
+    /// Files to rename in one show's section (videos and subtitles), and files already fine.
+    fn group_counts(&self, g: usize) -> (usize, usize) {
+        let Some(plan) = self.plans.get(g) else { return (0, 0) };
+        let mut renames = 0;
+        let mut fine = 0;
+        for i in &plan.items {
+            match &i.action {
+                Action::Rename(dst) => {
+                    if *dst == i.src { fine += 1 } else { renames += 1 }
+                    for c in &i.companions {
+                        if c.from == c.to { fine += 1 } else { renames += 1 }
+                    }
+                }
+                Action::Unchanged => fine += 1 + i.companions.len(),
+                Action::Skip(_) => {}
+            }
+        }
+        (renames, fine)
+    }
+
+    /// The next show to pick, while going through them.
+    fn next_ambiguous(&mut self) {
+        match self.pending.first() {
+            Some(a) => {
+                let g = a.group;
+                self.open_pick(g);
+            }
+            None => self.walking = false,
+        }
+    }
+
+    /// "Which show is …": the candidates of one section.
+    fn open_pick(&mut self, g: usize) {
+        if self.picker.is_some() {
+            return;
+        }
+        if let Some(a) = self.pending.iter().find(|a| a.group == g) {
+            self.picker = Some(ShowPicker {
+                group: a.group,
+                title: if self.walking && self.walk_total > 1 {
+                    let n = self.walk_total;
+                    let k = (n + 1).saturating_sub(self.pending.len()).max(1);
+                    format!("{} „{}“ ({k}/{n})", tr("Který seriál je", "Which show is"), a.hint.name)
+                } else {
+                    format!("{} „{}“", tr("Který seriál je", "Which show is"), a.hint.name)
+                },
+                query: a.hint.name.clone(),
+                selected: None,
+                shows: a.candidates.clone(),
+                searching: false,
+                other: false,
+            });
+        }
+    }
+
+    fn picker_view(&self, p: &ShowPicker, context: &ViewContext<Self>) -> ContentDialog {
+        let count = p.shows.len();
+        let items = p.shows.iter().enumerate().map(|(i, s)| {
+            let summary = s.summary_text();
+            // A line under each show; the last one has none.
+            let separator = if i + 1 < count { 1.0 } else { 0.0 };
+            DataItem::new(i.to_string(), s.label()).content(
+                Border::new()
+                    .width(452.0)
+                    .padding(Thickness::new(0.0, 8.0, 0.0, 8.0))
+                    .border_brush(ThemeBrush::CardStroke)
+                    .border_thickness(Thickness::new(0.0, 0.0, 0.0, separator))
+                    .content(StackPanel::new().spacing(2.0).children((
+                        TextBlock::new().text(s.label()).font_weight(FontWeight::SEMI_BOLD),
+                        TextBlock::new()
+                            .text(summary)
+                            .font_size(12.0)
+                            .text_wrapping(TextWrapping::Wrap)
+                            .text_trimming(TextTrimming::WordEllipsis)
+                            .max_lines(2),
+                    ))),
+            )
+        });
+        let mut children: Vec<View> = Vec::new();
+        if p.other {
+            children.push(
+                Grid::new()
+                    .columns([GridLength::STAR, GridLength::Auto])
+                    .column_spacing(8.0)
+                    .children((
+                        TextBox::new()
+                            .text(p.query.clone())
+                            .placeholder_text(tr("Název seriálu", "Show name"))
+                            .on_text_changed(context.callback(|t: std::rc::Rc<str>| Msg::OtherQuery(t.to_string()))),
+                        Button::new()
+                            .grid_column(1)
+                            .content(tr("Hledat", "Search"))
+                            .on_click(context.callback(|()| Msg::OtherSearch)),
+                    ))
+                    .into(),
+            );
+        }
+        let list: View = if p.searching {
+            ProgressRing::new().is_active(true).into()
+        } else if p.shows.is_empty() {
+            TextBlock::new().text(tr("Nic nenalezeno.", "Nothing found.")).into()
+        } else {
+            ListView::new()
+                .selection_mode(ListViewSelectionMode::Single)
+                .selected_index(p.selected)
+                .items(items)
+                .height(300.0)
+                .on_selection_changed(context.callback(Msg::Pick))
+                .into()
+        };
+        children.push(list);
+        let content = StackPanel::new().spacing(8.0).min_width(440.0).children(children);
+        ContentDialog::new()
+            .is_open(true)
+            .title(p.title.clone())
+            .content(content)
+            .primary_button_text(tr("Vybrat", "Choose"))
+            .is_primary_button_enabled(p.selected.is_some())
+            .close_button_text(tr("Zrušit", "Cancel"))
+            .default_button(ContentDialogButton::Primary)
+            .on_closed(context.callback(if p.other { Msg::OtherDone } else { Msg::PickDone }))
+    }
+
+    fn custom_view(&self, text: &str, context: &ViewContext<Self>) -> ContentDialog {
+        let preview = match validate(text) {
+            Ok(()) => self.example(text),
+            Err(e) => format!("⚠ {e}"),
+        };
+        let help = tr(
+            "Proměnné: {show} {year} {season} {episode} {title} {airdate}\n\
+             Čísla s nulami: {episode:2} = 05. Prázdná proměnná vezme s sebou i oddělovač před sebou.",
+            "Placeholders: {show} {year} {season} {episode} {title} {airdate}\n\
+             Padded numbers: {episode:2} = 05. An empty value takes the separator in front of it along.",
+        );
+        ContentDialog::new()
+            .is_open(true)
+            .title(tr("Vlastní formát", "Own format"))
+            .content(
+                StackPanel::new().spacing(8.0).min_width(440.0).children((
+                    TextBox::new().text(text).on_text_changed(context.callback(|t: std::rc::Rc<str>| Msg::CustomText(t.to_string()))),
+                    TextBlock::new().text(preview).font_weight(FontWeight::SEMI_BOLD),
+                    TextBlock::new().text(help).font_size(12.0).text_wrapping(TextWrapping::Wrap),
+                )),
+            )
+            .primary_button_text(tr("Použít", "Use"))
+            .is_primary_button_enabled(validate(text).is_ok())
+            .close_button_text(tr("Zrušit", "Cancel"))
+            .default_button(ContentDialogButton::Primary)
+            .on_closed(context.callback(Msg::CustomDone))
+    }
+}
+
+fn is_video(p: &Path) -> bool {
+    episodist::plan::media_kind(p) == Some(MediaKind::Video)
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+impl Component for RenameWindow {
+    type Input = Input;
+    type Message = Msg;
+
+    fn create(input: &Input, context: &ComponentContext<Self>) -> Self {
+        let config = Config::load(&input.config_path).unwrap_or_default();
+        let mut me = Self {
+            engine: None,
+            paths: input.paths.clone(),
+            unchecked: Vec::new(),
+            ignored: Vec::new(),
+            refresh: false,
+            open: HashMap::new(),
+            walking: false,
+            progress: None,
+            walk_total: 0,
+            template: config.naming.template.clone(),
+            formats: Self::all_formats(&config),
+            remove_language: config.naming.subtitle_language == SubtitleLanguage::Remove,
+            config_path: input.config_path.clone(),
+            plans: Vec::new(),
+            chosen: HashMap::new(),
+            loading: false,
+            error: None,
+            picker: None,
+            pending: Vec::new(),
+            custom: None,
+            task: None,
+            config,
+        };
+        me.load(context);
+        me
+    }
+
+    fn update(&mut self, message: Msg, context: &ComponentContext<Self>) {
+        match message {
+            Msg::Planned(slot) => {
+                self.loading = false;
+                match take(&slot) {
+                    Some(Ok(mut planned)) => {
+                        // what was unchecked by hand before more files were dropped stays so
+                        for item in planned.plans.iter_mut().flat_map(|p| &mut p.items) {
+                            if self.unchecked.contains(&item.src) {
+                                item.checked = false;
+                            }
+                            for c in &mut item.companions {
+                                if self.unchecked.contains(&c.from) {
+                                    c.checked = false;
+                                }
+                            }
+                        }
+                        self.unchecked.clear();
+                        self.plans = planned.plans;
+                        self.pending = planned.ambiguous;
+                        if self.walking {
+                            self.next_ambiguous();
+                        }
+                    }
+                    Some(Err(e)) => self.error = Some(e),
+                    None => {}
+                }
+            }
+            Msg::Dropped(DroppedData::StorageItems(items)) => {
+                let mut added = false;
+                for item in items {
+                    let path = PathBuf::from(item.path);
+                    if !self.paths.contains(&path) {
+                        self.paths.push(path);
+                        added = true;
+                    }
+                }
+                if added && !self.loading {
+                    self.unchecked = self.unchecked_now();
+                    self.load(context);
+                }
+            }
+            Msg::Dropped(_) => {}
+            Msg::Progress(done, total, name) => {
+                if self.loading {
+                    self.progress = Some((done, total, name));
+                }
+            }
+            Msg::Toggle(g) => {
+                let open = self.is_open(g);
+                self.open.insert(g, !open);
+            }
+            Msg::PickGroup(g) => self.open_pick(g),
+            Msg::PickAll => {
+                self.walking = true;
+                self.walk_total = self.pending.len();
+                self.next_ambiguous();
+            }
+            Msg::Refresh => {
+                if !self.loading {
+                    self.unchecked = self.unchecked_now();
+                    self.refresh = true;
+                    self.load(context);
+                }
+            }
+            Msg::Check(g, i, on) => {
+                let Some(plan) = self.plans.get_mut(g) else { return };
+                let Some(item) = plan.items.get_mut(i) else { return };
+                item.checked = on;
+                // A video takes its subtitles along: the ones named like it and the ones of the same episode.
+                if is_video(&item.src) {
+                    for c in &mut item.companions {
+                        c.checked = on;
+                    }
+                    let episode = item.episode.as_ref().map(|e| (e.season, e.episodes.clone()));
+                    for other in &mut plan.items {
+                        let same = other.episode.as_ref().map(|e| (e.season, e.episodes.clone())) == episode;
+                        if episode.is_some() && same && !is_video(&other.src) {
+                            other.checked = on;
+                        }
+                    }
+                }
+            }
+            Msg::CheckAll(group, on) => {
+                // A click on a partly checked box: WinUI reports "checked" — select everything.
+                let plans = self.plans.iter_mut().enumerate().filter(|(g, _)| group.is_none_or(|x| x == *g));
+                for item in plans.flat_map(|(_, p)| &mut p.items) {
+                    if matches!(item.action, Action::Rename(_)) {
+                        item.checked = on;
+                        for c in &mut item.companions {
+                            c.checked = on;
+                        }
+                    }
+                }
+            }
+            Msg::CheckSubtitle(g, i, c, on) => {
+                if let Some(c) = self.plans.get_mut(g).and_then(|p| p.items.get_mut(i)).and_then(|it| it.companions.get_mut(c)) {
+                    c.checked = on;
+                }
+            }
+            Msg::Format(Some(n)) if n == self.formats.len() => {
+                self.custom = Some(self.template.clone());
+            }
+            Msg::Format(Some(n)) => {
+                if let Some(t) = self.formats.get(n)
+                    && *t != self.template
+                {
+                    self.template = t.clone();
+                    self.replan(context);
+                }
+            }
+            Msg::Format(None) => {}
+            Msg::LanguageCode(on) => {
+                if on != self.remove_language {
+                    self.remove_language = on;
+                    self.replan(context);
+                }
+            }
+            Msg::Rename => self.do_rename(context),
+            Msg::Cancel => {
+                let _ = context.close_window();
+            }
+            Msg::Pick(i) => {
+                if let Some(p) = &mut self.picker {
+                    p.selected = i;
+                }
+            }
+            Msg::PickDone(result) | Msg::OtherDone(result) => {
+                if let Some(p) = self.picker.take() {
+                    let show = p.selected.and_then(|i| p.shows.get(i).cloned());
+                    if let (ContentDialogResult::Primary, Some(show)) = (result, show)
+                        && let Some(engine) = &self.engine
+                    {
+                        let name = engine.groups[p.group].hint.name.clone();
+                        self.chosen.insert(norm(&name), show);
+                        // the next one opens when the new plan is there
+                        self.replan(context);
+                    } else {
+                        // cancelled: stop going through them
+                        self.walking = false;
+                    }
+                }
+            }
+            Msg::OtherOpen(g) => {
+                // plans are in the order of the groups
+                let group = g;
+                let query = self
+                    .plans
+                    .get(g)
+                    .map(|p| p.hint.name.clone())
+                    .unwrap_or_default();
+                self.picker = Some(ShowPicker {
+                    group,
+                    title: tr("Jiný seriál", "Other show").into(),
+                    query,
+                    shows: Vec::new(),
+                    selected: None,
+                    searching: false,
+                    other: true,
+                });
+                self.update(Msg::OtherSearch, context);
+            }
+            Msg::OtherQuery(q) => {
+                if let Some(p) = &mut self.picker {
+                    p.query = q;
+                }
+            }
+            Msg::OtherSearch => {
+                if let (Some(p), Some(engine)) = (&mut self.picker, self.engine.clone()) {
+                    p.searching = true;
+                    p.selected = None;
+                    let query = p.query.clone();
+                    self.task = Some(context.spawn_background(move |_| {
+                        let r = engine.client.search(&query).map_err(|e| format!("{e:#}"));
+                        Msg::OtherResults(Arc::new(Mutex::new(Some(r))))
+                    }));
+                }
+            }
+            Msg::OtherResults(slot) => {
+                if let Some(p) = &mut self.picker {
+                    p.searching = false;
+                    match take(&slot) {
+                        Some(Ok(shows)) => p.shows = shows,
+                        Some(Err(e)) => self.error = Some(e),
+                        None => {}
+                    }
+                }
+            }
+            Msg::CustomText(t) => self.custom = Some(t),
+            Msg::CustomDone(result) => {
+                if let Some(t) = self.custom.take()
+                    && result == ContentDialogResult::Primary
+                    && validate(&t).is_ok()
+                {
+                    if !self.config.naming.custom_templates.contains(&t) && !PRESETS.iter().any(|(_, p)| *p == t) {
+                        self.config.naming.custom_templates.push(t.clone());
+                    }
+                    self.formats = Self::all_formats(&self.config);
+                    if !self.formats.contains(&t) {
+                        self.formats.push(t.clone());
+                    }
+                    self.template = t;
+                    self.replan(context);
+                }
+            }
+        }
+    }
+
+    fn view(&self, _input: &Input, context: &mut ViewContext<Self>) -> View {
+        // Header: the show and "Other show…"
+        // shows, not folders: a show's seasons are counted once
+        let mut shows: Vec<String> = self.plans.iter().filter_map(|p| p.show.as_ref().map(|s| s.label())).collect();
+        shows.sort();
+        shows.dedup();
+        let heading = match shows.len() {
+            0 if self.loading => tr("Hledám seriál…", "Looking up the show…").to_string(),
+            0 => tr("Seriál nenalezen", "Show not found").to_string(),
+            1 => shows[0].clone(),
+            n => format!("{} {n}", tr("Seriálů:", "Shows:")),
+        };
+        // With more shows, each section of the table has its own "Change…" instead.
+        let mut header_parts: Vec<View> = vec![
+            TextBlock::new()
+                .text(heading)
+                .font_size(20.0)
+                .font_weight(FontWeight::SEMI_BOLD)
+                .text_trimming(TextTrimming::CharacterEllipsis)
+                .vertical_alignment(VerticalAlignment::Center)
+                .into(),
+        ];
+        if self.plans.len() <= 1 {
+            header_parts.push(
+                Button::new()
+                    .grid_column(1)
+                    .content(tr("Jiný seriál…", "Other show…"))
+                    .is_enabled(!self.loading && self.engine.is_some())
+                    .on_click(context.callback(|()| Msg::OtherOpen(0)))
+                    .into(),
+            );
+        }
+        // Ask TVmaze again: answers are kept between runs (an hour to a week).
+        header_parts.push(
+            Button::new()
+                .grid_column(2)
+                .content(FontIcon::new().glyph("\u{E72C}").font_size(16.0))
+                .is_enabled(!self.loading && self.engine.is_some())
+                .on_click(context.callback(|()| Msg::Refresh))
+                .tooltip(tr("Znovu načíst z TVmaze", "Load from TVmaze again")),
+        );
+        let header = Grid::new()
+            .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
+            .column_spacing(8.0)
+            .children(header_parts);
+
+        // Format
+        let mut format_items: Vec<String> = self.formats.iter().map(|t| self.example(t)).collect();
+        format_items.push(tr("Vlastní…", "Own…").to_string());
+        let format = ComboBox::new()
+            .grid_row(1)
+            .header(tr("Formát názvu", "Name format"))
+            .items_source(format_items)
+            .selected_index(self.formats.iter().position(|t| *t == self.template))
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .is_enabled(!self.loading)
+            .on_selection_changed(context.callback(Msg::Format));
+
+        // [x] | current name | (i) | new name
+        // How wide each name column would like to be (about 7.8 px a character of 14 px text).
+        let (mut need_old, mut need_new) = (12usize, 12usize);
+        for item in self.plans.iter().flat_map(|p| &p.items) {
+            match &item.action {
+                Action::Rename(dst) => {
+                    need_old = need_old.max(file_name(&item.src).chars().count());
+                    need_new = need_new.max(file_name(dst).chars().count());
+                }
+                Action::Skip(_) => need_old = need_old.max(file_name(&item.src).chars().count()),
+                Action::Unchanged => {}
+            }
+            for c in &item.companions {
+                need_old = need_old.max(file_name(&c.from).chars().count());
+                need_new = need_new.max(file_name(&c.to).chars().count());
+            }
+        }
+        let (need_old, need_new) = (need_old as f64 * 7.4, need_new as f64 * 7.8);
+        // first column: ▾ / ▸ to fold a show's section (none with one show)
+        let fold_width = if self.plans.len() > 1 { 16.0 } else { 0.0 };
+        // The two columns share the width equally, but neither takes more than it needs; what one
+        // does not need goes to the other. So a short column stays whole and only the long one
+        // shortens (ending with "…", the whole name in its tooltip).
+        let columns = move || {
+            [
+                GridLength::Pixel(fold_width),
+                GridLength::Pixel(20.0),
+                GridLength::STAR.max(need_old),
+                GridLength::Pixel(18.0),
+                GridLength::STAR.max(need_new),
+            ]
+        };
+        // One grid for all the rows, so the columns line up in every row; the header is a grid of
+        // its own with the same columns, above the scrolling part, so it stays in view.
+        let mut cells: Vec<View> = Vec::new();
+        let mut row: i32 = -1;
+        // A name; the whole of it in a tooltip, as long ones end with "…".
+        let cell = |text: String, r: i32, column: i32, bold: bool| -> View {
+            TextBlock::new()
+                .grid_row(r)
+                .grid_column(column + 1)
+                .text(text.clone())
+                .font_weight(if bold { FontWeight::SEMI_BOLD } else { FontWeight::NORMAL })
+                .text_trimming(TextTrimming::CharacterEllipsis)
+                .vertical_alignment(VerticalAlignment::Center)
+                .tooltip(text)
+        };
+        // (i) before the new name, its tooltip says why. Blue: just so you know (no title yet,
+        // paired by guess). Amber (!): cannot be renamed.
+        let icon = |note: String, r: i32, warning: bool| -> View {
+            let (glyph, color): (&str, Brush) = if warning {
+                ("\u{E7BA}", Color::rgb(0xD2, 0x92, 0x00).into())
+            } else {
+                ("\u{E946}", ThemeBrush::AccentText.into())
+            };
+            FontIcon::new()
+                .grid_row(r)
+                .grid_column(3)
+                .glyph(glyph)
+                .font_size(16.0)
+                .foreground(color)
+                .vertical_alignment(VerticalAlignment::Center)
+                .tooltip(note)
+        };
+        let line = |r: i32| -> View {
+            Border::new()
+                .grid_row(r)
+                .grid_column_span(5)
+                .margin(Thickness::new(-6.0, 0.0, -6.0, 0.0))
+                .border_brush(ThemeBrush::CardStroke)
+                .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
+                .into()
+        };
+        // already named right
+        let tick = |r: i32| {
+            FontIcon::new()
+                .grid_row(r)
+                .grid_column(1)
+                .glyph("\u{E73E}")
+                .font_size(14.0)
+                .foreground(Color::rgb(0x2E, 0x9E, 0x44))
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .vertical_alignment(VerticalAlignment::Center)
+        };
+        let check = |checked: bool, r: i32, msg: Box<dyn Fn(bool) -> Msg>| -> View {
+            CheckBox::new()
+                .grid_row(r)
+                .grid_column(1)
+                .is_checked(checked)
+                .min_width(0.0)
+                .width(20.0)
+                .min_height(24.0)
+                .margin(Thickness::new(0.0, 1.0, 0.0, 1.0))
+                .vertical_alignment(VerticalAlignment::Center)
+                .on_is_checked_changed(context.callback(move |v: Option<bool>| msg(v.unwrap_or(false))))
+                .into()
+        };
+        let header_cell = |text: &'static str, column: i32| -> View {
+            TextBlock::new()
+                .grid_row(0)
+                .grid_column(column + 1)
+                .text(text)
+                .font_size(12.0)
+                .font_weight(FontWeight::SEMI_BOLD)
+                .vertical_alignment(VerticalAlignment::Center)
+                .into()
+        };
+        let mut head: Vec<View> = vec![
+            CheckBox::new()
+                .grid_row(0)
+                .grid_column(1)
+                .is_checked(self.all_checked(None))
+                .width(20.0)
+                .min_height(24.0)
+                .margin(Thickness::new(0.0, 2.0, 0.0, 2.0))
+                .is_enabled(!self.loading && self.counts().0 + self.counts().2 > 0)
+                .min_width(0.0)
+                .vertical_alignment(VerticalAlignment::Center)
+                .on_is_checked_changed(context.callback(|v: Option<bool>| Msg::CheckAll(None, v != Some(false))))
+                .into(),
+        ];
+        head.push(header_cell(tr("Současný název", "Current name"), 1));
+        head.push(header_cell(tr("Nový název", "New name"), 3));
+        // Set apart from the rows: the window's own (darker) colour and a firmer line under it.
+        let table_header = Border::new()
+            .background(ThemeBrush::SolidBackground)
+            .border_brush(ThemeBrush::CardStroke)
+            .border_thickness(Thickness::new(0.0, 0.0, 0.0, 2.0))
+            .corner_radius(CornerRadius::new(6.0, 6.0, 0.0, 0.0))
+            .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
+            .content(Grid::new().columns(columns()).column_spacing(8.0).children(head));
+        let sections = self.plans.len() > 1;
+        for g in 0..self.plans.len() {
+            let plan = &self.plans[g];
+            // the shows still to be picked are in their own list above the table
+            if self.is_pending(g) {
+                continue;
+            }
+            let todo = plan.items.iter().any(|i| match &i.action {
+                Action::Rename(dst) => *dst != i.src || i.companions.iter().any(|c| c.from != c.to),
+                Action::Skip(_) => true,
+                Action::Unchanged => false,
+            });
+            // the files already named right: at the end of the section, with a tick
+            let mut fine: Vec<String> = Vec::new();
+            for i in &plan.items {
+                match &i.action {
+                    Action::Unchanged => fine.push(file_name(&i.src)),
+                    Action::Rename(dst) if *dst == i.src => fine.push(file_name(&i.src)),
+                    _ => {}
+                }
+                fine.extend(i.companions.iter().filter(|c| c.from == c.to).map(|c| file_name(&c.from)));
+            }
+            fine.sort();
+            // a section shows its files when there is something to do, or when opened by hand
+            let expanded = self.is_open(g);
+            if sections {
+                let (renames, _) = self.group_counts(g);
+                row += 1;
+                cells.push(line(row));
+                // ▾ / ▸ opens or closes the section, e.g. once looked through
+                cells.push(
+                    Button::new()
+                        .grid_row(row)
+                        .style(ButtonStyle::Subtle)
+                        .padding(Thickness::uniform(0.0))
+                        .width(16.0)
+                        .height(24.0)
+                        .margin(Thickness::new(0.0, 6.0, 0.0, 0.0))
+                        .content(FontIcon::new().glyph(if expanded { "\u{E70D}" } else { "\u{E76C}" }).font_size(10.0))
+                        .on_click(context.callback(move |()| Msg::Toggle(g)))
+                        .tooltip(if expanded { tr("Sbalit", "Fold") } else { tr("Rozbalit", "Unfold") }),
+                );
+                if todo {
+                    cells.push(
+                        CheckBox::new()
+                            .grid_row(row)
+                            .grid_column(1)
+                            .is_checked(self.all_checked(Some(g)))
+                            .width(20.0)
+                            .min_width(0.0)
+                            .min_height(24.0)
+                            .margin(Thickness::new(0.0, 6.0, 0.0, 0.0))
+                            .is_enabled(!self.loading)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .on_is_checked_changed(
+                                context.callback(move |v: Option<bool>| Msg::CheckAll(Some(g), v != Some(false))),
+                            )
+                            .into(),
+                    );
+                } else if plan.error.is_none() {
+                    cells.push(tick(row).margin(Thickness::new(0.0, 6.0, 0.0, 0.0)).into());
+                }
+                // "Nocturne (2026, Apple TV) · Season 1", the whole folder in the tooltip
+                let folder = file_name(&plan.dir);
+                let name = plan.show.as_ref().map_or_else(|| plan.hint.name.clone(), |s| s.label());
+                let title = if norm(&folder) == norm(&plan.hint.name) || plan.show.is_none() && folder == name {
+                    name
+                } else {
+                    format!("{name} · {folder}")
+                };
+                // what is in it, quietly: "3 to rename · 8 fine"
+                let mut counts = Vec::new();
+                if renames > 0 {
+                    counts.push(format!("{renames} {}", tr("k přejmenování", "to rename")));
+                }
+                if !fine.is_empty() {
+                    counts.push(format!("{} {}", fine.len(), tr("v pořádku", "fine")));
+                }
+                cells.push(
+                    Grid::new()
+                        .grid_row(row)
+                        .grid_column(2)
+                        .grid_column_span(3)
+                        .columns([GridLength::Auto.max(460.0), GridLength::Auto, GridLength::Auto, GridLength::STAR])
+                        .column_spacing(12.0)
+                        .margin(Thickness::new(0.0, 6.0, 0.0, 0.0))
+                        .children((
+                            TextBlock::new()
+                                .text(title)
+                                .font_weight(FontWeight::SEMI_BOLD)
+                                .text_trimming(TextTrimming::CharacterEllipsis)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .tooltip(plan.dir.display().to_string()),
+                            TextBlock::new()
+                                .grid_column(1)
+                                .text(counts.join(" · "))
+                                .font_size(12.0)
+                                .opacity(0.7)
+                                .vertical_alignment(VerticalAlignment::Center),
+                            HyperlinkButton::new()
+                                .grid_column(2)
+                                .content(tr("Změnit…", "Change…"))
+                                .is_enabled(!self.loading)
+                                .on_click(context.callback(move |()| Msg::OtherOpen(g))),
+                        ))
+                        .into(),
+                );
+            }
+            if sections && !expanded {
+                continue;
+            }
+            if let Some(err) = &plan.error {
+                row += 1;
+                cells.push(
+                    TextBlock::new()
+                        .grid_row(row)
+                        .grid_column(2)
+                        .grid_column_span(3)
+                        .text(format!("⚠ {err}"))
+                        .foreground(ThemeBrush::SystemCritical)
+                        .text_wrapping(TextWrapping::Wrap)
+                        .margin(Thickness::new(0.0, 6.0, 0.0, 6.0))
+                        .into(),
+                );
+            }
+            // In episode order, not in the order of the (differently named) files; a video first,
+            // its subtitles right under it.
+            let mut order: Vec<(usize, &episodist::plan::Item)> = plan.items.iter().enumerate().collect();
+            order.sort_by_key(|(_, it)| {
+                let ep = it.episode.as_ref().map(|e| (e.season, e.episodes.first().copied().unwrap_or(0)));
+                (ep.is_none(), ep, !is_video(&it.src), file_name(&it.src))
+            });
+            for (i, item) in order {
+                let old = file_name(&item.src);
+                let (new, note, checkable) = match &item.action {
+                    // the video already has its name; only its subtitles change
+                    Action::Rename(dst) if *dst == item.src => (None, None, false),
+                    Action::Rename(dst) => (Some(file_name(dst)), item.note.clone(), true),
+                    Action::Unchanged => continue,
+                    Action::Skip(why) => (Some("—".to_string()), Some(why.clone()), false),
+                };
+                if let Some(new) = new {
+                    row += 1;
+                    cells.push(line(row));
+                    if checkable {
+                        cells.push(check(item.checked, row, Box::new(move |on| Msg::Check(g, i, on))));
+                    }
+                    cells.push(cell(old, row, 1, false));
+                    if let Some(n) = note {
+                        cells.push(icon(n, row, !checkable));
+                    }
+                    cells.push(cell(new, row, 3, true));
+                }
+                for (c, sub) in item.companions.iter().enumerate() {
+                    if sub.from == sub.to {
+                        continue;
+                    }
+                    row += 1;
+                    cells.push(line(row));
+                    cells.push(check(sub.checked, row, Box::new(move |on| Msg::CheckSubtitle(g, i, c, on))));
+                    cells.push(cell(file_name(&sub.from), row, 1, false));
+                    cells.push(cell(file_name(&sub.to), row, 3, true));
+                }
+            }
+            // One show: the files done are one line at the end, to open.
+            let show_fine = if sections { true } else { self.open.get(&g).copied().unwrap_or(false) };
+            if !sections && !fine.is_empty() {
+                row += 1;
+                cells.push(line(row));
+                cells.push(tick(row).into());
+                cells.push(
+                    HyperlinkButton::new()
+                        .grid_row(row)
+                        .grid_column(2)
+                        .grid_column_span(3)
+                        .content(StackPanel::new().orientation(Orientation::Horizontal).spacing(6.0).children((
+                            TextBlock::new().text(format!(
+                                "{} {}",
+                                fine.len(),
+                                tr("už pojmenováno správně", "already named right")
+                            )),
+                            FontIcon::new().glyph(if show_fine { "\u{E70E}" } else { "\u{E70D}" }).font_size(10.0),
+                        )))
+                        .on_click(context.callback(move |()| Msg::Toggle(g)))
+                        .into(),
+                );
+            }
+            if show_fine {
+                for name in fine {
+                    row += 1;
+                    cells.push(line(row));
+                    cells.push(tick(row).into());
+                    cells.push(
+                        TextBlock::new()
+                            .grid_row(row)
+                            .grid_column(2)
+                            .grid_column_span(3)
+                            .text(name.clone())
+                            .opacity(0.7)
+                            .text_trimming(TextTrimming::CharacterEllipsis)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .tooltip(name),
+                    );
+                }
+            }
+        }
+        // Files given by name that are no videos or subtitles: shown, so they are not silently gone.
+        if !self.ignored.is_empty() {
+            if sections {
+                row += 1;
+                cells.push(line(row));
+                cells.push(
+                    TextBlock::new()
+                        .grid_row(row)
+                        .grid_column(2)
+                        .grid_column_span(3)
+                        .text(tr("Ostatní soubory", "Other files"))
+                        .font_weight(FontWeight::SEMI_BOLD)
+                        .margin(Thickness::new(0.0, 10.0, 0.0, 4.0))
+                        .into(),
+                );
+            }
+            for f in &self.ignored {
+                row += 1;
+                cells.push(line(row));
+                cells.push(cell(file_name(&f.path), row, 1, false));
+                let why = if f.missing {
+                    tr("soubor neexistuje", "the file does not exist")
+                } else {
+                    tr("není to video ani titulky", "not a video or subtitle file")
+                };
+                cells.push(icon(why.to_string(), row, true));
+                cells.push(cell("—".to_string(), row, 3, true));
+            }
+        }
+        // Shows that could not be told apart: their own list above the table (they have nothing
+        // to show in its columns yet). Picked, a show moves down into the table.
+        let pick_bar: View = if self.pending.is_empty() {
+            Border::new().into()
+        } else {
+            let n = self.pending.len();
+            let text = if n == 1 {
+                tr("Tenhle seriál potřebuje vybrat, o který jde:", "Pick which show this is:").to_string()
+            } else {
+                format!("{n} {}", tr("seriálů potřebuje vybrat, o který jde:", "shows need the right one picked:"))
+            };
+            let message = Border::new()
+                .background(Color::argb(0x26, 0x00, 0x78, 0xD4))
+                .border_brush(ThemeBrush::CardStroke)
+                .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
+                .corner_radius(CornerRadius::new(6.0, 6.0, 0.0, 0.0))
+                .padding(Thickness::new(10.0, 6.0, 8.0, 6.0))
+                .content(
+                Grid::new()
+                    .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+                    .column_spacing(10.0)
+                    .children((
+                        FontIcon::new()
+                            .glyph("\u{E946}")
+                            .font_size(16.0)
+                            .foreground(ThemeBrush::AccentText)
+                            .vertical_alignment(VerticalAlignment::Center),
+                        TextBlock::new()
+                            .grid_column(1)
+                            .text(text)
+                            .text_wrapping(TextWrapping::Wrap)
+                            .vertical_alignment(VerticalAlignment::Center),
+                        Button::new()
+                            .grid_column(2)
+                            .content(if n == 1 { tr("Vybrat…", "Pick…") } else { tr("Vybrat postupně…", "Pick one by one…") })
+                            .style(ButtonStyle::Accent)
+                            .is_enabled(!self.loading)
+                            .on_click(context.callback(|()| Msg::PickAll)),
+                    )),
+                );
+            let mut rows: Vec<View> = Vec::new();
+            let mut pending: Vec<&Ambiguous> = self.pending.iter().collect();
+            pending.sort_by_key(|a| a.hint.name.to_lowercase());
+            for a in pending {
+                let g = a.group;
+                let dir = self.plans.get(g).map(|p| p.dir.display().to_string()).unwrap_or_default();
+                rows.push(
+                    Border::new()
+                        .border_brush(ThemeBrush::CardStroke)
+                        .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
+                        .padding(Thickness::new(50.0, 0.0, 6.0, 0.0))
+                        .content(Grid::new()
+                        .columns([GridLength::Auto.max(520.0), GridLength::Auto, GridLength::STAR])
+                        .column_spacing(12.0)
+                        .children((
+                            TextBlock::new()
+                                .text(format!("„{}“ · {}", a.hint.name, options(a.candidates.len())))
+                                .text_trimming(TextTrimming::CharacterEllipsis)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .tooltip(dir),
+                            HyperlinkButton::new()
+                                .grid_column(1)
+                                .content(tr("Vybrat…", "Pick…"))
+                                .is_enabled(!self.loading)
+                                .on_click(context.callback(move |()| Msg::PickGroup(g))),
+                        )))
+                        .into(),
+                );
+            }
+            StackPanel::new()
+                .children((message, ScrollViewer::new().max_height(170.0).content(StackPanel::new().children(rows))))
+                .into()
+        };
+        let table = Grid::new()
+            .columns(columns())
+            .rows(vec![GridLength::Auto.min(26.0); (row + 1).max(0) as usize])
+            .column_spacing(8.0)
+            .margin(Thickness::new(6.0, 0.0, 6.0, 0.0))
+            .children(cells);
+        let body: View = if self.loading && self.plans.is_empty() {
+            StackPanel::new()
+                .grid_row(2)
+                .spacing(12.0)
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .vertical_alignment(VerticalAlignment::Center)
+                .width(360.0)
+                .children(self.progress_view())
+                .into()
+        } else {
+            Border::new()
+                .grid_row(2)
+                .background(ThemeBrush::CardBackground)
+                .border_brush(ThemeBrush::CardStroke)
+                .border_thickness(Thickness::uniform(1.0))
+                .corner_radius(CornerRadius::uniform(6.0))
+                .content(Grid::new().rows([GridLength::Auto, GridLength::Auto, GridLength::STAR]).children((
+                    pick_bar,
+                    table_header.grid_row(1),
+                    ScrollViewer::new()
+                        .grid_row(2)
+                        .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+                        .content(table),
+                )))
+                .into()
+        };
+
+        // Bottom: language codes, summary, buttons
+        let (rename, ok, skipped) = self.counts();
+        let summary = format!(
+            "{rename} {} · {ok} {} · {skipped} {}",
+            tr("k přejmenování", "to rename"),
+            tr("už v pořádku", "already fine"),
+            tr("vynecháno", "left out"),
+        );
+        let language = if self.has_language_codes() {
+            Some(
+                CheckBox::new()
+                    .is_checked(self.remove_language)
+                    .content(tr("Odstranit jazykový kód z titulků", "Remove the language code from subtitles"))
+                    .is_enabled(!self.loading)
+                    .on_is_checked_changed(context.callback(|v: Option<bool>| Msg::LanguageCode(v.unwrap_or(false)))),
+            )
+        } else {
+            None
+        };
+        let mut left_parts: Vec<View> = Vec::new();
+        if let Some(l) = language {
+            left_parts.push(l.into());
+        }
+        left_parts.push(TextBlock::new().text(summary).font_size(12.0).into());
+        let left = StackPanel::new().vertical_alignment(VerticalAlignment::Center).children(left_parts);
+        let footer = Grid::new()
+            .grid_row(4)
+            .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
+            .column_spacing(8.0)
+            // Windows order, as in its dialogs: the main action first, Cancel last.
+            .children((
+                left,
+                Button::new()
+                    .grid_column(1)
+                    .min_width(120.0)
+                    .style(ButtonStyle::Accent)
+                    .content(tr("Přejmenovat", "Rename"))
+                    .is_enabled(!self.loading && rename > 0)
+                    .on_click(context.callback(|()| Msg::Rename)),
+                Button::new()
+                    .grid_column(2)
+                    .min_width(120.0)
+                    .content(tr("Zrušit", "Cancel"))
+                    .on_click(context.callback(|()| Msg::Cancel)),
+            ));
+
+        let error = InfoBar::new()
+            .grid_row(3)
+            .severity(InfoBarSeverity::Error)
+            .title(tr("Chyba", "Error"))
+            .message(self.error.clone().unwrap_or_default())
+            .is_open(self.error.is_some())
+            .is_closable(false);
+
+        let parts: Vec<View> = vec![header.into(), format.into(), body, error.into(), footer.into()];
+        let root = Grid::new()
+            .rows([GridLength::Auto, GridLength::Auto, GridLength::STAR, GridLength::Auto, GridLength::Auto])
+            .row_spacing(8.0)
+            .margin(Thickness::new(12.0, 8.0, 12.0, 10.0))
+            .children(parts);
+        // Files and folders can be dropped anywhere on the window; they join the list.
+        let root = Border::new()
+            .background(Color::transparent())
+            .drop_policy(
+                DragDropPolicy::new()
+                    .storage_items(DragDropAction::new(DragDropOperation::Link).caption(tr("Přidat", "Add"))),
+            )
+            .on_drop(context.callback(Msg::Dropped))
+            .content(root);
+        let root: View = if let Some(p) = &self.picker {
+            root.content_dialog(self.picker_view(p, context))
+        } else if let Some(t) = &self.custom {
+            root.content_dialog(self.custom_view(t, context))
+        } else {
+            root.into()
+        };
+        // Mica: the window takes a tint of the desktop, like Notepad or Settings.
+        context.window_visuals(WindowVisuals::new().backdrop(SystemBackdrop::Mica).theme(theme()));
+        context.window_frame("Episodist", root)
+    }
+}

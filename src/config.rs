@@ -1,0 +1,143 @@
+//! config.json – user settings and remembered choices.
+//!
+//! Windows: %APPDATA%\episodist\config.json, Linux: ~/.config/episodist/config.json
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use crate::naming::{DEFAULT_TEMPLATE, SubtitleLanguage, norm};
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub naming: Naming,
+    pub folders: Folders,
+    /// Shows chosen by hand when the name was ambiguous, keyed by the normalized show name.
+    pub shows: BTreeMap<String, ShowRef>,
+    pub advanced: Advanced,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Naming {
+    /// Last used file name template
+    pub template: String,
+    /// Own templates offered next to the presets
+    pub custom_templates: Vec<String>,
+    /// Avoid characters Windows does not allow (: ? * " < > |)
+    pub windows_compatible: bool,
+    pub subtitle_language: SubtitleLanguage,
+    /// Keep the current name when the new one differs only in letter case or punctuation
+    pub ignore_minor_differences: bool,
+    /// Use generic titles like "Episode 3" / "Odcinek 3" as titles (otherwise the title is left out)
+    pub keep_generic_titles: bool,
+}
+
+impl Default for Naming {
+    fn default() -> Self {
+        Naming {
+            template: DEFAULT_TEMPLATE.to_string(),
+            custom_templates: Vec::new(),
+            windows_compatible: true,
+            subtitle_language: SubtitleLanguage::Keep,
+            ignore_minor_differences: true,
+            keep_generic_titles: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Folders {
+    /// Extra season folder names besides the built-in ones, e.g. "Kniha {season}"
+    pub season_patterns: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShowRef {
+    pub source: String,
+    pub id: u64,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Advanced {
+    /// Extra regexes for episode numbers, with groups (?P<e>…) and optionally (?P<s>…)
+    pub episode_patterns: Vec<String>,
+}
+
+impl Config {
+    /// Default location of config.json.
+    pub fn default_path() -> Option<PathBuf> {
+        let base = if cfg!(windows) {
+            std::env::var_os("APPDATA").map(PathBuf::from)
+        } else {
+            std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        };
+        base.map(|b| b.join("episodist").join("config.json"))
+    }
+
+    /// Load the config; a missing file gives the defaults.
+    pub fn load(path: &Path) -> Result<Config> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str(&text).with_context(|| format!("invalid {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        }
+        let text = serde_json::to_string_pretty(self)?;
+        // Write to a temporary file first so a crash cannot leave a half-written config.
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, text).with_context(|| format!("cannot write {}", tmp.display()))?;
+        std::fs::rename(&tmp, path).with_context(|| format!("cannot write {}", path.display()))
+    }
+
+    pub fn remembered_show(&self, name: &str) -> Option<&ShowRef> {
+        self.shows.get(&norm(name))
+    }
+
+    pub fn remember_show(&mut self, name: &str, id: u64, show_name: &str) {
+        self.shows.insert(
+            norm(name),
+            ShowRef { source: "tvmaze".into(), id, name: show_name.into() },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_file_gives_defaults_and_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("episodist-test-{}", std::process::id()));
+        let path = dir.join("config.json");
+        let mut c = Config::load(&path).unwrap();
+        assert_eq!(c.naming.template, DEFAULT_TEMPLATE);
+        assert!(c.naming.windows_compatible);
+        c.naming.subtitle_language = SubtitleLanguage::Remove;
+        c.remember_show("Nocturne", 66811, "Nocturne (2026)");
+        c.save(&path).unwrap();
+        let c2 = Config::load(&path).unwrap();
+        assert_eq!(c2.naming.subtitle_language, SubtitleLanguage::Remove);
+        assert_eq!(c2.remembered_show("nocturne").unwrap().id, 66811);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn partial_file() {
+        let c: Config = serde_json::from_str(r#"{"naming": {"subtitle_language": "remove"}}"#).unwrap();
+        assert_eq!(c.naming.template, DEFAULT_TEMPLATE);
+        assert_eq!(c.naming.subtitle_language, SubtitleLanguage::Remove);
+    }
+}

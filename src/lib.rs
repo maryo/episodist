@@ -1,0 +1,9 @@
+// episodist – rename TV episodes using TVmaze
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+pub mod config;
+pub mod detect;
+pub mod naming;
+pub mod parse;
+pub mod plan;
+pub mod tvmaze;

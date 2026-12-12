@@ -1,0 +1,162 @@
+//! Which TVmaze show does a folder belong to?
+//!
+//! Order: TVmaze id in the folder name → exact name (+ year) match →
+//! episode titles of files already in the folder → ask the user.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use crate::naming::{is_placeholder, norm};
+use crate::parse::{EpisodeRef, ShowHint};
+use crate::tvmaze::{Client, Episode, Show};
+use anyhow::Result;
+
+/// A file already in the folder, used as evidence (e.g. "01 - Lazarus, Come Forth!").
+pub struct Sibling {
+    pub season: Option<u32>,
+    pub episode: EpisodeRef,
+    /// normalized file name without extension
+    pub stem_norm: String,
+}
+
+pub enum Detection {
+    Found {
+        show: Show,
+        episodes: Option<Vec<Episode>>,
+        reason: String,
+    },
+    Ambiguous(Vec<Show>),
+    NotFound,
+}
+
+const MAX_CANDIDATES: usize = 5;
+
+pub fn detect(client: &Client, hint: &ShowHint, siblings: &[Sibling]) -> Result<Detection> {
+    if let Some(id) = hint.tvmaze_id {
+        return Ok(Detection::Found {
+            show: client.show(id)?,
+            episodes: None,
+            reason: "TVmaze id in folder name".into(),
+        });
+    }
+
+    let mut shows = client.search(&hint.name)?;
+    // Folder names cannot contain ':' – "Castlevania - Nocturne" is "Castlevania: Nocturne";
+    // "Song of the Samurai (Chiruran - Shinsengumi Requiem)" has an alternative name in brackets.
+    for alt in alternative_names(&hint.name) {
+        if !shows.is_empty() {
+            break;
+        }
+        shows = client.search(&alt)?;
+    }
+    if shows.is_empty() {
+        return Ok(Detection::NotFound);
+    }
+
+    let targets: Vec<String> =
+        std::iter::once(hint.name.clone()).chain(alternative_names(&hint.name)).map(|n| norm(&n)).collect();
+    let exact: Vec<Show> = shows.iter().filter(|s| targets.contains(&norm(&s.name))).cloned().collect();
+
+    if let Some(year) = hint.year {
+        let same_year: Vec<&Show> = exact.iter().filter(|s| s.year() == Some(year)).collect();
+        if let [one] = same_year.as_slice() {
+            return Ok(found((*one).clone(), "exact name and year"));
+        }
+    }
+    if let [one] = exact.as_slice() {
+        return Ok(found(one.clone(), "exact name"));
+    }
+
+    // Several (or no) exact matches: look at episodes already in the folder.
+    let pool: Vec<Show> = if exact.is_empty() { shows } else { exact };
+    let pool: Vec<Show> = pool.into_iter().take(MAX_CANDIDATES).collect();
+
+    if siblings.iter().any(|s| !s.stem_norm.is_empty()) {
+        let mut scored = Vec::new();
+        for show in &pool {
+            let episodes = client.episodes(show.id)?;
+            let score = sibling_score(&episodes, siblings);
+            scored.push((score, show.clone(), episodes));
+        }
+        scored.sort_by_key(|s| std::cmp::Reverse(s.0));
+        if let [(best, _, _), rest @ ..] = scored.as_slice() {
+            let second = rest.first().map_or(0, |r| r.0);
+            if *best > 0 && *best > second {
+                let (score, show, episodes) = scored.swap_remove(0);
+                return Ok(Detection::Found {
+                    show,
+                    episodes: Some(episodes),
+                    reason: format!("{score} episode title(s) in the folder match"),
+                });
+            }
+        }
+    }
+
+    Ok(Detection::Ambiguous(pool))
+}
+
+fn alternative_names(name: &str) -> Vec<String> {
+    let mut alts = vec![norm(name)];
+    if let (Some(open), Some(close)) = (name.find('('), name.rfind(')'))
+        && open < close
+    {
+        alts.push(name[..open].trim().to_string());
+        alts.push(name[open + 1..close].trim().to_string());
+    }
+    alts.retain(|a| !a.is_empty() && a.to_lowercase() != name.to_lowercase());
+    alts
+}
+
+fn found(show: Show, reason: &str) -> Detection {
+    Detection::Found { show, episodes: None, reason: reason.into() }
+}
+
+/// How many files in the folder contain the title of the episode they are numbered as.
+pub fn sibling_score(episodes: &[Episode], siblings: &[Sibling]) -> usize {
+    siblings
+        .iter()
+        .filter(|sib| {
+            let Some(season) = sib.season.or(sib.episode.season) else { return false };
+            let Some(&number) = sib.episode.episodes.first() else { return false };
+            let Some(ep) = episodes.iter().find(|e| e.season == season && e.number == Some(number))
+            else {
+                return false;
+            };
+            let title = norm(&ep.name);
+            !is_placeholder(&ep.name)
+                && title.len() >= 3
+                && format!(" {} ", sib.stem_norm).contains(&format!(" {title} "))
+        })
+        .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse::default_rules;
+
+    fn ep(season: u32, number: u32, name: &str) -> Episode {
+        Episode { season, number: Some(number), name: name.into(), airdate: None }
+    }
+
+    fn sib(stem: &str) -> Sibling {
+        Sibling { season: Some(1), episode: default_rules().parse_episode(stem, Some(1), None).unwrap(), stem_norm: norm(stem) }
+    }
+
+    #[test]
+    fn siblings_identify_show() {
+        let nocturne = [ep(1, 1, "Lazarus, Come Forth!"), ep(1, 5, "Solitude")];
+        let other = [ep(1, 1, "Pilot"), ep(1, 5, "Blood")];
+        let files = [
+            sib("01 - Lazarus, Come Forth!"),
+            sib("Nocturne S01E05 Solitude 1080p ATVP WEB-DL"),
+            sib("nocturne.2026.s01e08.1080p"),
+        ];
+        assert_eq!(sibling_score(&nocturne, &files), 2);
+        assert_eq!(sibling_score(&other, &files), 0);
+    }
+
+    #[test]
+    fn title_must_match_episode_number() {
+        let show = [ep(1, 1, "Solitude"), ep(1, 5, "Other")];
+        assert_eq!(sibling_score(&show, &[sib("05 - Solitude")]), 0);
+    }
+}

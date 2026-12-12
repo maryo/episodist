@@ -1,0 +1,388 @@
+// episodist – rename TV episodes using TVmaze
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use anyhow::{Result, bail};
+use clap::{Parser, Subcommand, ValueEnum};
+use std::io::{BufRead, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use episodist::config::Config;
+use episodist::naming::{PRESETS, SubtitleLanguage, Vars, render, validate};
+use episodist::parse::{Rules, ShowHint};
+use episodist::plan::{Action, GroupPlan, Item, Options, apply, collect, plan_group};
+use episodist::tvmaze::Show;
+
+#[derive(Parser)]
+#[command(name = "episodist", version, about = "Rename TV episodes using TVmaze")]
+struct Cli {
+    /// config.json to use instead of the default one
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum LangArg {
+    Keep,
+    Remove,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum GenericArg {
+    Omit,
+    Keep,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Rename episode files (and their subtitles)
+    Rename {
+        /// Episode files, subtitle files or folders
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// Rename without asking
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Only show what would be renamed
+        #[arg(short = 'n', long, conflicts_with = "yes")]
+        dry_run: bool,
+        /// Show name to use instead of the detected one, e.g. "Nocturne (2026)"
+        #[arg(long)]
+        show: Option<String>,
+        /// TVmaze show id (the number in the show's tvmaze.com address)
+        #[arg(long)]
+        show_id: Option<u64>,
+        /// File name template or preset number (see `episodist formats`); default: last used
+        #[arg(short, long)]
+        format: Option<String>,
+        /// Language code in subtitle names (remembered)
+        #[arg(long, value_enum)]
+        subtitle_language: Option<LangArg>,
+        /// Generic titles like "Episode 3" / "Odcinek 3": leave out or keep (remembered)
+        #[arg(long, value_enum)]
+        generic_titles: Option<GenericArg>,
+        /// Also rename episodes whose title is not known yet ("Episode 10", "TBA")
+        #[arg(long)]
+        allow_placeholder: bool,
+        /// Rename even when the name differs only in letter case or punctuation
+        #[arg(long)]
+        exact: bool,
+        /// Ask TVmaze again instead of using the answers kept from earlier runs
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// List the name formats (presets and your own)
+    Formats,
+    /// Open the rename window (Windows)
+    Gui {
+        /// Episode files, subtitle files or folders
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
+}
+
+#[cfg(windows)]
+mod gui;
+
+fn main() -> ExitCode {
+    // Behave like other command line tools when the output is cut off (`episodist … | head`).
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+    match run(Cli::parse()) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<ExitCode> {
+    let config_path = match cli.config.or_else(Config::default_path) {
+        Some(p) => p,
+        None => bail!("cannot find the config folder; use --config"),
+    };
+    let mut config = Config::load(&config_path)?;
+
+    match cli.command {
+        Command::Gui { paths } => {
+            #[cfg(windows)]
+            {
+                gui::run(paths, config_path)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = paths;
+                bail!("the window is only available on Windows for now")
+            }
+        }
+        Command::Formats => {
+            print_formats(&config);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Rename {
+            paths,
+            yes,
+            dry_run,
+            show,
+            show_id,
+            format,
+            subtitle_language,
+            generic_titles,
+            allow_placeholder,
+            exact,
+            refresh,
+        } => {
+            let template = resolve_format(format.as_deref(), &config)?;
+            let rules = Rules::new(&config.advanced.episode_patterns, &config.folders.season_patterns)
+                .map_err(anyhow::Error::msg)?;
+            let keep_generic_titles = match generic_titles {
+                Some(GenericArg::Keep) => true,
+                Some(GenericArg::Omit) => false,
+                None => config.naming.keep_generic_titles,
+            };
+            let subtitle_language = match subtitle_language {
+                Some(LangArg::Keep) => SubtitleLanguage::Keep,
+                Some(LangArg::Remove) => SubtitleLanguage::Remove,
+                None => config.naming.subtitle_language,
+            };
+            let ignore_minor_differences = config.naming.ignore_minor_differences && !exact;
+            let req = Request {
+                paths,
+                yes,
+                dry_run,
+                show,
+                show_id,
+                template,
+                subtitle_language,
+                keep_generic_titles,
+                allow_placeholder,
+                ignore_minor_differences,
+                refresh,
+            };
+            rename(req, &rules, &mut config, &config_path)
+        }
+    }
+}
+
+struct Request {
+    paths: Vec<PathBuf>,
+    yes: bool,
+    dry_run: bool,
+    show: Option<String>,
+    show_id: Option<u64>,
+    template: String,
+    subtitle_language: SubtitleLanguage,
+    keep_generic_titles: bool,
+    allow_placeholder: bool,
+    ignore_minor_differences: bool,
+    refresh: bool,
+}
+
+/// `--format 2` = second preset, `--format "{show} …"` = own template, nothing = last used.
+fn resolve_format(arg: Option<&str>, config: &Config) -> Result<String> {
+    let t = match arg {
+        None => return Ok(config.naming.template.clone()),
+        Some(a) => match a.parse::<usize>() {
+            Ok(n) => {
+                let all = all_formats(config);
+                match n.checked_sub(1).and_then(|i| all.get(i)) {
+                    Some(t) => t.clone(),
+                    None => bail!("there is no format number {n} (see `episodist formats`)"),
+                }
+            }
+            Err(_) => a.to_string(),
+        },
+    };
+    validate(&t).map_err(|e| anyhow::anyhow!("invalid format \"{t}\": {e}"))?;
+    Ok(t)
+}
+
+fn all_formats(config: &Config) -> Vec<String> {
+    PRESETS
+        .iter()
+        .map(|(_, t)| t.to_string())
+        .chain(config.naming.custom_templates.iter().cloned())
+        .collect()
+}
+
+fn print_formats(config: &Config) {
+    let example = Vars {
+        show: "Nocturne",
+        year: Some(2026),
+        season: 1,
+        episodes: &[5],
+        title: "Solitude",
+        airdate: Some("2026-11-20"),
+    };
+    let labels = PRESETS.iter().map(|(l, _)| *l).chain(config.naming.custom_templates.iter().map(|_| "Own"));
+    for (i, (label, t)) in labels.zip(all_formats(config)).enumerate() {
+        let sample = render(&t, &example, config.naming.windows_compatible).unwrap_or_else(|e| format!("({e})"));
+        let last = if t == config.naming.template { "  ← last used" } else { "" };
+        println!("{:>2}) {sample}{last}\n    {label}: {t}", i + 1);
+    }
+    println!("\nPlaceholders: {{show}} {{year}} {{season}} {{episode}} {{episode_last}} {{title}} {{airdate}}");
+    println!("Numbers can be padded ({{episode:2}} = 05), text can use dots ({{title:dots}}).");
+    println!("An empty value takes the separator in front of it along: \"{{episode:2}} - {{title}}\" → \"10\".");
+    println!("A file with two episodes gets a range: \"S{{season:2}}E{{episode:2}}\" → \"S01E05-E06\".");
+    println!("Advanced: [ … ] is left out when something inside is empty; [[ and ]] are literal brackets.");
+}
+
+fn rename(req: Request, rules: &Rules, config: &mut Config, config_path: &Path) -> Result<ExitCode> {
+    let interactive = std::io::stdin().is_terminal();
+    let (groups, warnings) = collect(&req.paths, rules)?;
+    for w in &warnings {
+        eprintln!("warning: {w}");
+    }
+    if groups.is_empty() {
+        eprintln!("No episode or subtitle files found.");
+        return Ok(ExitCode::FAILURE);
+    }
+
+    let client = episodist::tvmaze::new_client(req.refresh);
+    let shows = config.shows.clone();
+    let remembered = |name: &str| shows.get(&episodist::naming::norm(name)).map(|s| s.id);
+    let dry_run = req.dry_run;
+    let mut choose = |dir: &Path, hint: &ShowHint, candidates: &[Show]| {
+        if interactive && !dry_run { ask_show(dir, hint, candidates) } else { None }
+    };
+    let mut opts = Options {
+        rules,
+        template: req.template.clone(),
+        windows_compatible: config.naming.windows_compatible,
+        subtitle_language: req.subtitle_language,
+        allow_placeholder: req.allow_placeholder,
+        keep_generic_titles: req.keep_generic_titles,
+        ignore_minor_differences: req.ignore_minor_differences,
+        show_name: req.show.clone(),
+        show_id: req.show_id,
+        remembered: &remembered,
+        choose: &mut choose,
+    };
+
+    let mut plans = Vec::new();
+    for g in &groups {
+        let plan = plan_group(&client, g, &mut opts)?;
+        print_plan(&plan, g.hint_source);
+        plans.push(plan);
+    }
+
+    let count = |f: &dyn Fn(&Item) -> bool| plans.iter().flat_map(|p| &p.items).filter(|i| f(i)).count();
+    let to_rename = count(&|i| i.checked && matches!(i.action, Action::Rename(_)));
+    let waiting = count(&|i| !i.checked && matches!(i.action, Action::Rename(_)));
+    let unchanged = count(&|i| matches!(i.action, Action::Unchanged));
+    let skipped = count(&|i| matches!(i.action, Action::Skip(_)));
+    let failed_groups = plans.iter().filter(|p| p.error.is_some()).count();
+    let mut summary = format!("\n{to_rename} to rename, {unchanged} already named correctly, {skipped} skipped");
+    if waiting > 0 {
+        summary += &format!(", {waiting} waiting for a title (rename anyway with --allow-placeholder)");
+    }
+    println!("{summary}");
+
+    if to_rename == 0 {
+        return Ok(if failed_groups > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS });
+    }
+    if req.dry_run {
+        return Ok(ExitCode::SUCCESS);
+    }
+    if !req.yes {
+        if !interactive {
+            println!("Nothing renamed. Run with --yes to rename.");
+            return Ok(ExitCode::SUCCESS);
+        }
+        if !confirm(&format!("Rename {to_rename} file(s)? [y/N] "))? {
+            println!("Nothing renamed.");
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
+
+    let (done, errors) = apply(&plans);
+    for e in &errors {
+        eprintln!("error: {e}");
+    }
+    println!("Renamed {done} file(s).");
+
+    // Remember the format and shows picked by hand.
+    config.naming.template = req.template;
+    config.naming.subtitle_language = req.subtitle_language;
+    config.naming.keep_generic_titles = req.keep_generic_titles;
+    for p in plans.iter().filter(|p| p.chosen_by_user) {
+        if let Some(show) = &p.show {
+            config.remember_show(&p.hint.name, show.id, &show.label());
+        }
+    }
+    if let Err(e) = config.save(config_path) {
+        eprintln!("warning: {e:#}");
+    }
+    Ok(if errors.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+fn print_plan(plan: &GroupPlan, hint_source: &str) {
+    println!("\n{}", plan.dir.display());
+    if let Some(err) = &plan.error {
+        println!("  ! {err}");
+        return;
+    }
+    if let Some(show) = &plan.show {
+        println!(
+            "  {} – tvmaze {} [name from {hint_source}: \"{}\"; {}]",
+            show.label(),
+            show.id,
+            plan.hint.name,
+            plan.reason
+        );
+    }
+    for item in &plan.items {
+        let old = file_name(&item.src);
+        match &item.action {
+            Action::Rename(dst) => {
+                let mark = if item.checked { " " } else { "?" };
+                if *dst == item.src {
+                    println!("  = {old}");
+                } else {
+                    println!(" {mark}{old}\n    → {}", file_name(dst));
+                }
+                if let Some(note) = &item.note {
+                    println!("    ({note})");
+                }
+                for c in &item.companions {
+                    let (from, to) = (&c.from, &c.to);
+                    println!("    {}\n      → {}", file_name(from), file_name(to));
+                }
+            }
+            Action::Unchanged => println!("  = {old}"),
+            Action::Skip(why) => println!("  ! {old}: {why}"),
+        }
+    }
+}
+
+fn read_line() -> Result<String> {
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    Ok(line.trim().to_string())
+}
+
+fn confirm(question: &str) -> Result<bool> {
+    print!("{question}");
+    std::io::stdout().flush()?;
+    Ok(matches!(read_line()?.to_lowercase().as_str(), "y" | "yes" | "a" | "ano"))
+}
+
+fn ask_show(dir: &Path, hint: &ShowHint, candidates: &[Show]) -> Option<Show> {
+    println!("\n{}\n  Which show is \"{}\"?", dir.display(), hint.name);
+    for (i, s) in candidates.iter().enumerate() {
+        println!("    {}) {}  – tvmaze {}", i + 1, s.label(), s.id);
+    }
+    print!("  Number (empty = skip): ");
+    std::io::stdout().flush().ok()?;
+    let n: usize = read_line().ok()?.parse().ok()?;
+    candidates.get(n.checked_sub(1)?).cloned()
+}
