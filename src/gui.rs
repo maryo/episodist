@@ -1185,17 +1185,17 @@ impl Component for RenameWindow {
                 .vertical_alignment(VerticalAlignment::Center)
                 .tooltip(text)
         };
-        // cannot be renamed: an orange cross in the checkbox's place, why in its tooltip
-        let cross = |r: i32, indent: f64, why: String| -> View {
+        // cannot be renamed: a warning sign in the checkbox's place, why in its tooltip
+        let warn = |r: i32, indent: f64, why: String| -> View {
             FontIcon::new()
                 .grid_row(r)
                 .grid_column(1)
                 .grid_column_span(2)
                 .horizontal_alignment(HorizontalAlignment::Left)
                 .margin(Thickness::new(indent + 4.0, 0.0, 0.0, 0.0))
-                .glyph("\u{E711}")
-                .font_size(12.0)
-                .foreground(Color::rgb(0xD8, 0x6A, 0x10))
+                .glyph("\u{E7BA}")
+                .font_size(14.0)
+                .foreground(Color::rgb(0xD2, 0x92, 0x00))
                 .vertical_alignment(VerticalAlignment::Center)
                 .tooltip(why)
         };
@@ -1627,7 +1627,7 @@ impl Component for RenameWindow {
                                 cells.push(icon(n, row, false));
                             }
                         } else {
-                            cells.push(cross(row, indent, note.unwrap_or_default()));
+                            cells.push(warn(row, indent, note.unwrap_or_default()));
                         }
                         // what cannot be renamed is grey, like what needs no renaming
                         cells.push(if checkable { cell(old, row, 1, false, indent) } else { dim(old, row, indent) });
@@ -1705,7 +1705,7 @@ impl Component for RenameWindow {
                 } else {
                     tr("není to video ani titulky", "not a video or subtitle file")
                 };
-                cells.push(cross(row, 0.0, why.to_string()));
+                cells.push(warn(row, 0.0, why.to_string()));
 
             }
         }
