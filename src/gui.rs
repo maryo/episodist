@@ -197,15 +197,9 @@ enum Msg {
     LanguageCode(bool),
     Rename,
     Cancel,
-    // the show could not be told apart: pick one
-    Pick(Option<usize>),
-    PickDone(ContentDialogResult),
-    // "Other show…"
+    // "Other show…" / "Change…": a box to pick the show instead of its name; and leaving it
     OtherOpen(usize),
-    OtherQuery(String),
-    OtherSearch,
-    OtherResults(Slot<Result<Vec<Show>, String>>),
-    OtherDone(ContentDialogResult),
+    ChangeCancel,
     // own format
     CustomText(String),
     CustomDone(ContentDialogResult),
@@ -226,17 +220,6 @@ enum Msg {
     PickSearch(usize, String),
     PickResults(usize, String, Slot<Result<Vec<Show>, String>>),
     PickChosen(usize, String),
-}
-
-/// A list of shows to pick from: the ambiguous one, or search results for "Other show…".
-struct ShowPicker {
-    group: usize,
-    title: String,
-    query: String,
-    shows: Vec<Show>,
-    selected: Option<usize>,
-    searching: bool,
-    other: bool,
 }
 
 struct RenameWindow {
@@ -275,7 +258,8 @@ struct RenameWindow {
     remove_language: bool,
     loading: bool,
     error: Option<String>,
-    picker: Option<ShowPicker>,
+    /// The show whose name is replaced by a box to pick another one ("Change…")
+    changing: Option<usize>,
     pending: Vec<Ambiguous>,
     custom: Option<String>,
     task: Option<ComponentTask>,
@@ -581,101 +565,46 @@ impl RenameWindow {
         (renames, fine)
     }
 
-    fn picker_view(&self, p: &ShowPicker, context: &ViewContext<Self>) -> ContentDialog {
-        let count = p.shows.len();
-        let items = p.shows.iter().enumerate().map(|(i, s)| {
-            let summary = s.summary_text();
-            // A line under each show; the last one has none.
-            let separator = if i + 1 < count { 1.0 } else { 0.0 };
-            let poster = s.image.as_ref().and_then(|i| i.medium.clone());
-            let placeholder = || -> View {
-                Border::new()
-                    .width(48.0)
-                    .height(68.0)
-                    .content(
-                        FontIcon::new()
-                            .glyph("\u{E7F4}")
-                            .font_size(20.0)
-                            .opacity(0.4)
-                            .horizontal_alignment(HorizontalAlignment::Center)
-                            .vertical_alignment(VerticalAlignment::Center),
-                    )
-                    .into()
-            };
-            let poster: View = match poster {
-                Some(url) => match Image::new().width(48.0).height(68.0).stretch(Stretch::UniformToFill).source(url) {
-                    Ok(img) => img.into(),
-                    Err(_) => placeholder(),
-                },
-                None => placeholder(),
-            };
-            DataItem::new(i.to_string(), s.label()).content(
-                Border::new()
-                    .width(452.0)
-                    .padding(Thickness::new(0.0, 8.0, 0.0, 8.0))
-                    .border_brush(ThemeBrush::CardStroke)
-                    .border_thickness(Thickness::new(0.0, 0.0, 0.0, separator))
-                    .content(Grid::new().columns([GridLength::Auto, GridLength::STAR]).column_spacing(12.0).children((
-                        Border::new()
-                            .corner_radius(CornerRadius::uniform(4.0))
-                            .background(ThemeBrush::SolidBackground)
-                            .vertical_alignment(VerticalAlignment::Top)
-                            .content(poster),
-                        StackPanel::new().grid_column(1).spacing(2.0).children((
-                        TextBlock::new().text(s.label()).font_weight(FontWeight::SEMI_BOLD),
-                        TextBlock::new()
-                            .text(summary)
-                            .font_size(12.0)
-                            .text_wrapping(TextWrapping::Wrap)
-                            .text_trimming(TextTrimming::WordEllipsis)
-                            .max_lines(3),
-                    )),
-                    ))),
-            )
-        });
-        let mut children: Vec<View> = Vec::new();
-        if p.other {
-            children.push(
-                Grid::new()
-                    .columns([GridLength::STAR, GridLength::Auto])
-                    .column_spacing(8.0)
-                    .children((
-                        TextBox::new()
-                            .text(p.query.clone())
-                            .placeholder_text(tr("Název seriálu", "Show name"))
-                            .on_text_changed(context.callback(|t: std::rc::Rc<str>| Msg::OtherQuery(t.to_string()))),
-                        Button::new()
-                            .grid_column(1)
-                            .content(tr("Hledat", "Search"))
-                            .on_click(context.callback(|()| Msg::OtherSearch)),
-                    ))
-                    .into(),
-            );
-        }
-        let list: View = if p.searching {
-            ProgressRing::new().is_active(true).into()
-        } else if p.shows.is_empty() {
-            TextBlock::new().text(tr("Nic nenalezeno.", "Nothing found.")).into()
+    /// A box to pick a show: like a drop-down with the `candidates` (or what TVmaze found for
+    /// the name, after "Change…"), and typing in it searches TVmaze.
+    fn show_box(&self, g: usize, candidates: &[Show], context: &ViewContext<Self>) -> View {
+        let suggestions: Vec<String> = if self.pick_focus != Some(g) {
+            Vec::new()
+        } else if !self.pick_found.is_empty() {
+            self.pick_found.iter().map(|s| s.label()).collect()
         } else {
-            ListView::new()
-                .selection_mode(ListViewSelectionMode::Single)
-                .selected_index(p.selected)
-                .items(items)
-                .height(300.0)
-                .on_selection_changed(context.callback(Msg::Pick))
-                .into()
+            candidates.iter().map(|s| s.label()).collect()
         };
-        children.push(list);
-        let content = StackPanel::new().spacing(8.0).min_width(440.0).children(children);
-        ContentDialog::new()
-            .is_open(true)
-            .title(p.title.clone())
-            .content(content)
-            .primary_button_text(tr("Vybrat", "Choose"))
-            .is_primary_button_enabled(p.selected.is_some())
-            .close_button_text(tr("Zrušit", "Cancel"))
-            .default_button(ContentDialogButton::Primary)
-            .on_closed(context.callback(if p.other { Msg::OtherDone } else { Msg::PickDone }))
+        let placeholder = if candidates.is_empty() {
+            tr("Napiš název seriálu", "Type the show's name").to_string()
+        } else {
+            format!("{} ({})", tr("Vyber nebo napiš název", "Pick or type a name"), candidates.len())
+        };
+        Border::new()
+            .on_got_focus(context.callback(move |_| Msg::PickFocus(g)))
+            .content(
+                AutoSuggestBox::new()
+                    .placeholder_text(placeholder)
+                    // ⌄ like a drop-down: entering the box shows the choices
+                    // a font glyph comes out too big there; a small drawn chevron (10 × 6)
+                    .query_icon(Icon::path("M0,0.9 L0.9,0 L5,4.1 L9.1,0 L10,0.9 L5,5.9 Z"))
+                    .items_source(suggestions)
+                    .is_enabled(!self.loading)
+                    .on_text_changed(context.callback(move |t: std::rc::Rc<str>| Msg::PickText(g, t.to_string())))
+                    .on_suggestion_chosen(context.callback(move |t: std::rc::Rc<str>| Msg::PickChosen(g, t.to_string()))),
+            )
+            .into()
+    }
+
+    /// The box to pick another show, and a way back ("Change…" / "Other show…").
+    fn change_row(&self, g: usize, context: &ViewContext<Self>) -> Grid {
+        Grid::new().columns([GridLength::Pixel(340.0), GridLength::Auto, GridLength::STAR]).column_spacing(8.0).children((
+            self.show_box(g, &self.pick_found, context),
+            HyperlinkButton::new()
+                .grid_column(1)
+                .content(tr("Zrušit", "Cancel"))
+                .on_click(context.callback(|()| Msg::ChangeCancel)),
+        ))
     }
 
     fn custom_view(&self, text: &str, context: &ViewContext<Self>) -> ContentDialog {
@@ -744,7 +673,7 @@ impl Component for RenameWindow {
             chosen: HashMap::new(),
             loading: false,
             error: None,
-            picker: None,
+            changing: None,
             pending: Vec::new(),
             custom: None,
             task: None,
@@ -808,8 +737,11 @@ impl Component for RenameWindow {
             Msg::PickFocus(g) => {
                 if self.pick_focus != Some(g) {
                     self.pick_focus = Some(g);
-                    self.pick_text.clear();
-                    self.pick_found.clear();
+                    // after "Change…" the shows found for its name are kept
+                    if self.changing != Some(g) {
+                        self.pick_text.clear();
+                        self.pick_found.clear();
+                    }
                 }
             }
             Msg::PickText(g, text) => {
@@ -823,7 +755,7 @@ impl Component for RenameWindow {
                 }
             }
             Msg::PickSearch(g, text) => {
-                if self.pick_focus == Some(g) && self.pick_text == text
+                if (self.pick_focus == Some(g) || self.changing == Some(g)) && self.pick_text == text
                     && let Some(engine) = self.engine.clone()
                 {
                     self.task = Some(context.spawn_background(move |_| {
@@ -833,7 +765,7 @@ impl Component for RenameWindow {
                 }
             }
             Msg::PickResults(g, text, slot) => {
-                if self.pick_focus == Some(g) && self.pick_text == text
+                if (self.pick_focus == Some(g) || self.changing == Some(g)) && self.pick_text == text
                     && let Some(Ok(shows)) = take(&slot)
                 {
                     self.pick_found = shows;
@@ -852,6 +784,7 @@ impl Component for RenameWindow {
                     self.chosen.insert(norm(&name), show);
                     self.pick_focus = None;
                     self.pick_found.clear();
+                    self.changing = None;
                     self.replan(context);
                 }
             }
@@ -919,68 +852,17 @@ impl Component for RenameWindow {
             Msg::Cancel => {
                 let _ = context.close_window();
             }
-            Msg::Pick(i) => {
-                if let Some(p) = &mut self.picker {
-                    p.selected = i;
-                }
-            }
-            Msg::PickDone(result) | Msg::OtherDone(result) => {
-                if let Some(p) = self.picker.take() {
-                    let show = p.selected.and_then(|i| p.shows.get(i).cloned());
-                    if let (ContentDialogResult::Primary, Some(show)) = (result, show)
-                        && let Some(engine) = &self.engine
-                    {
-                        let name = engine.groups[p.group].hint.name.clone();
-                        self.chosen.insert(norm(&name), show);
-                        self.replan(context);
-                    }
-                }
-            }
             Msg::OtherOpen(g) => {
-                // plans are in the order of the groups
-                let group = g;
-                let query = self
-                    .plans
-                    .get(g)
-                    .map(|p| p.hint.name.clone())
-                    .unwrap_or_default();
-                self.picker = Some(ShowPicker {
-                    group,
-                    title: tr("Jiný seriál", "Other show").into(),
-                    query,
-                    shows: Vec::new(),
-                    selected: None,
-                    searching: false,
-                    other: true,
-                });
-                self.update(Msg::OtherSearch, context);
+                // the box shows what TVmaze finds for the name, to pick another show (the
+                // list opens when the box is entered: its choices must arrive then)
+                let name = self.plans.get(g).map(|p| p.hint.name.clone()).unwrap_or_default();
+                self.changing = Some(g);
+                self.pick_focus = None;
+                self.pick_found.clear();
+                self.pick_text = name.clone();
+                self.update(Msg::PickSearch(g, name), context);
             }
-            Msg::OtherQuery(q) => {
-                if let Some(p) = &mut self.picker {
-                    p.query = q;
-                }
-            }
-            Msg::OtherSearch => {
-                if let (Some(p), Some(engine)) = (&mut self.picker, self.engine.clone()) {
-                    p.searching = true;
-                    p.selected = None;
-                    let query = p.query.clone();
-                    self.task = Some(context.spawn_background(move |_| {
-                        let r = engine.client.search(&query).map_err(|e| format!("{e:#}"));
-                        Msg::OtherResults(Arc::new(Mutex::new(Some(r))))
-                    }));
-                }
-            }
-            Msg::OtherResults(slot) => {
-                if let Some(p) = &mut self.picker {
-                    p.searching = false;
-                    match take(&slot) {
-                        Some(Ok(shows)) => p.shows = shows,
-                        Some(Err(e)) => self.error = Some(e),
-                        None => {}
-                    }
-                }
-            }
+            Msg::ChangeCancel => self.changing = None,
             Msg::CustomText(t) => self.custom = Some(t),
             Msg::CustomDone(result) => {
                 if let Some(t) = self.custom.take()
@@ -1014,16 +896,19 @@ impl Component for RenameWindow {
             n => format!("{} {n}", tr("Seriálů:", "Shows:")),
         };
         // With more shows, each section of the table has its own "Change…" instead.
-        let mut header_parts: Vec<View> = vec![
+        let single_change = self.plans.len() <= 1 && self.changing == Some(0);
+        let mut header_parts: Vec<View> = vec![if single_change {
+            self.change_row(0, context).vertical_alignment(VerticalAlignment::Center).into()
+        } else {
             TextBlock::new()
                 .text(heading)
                 .font_size(20.0)
                 .font_weight(FontWeight::SEMI_BOLD)
                 .text_trimming(TextTrimming::CharacterEllipsis)
                 .vertical_alignment(VerticalAlignment::Center)
-                .into(),
-        ];
-        if self.plans.len() <= 1 {
+                .into()
+        }];
+        if self.plans.len() <= 1 && !single_change {
             header_parts.push(
                 Button::new()
                     .grid_column(1)
@@ -1326,6 +1211,11 @@ impl Component for RenameWindow {
                         ))
                         .into(),
                 );
+                // "Change…": the box to pick another show in place of the title
+                if self.changing == Some(g) {
+                    cells.pop();
+                    cells.push(self.change_row(g, context).grid_row(row).grid_column(2).grid_column_span(3).margin(Thickness::new(0.0, 4.0, 0.0, 2.0)).into());
+                }
             }
             if sections && !expanded {
                 continue;
@@ -1510,33 +1400,12 @@ impl Component for RenameWindow {
                         .tooltip(dir)
                         .into(),
                 );
-                // The candidates appear on entering the box; typing searches TVmaze instead.
-                let suggestions: Vec<String> = if self.pick_focus != Some(g) {
-                    Vec::new()
-                } else if !self.pick_found.is_empty() && !self.pick_text.trim().is_empty() {
-                    self.pick_found.iter().map(|s| s.label()).collect()
-                } else {
-                    a.candidates.iter().map(|s| s.label()).collect()
-                };
                 cells.push(
                     Border::new()
                         .grid_row(r)
                         .grid_column(1)
                         .margin(Thickness::new(0.0, 2.0, 0.0, 2.0))
-                        .on_got_focus(context.callback(move |_| Msg::PickFocus(g)))
-                        .content(
-                            AutoSuggestBox::new()
-                                .placeholder_text(format!(
-                                    "{} ({})",
-                                    tr("Vyber nebo napiš název", "Pick or type a name"),
-                                    a.candidates.len()
-                                ))
-                                .query_icon(Symbol::Find)
-                                .items_source(suggestions)
-                                .is_enabled(!self.loading)
-                                .on_text_changed(context.callback(move |t: std::rc::Rc<str>| Msg::PickText(g, t.to_string())))
-                                .on_suggestion_chosen(context.callback(move |t: std::rc::Rc<str>| Msg::PickChosen(g, t.to_string()))),
-                        )
+                        .content(self.show_box(g, &a.candidates, context))
                         .into(),
                 );
             }
@@ -1674,9 +1543,7 @@ impl Component for RenameWindow {
             )
             .on_drop(context.callback(Msg::Dropped))
             .content(root);
-        let root: View = if let Some(p) = &self.picker {
-            root.content_dialog(self.picker_view(p, context))
-        } else if let Some(t) = &self.custom {
+        let root: View = if let Some(t) = &self.custom {
             root.content_dialog(self.custom_view(t, context))
         } else {
             root.into()
