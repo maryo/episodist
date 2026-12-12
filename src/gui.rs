@@ -1066,10 +1066,12 @@ impl Component for RenameWindow {
         // the shows' lines: as high as the lines of the list of shows to pick, with or without the box
         let mut section_rows: Vec<i32> = Vec::new();
         // A name; the whole of it in a tooltip, as long ones end with "…".
-        let cell = |text: String, r: i32, column: i32, bold: bool| -> View {
+        // `indent`: the files of a season under its show sit a step further right
+        let cell = |text: String, r: i32, column: i32, bold: bool, indent: f64| -> View {
             TextBlock::new()
                 .grid_row(r)
                 .grid_column(column + 1)
+                .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
                 .text(text.clone())
                 .font_weight(if bold { FontWeight::SEMI_BOLD } else { FontWeight::NORMAL })
                 .text_trimming(TextTrimming::CharacterEllipsis)
@@ -1113,15 +1115,17 @@ impl Component for RenameWindow {
                 .horizontal_alignment(HorizontalAlignment::Center)
                 .vertical_alignment(VerticalAlignment::Center)
         };
-        let check = |checked: bool, r: i32, msg: Box<dyn Fn(bool) -> Msg>| -> View {
+        let check = |checked: bool, r: i32, indent: f64, msg: Box<dyn Fn(bool) -> Msg>| -> View {
             CheckBox::new()
                 .grid_row(r)
                 .grid_column(1)
+                .grid_column_span(2)
+                .horizontal_alignment(HorizontalAlignment::Left)
                 .is_checked(checked)
                 .min_width(0.0)
                 .width(20.0)
                 .min_height(24.0)
-                .margin(Thickness::new(0.0, 1.0, 0.0, 1.0))
+                .margin(Thickness::new(indent, 1.0, 0.0, 1.0))
                 .vertical_alignment(VerticalAlignment::Center)
                 .on_is_checked_changed(context.callback(move |v: Option<bool>| msg(v.unwrap_or(false))))
                 .into()
@@ -1168,6 +1172,7 @@ impl Component for RenameWindow {
         let sections = self.plans.len() > 1;
         for g in 0..self.plans.len() {
             let plan = &self.plans[g];
+            let indent = if fold_width > 16.0 && per_show.get(&show_key(plan)).is_some_and(|v| v.len() > 1) { 16.0 } else { 0.0 };
             // the shows still to be picked are in their own list above the table
             if self.is_pending(g) {
                 continue;
@@ -1334,7 +1339,7 @@ impl Component for RenameWindow {
                         .width(16.0)
                         .height(24.0)
                         .horizontal_alignment(HorizontalAlignment::Left)
-                        .margin(Thickness::new(if nested { 16.0 } else { 0.0 }, 0.0, 0.0, 0.0))
+                        .margin(Thickness::new(if nested && fold_width > 16.0 { 16.0 } else { 0.0 }, 0.0, 0.0, 0.0))
                         .content(FontIcon::new().glyph(if expanded { "\u{E70D}" } else { "\u{E76C}" }).font_size(10.0))
                         .on_click(context.callback(move |()| Msg::Toggle(g)))
                         .tooltip(if expanded { tr("Sbalit", "Fold") } else { tr("Rozbalit", "Unfold") }),
@@ -1483,13 +1488,13 @@ impl Component for RenameWindow {
                     row += 1;
                     cells.push(line(row));
                     if checkable {
-                        cells.push(check(item.checked, row, Box::new(move |on| Msg::Check(g, i, on))));
+                        cells.push(check(item.checked, row, indent, Box::new(move |on| Msg::Check(g, i, on))));
                     }
-                    cells.push(cell(old, row, 1, false));
+                    cells.push(cell(old, row, 1, false, indent));
                     if let Some(n) = note {
                         cells.push(icon(n, row, !checkable));
                     }
-                    cells.push(cell(new, row, 3, true));
+                    cells.push(cell(new, row, 3, true, 0.0));
                 }
                 for (c, sub) in item.companions.iter().enumerate() {
                     if sub.from == sub.to {
@@ -1497,9 +1502,9 @@ impl Component for RenameWindow {
                     }
                     row += 1;
                     cells.push(line(row));
-                    cells.push(check(sub.checked, row, Box::new(move |on| Msg::CheckSubtitle(g, i, c, on))));
-                    cells.push(cell(file_name(&sub.from), row, 1, false));
-                    cells.push(cell(file_name(&sub.to), row, 3, true));
+                    cells.push(check(sub.checked, row, indent, Box::new(move |on| Msg::CheckSubtitle(g, i, c, on))));
+                    cells.push(cell(file_name(&sub.from), row, 1, false, indent));
+                    cells.push(cell(file_name(&sub.to), row, 3, true, 0.0));
                 }
             }
             // One show: the files done are one line at the end, to open.
@@ -1529,12 +1534,13 @@ impl Component for RenameWindow {
                 for name in fine {
                     row += 1;
                     cells.push(line(row));
-                    cells.push(tick(row).into());
+                    cells.push(tick(row).grid_column_span(2).horizontal_alignment(HorizontalAlignment::Left).margin(Thickness::new(indent + 4.0, 0.0, 0.0, 0.0)).into());
                     cells.push(
                         TextBlock::new()
                             .grid_row(row)
                             .grid_column(2)
                             .grid_column_span(3)
+                            .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
                             .text(name.clone())
                             .opacity(0.7)
                             .text_trimming(TextTrimming::CharacterEllipsis)
@@ -1563,14 +1569,14 @@ impl Component for RenameWindow {
             for f in &self.ignored {
                 row += 1;
                 cells.push(line(row));
-                cells.push(cell(file_name(&f.path), row, 1, false));
+                cells.push(cell(file_name(&f.path), row, 1, false, 0.0));
                 let why = if f.missing {
                     tr("soubor neexistuje", "the file does not exist")
                 } else {
                     tr("není to video ani titulky", "not a video or subtitle file")
                 };
                 cells.push(icon(why.to_string(), row, true));
-                cells.push(cell("—".to_string(), row, 3, true));
+                cells.push(cell("—".to_string(), row, 3, true, 0.0));
             }
         }
         // Shows that could not be told apart: their own list above the table (they have nothing
