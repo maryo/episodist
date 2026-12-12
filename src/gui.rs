@@ -344,7 +344,8 @@ enum Msg {
     ChangeCancel,
     // own format
     CustomText(String),
-    CustomDone(ContentDialogResult),
+    /// own format: use it (true) or not
+    CustomDone(bool),
     // files or folders dropped on the window
     Dropped(DroppedData),
     // ask TVmaze again
@@ -363,8 +364,6 @@ enum Msg {
     Toggle(usize),
     // fold or unfold a show with several seasons
     ToggleShow(String),
-    // the mouse over a show's line (its ✎ shows)
-    Hover(Option<usize>),
     // the list of shows to pick, above the table: one box each, the candidates shown on
     // entering it, typing searches TVmaze
     PickFocus(usize),
@@ -412,8 +411,6 @@ struct RenameWindow {
     error: Option<String>,
     /// The show whose name is replaced by a box to pick another one ("Change…")
     changing: Option<usize>,
-    /// The show's line under the mouse
-    hovered: Option<usize>,
     /// The window's width: narrow, the buttons show only their icons
     width: f64,
     /// The window keeps a smallest size (set up once it exists)
@@ -786,10 +783,13 @@ impl RenameWindow {
         ))
     }
 
-    fn custom_view(&self, text: &str, context: &ViewContext<Self>) -> ContentDialog {
-        let preview = match validate(text) {
-            Ok(()) => self.example(text),
-            Err(e) => format!("⚠ {e}"),
+    /// The own format, typed right where the format box is: the box, Use / ✕, the name it makes.
+    fn custom_view(&self, text: &str, context: &ViewContext<Self>) -> View {
+        let valid = validate(text);
+        // what it makes, in the label above the box (the line stays as high as the list's)
+        let label = match &valid {
+            Ok(()) => format!("{}: {}", tr("Vlastní formát", "Own format"), self.example(text)),
+            Err(e) => format!("{}: ⚠ {e}", tr("Vlastní formát", "Own format")),
         };
         let help = tr(
             "Proměnné: {show} {year} {season} {episode} {title} {airdate}\n\
@@ -797,21 +797,27 @@ impl RenameWindow {
             "Placeholders: {show} {year} {season} {episode} {title} {airdate}\n\
              Padded numbers: {episode:2} = 05. An empty value takes the separator in front of it along.",
         );
-        ContentDialog::new()
-            .is_open(true)
-            .title(tr("Vlastní formát", "Own format"))
-            .content(
-                StackPanel::new().spacing(8.0).min_width(440.0).children((
-                    TextBox::new().text(text).on_text_changed(context.callback(|t: std::rc::Rc<str>| Msg::CustomText(t.to_string()))),
-                    TextBlock::new().text(preview).font_weight(FontWeight::SEMI_BOLD),
-                    TextBlock::new().text(help).font_size(12.0).text_wrapping(TextWrapping::Wrap),
-                )),
-            )
-            .primary_button_text(tr("Použít", "Use"))
-            .is_primary_button_enabled(validate(text).is_ok())
-            .close_button_text(tr("Zrušit", "Cancel"))
-            .default_button(ContentDialogButton::Primary)
-            .on_closed(context.callback(Msg::CustomDone))
+        Grid::new().columns([GridLength::STAR, GridLength::Auto, GridLength::Auto]).column_spacing(8.0).children((
+                    TextBox::new()
+                        .header(label)
+                        .text(text)
+                        .on_text_changed(context.callback(|t: std::rc::Rc<str>| Msg::CustomText(t.to_string())))
+                        .tooltip(help),
+                    Button::new()
+                        .grid_column(1)
+                        .vertical_alignment(VerticalAlignment::Bottom)
+                        .style(ButtonStyle::Accent)
+                        .content(tr("Použít", "Use"))
+                        .is_enabled(valid.is_ok())
+                        .on_click(context.callback(|()| Msg::CustomDone(true))),
+                    Button::new()
+                        .grid_column(2)
+                        .vertical_alignment(VerticalAlignment::Bottom)
+                        .content(FontIcon::new().glyph("\u{E711}").font_size(12.0))
+                        .on_click(context.callback(|()| Msg::CustomDone(false)))
+                        .tooltip(tr("Zpět na výběr", "Back to the list")),
+                ))
+            .into()
     }
 }
 
@@ -853,7 +859,6 @@ impl Component for RenameWindow {
             loading: false,
             error: None,
             changing: None,
-            hovered: None,
             width: 780.0,
             minimum_set: false,
             show_open: HashMap::new(),
@@ -946,7 +951,6 @@ impl Component for RenameWindow {
                     self.progress = Some((done, total, name));
                 }
             }
-            Msg::Hover(g) => self.hovered = g,
             Msg::ToggleShow(k) => {
                 let open = self.is_show_open(&k);
                 self.show_open.insert(k, !open);
@@ -1085,9 +1089,9 @@ impl Component for RenameWindow {
             }
             Msg::ChangeCancel => self.changing = None,
             Msg::CustomText(t) => self.custom = Some(t),
-            Msg::CustomDone(result) => {
+            Msg::CustomDone(use_it) => {
                 if let Some(t) = self.custom.take()
-                    && result == ContentDialogResult::Primary
+                    && use_it
                     && validate(&t).is_ok()
                 {
                     if !self.config.naming.custom_templates.contains(&t) && !PRESETS.iter().any(|(_, p)| *p == t) {
@@ -1179,6 +1183,10 @@ impl Component for RenameWindow {
             .is_enabled(!self.loading)
             .on_selection_changed(context.callback(Msg::Format));
         // the format on the left, the buttons on its right, in one line
+        let format: View = match &self.custom {
+            Some(t) => self.custom_view(t, context),
+            None => format.into(),
+        };
         let format = Grid::new()
             .grid_row(1)
             // the box takes the room up to 420 px, what is left stays empty before the buttons
@@ -1454,15 +1462,12 @@ impl Component for RenameWindow {
                                 .into(),
                         );
                     } else {
-                        let hovered = self.hovered == Some(first);
                         cells.push(
                             Border::new()
                                 .grid_row(row)
                                 .grid_column(2)
                                 .grid_column_span(3)
                                 .background(Color::transparent())
-                                .on_pointer_entered(context.callback(move |_| Msg::Hover(Some(first))))
-                                .on_pointer_exited(context.callback(move |_| Msg::Hover(None)))
                                 .content(
                                     Grid::new()
                                         .columns([GridLength::Auto, GridLength::Auto, GridLength::STAR])
@@ -1480,7 +1485,7 @@ impl Component for RenameWindow {
                                                 .style(ButtonStyle::Subtle)
                                                 .padding(Thickness::new(6.0, 4.0, 6.0, 4.0))
                                                 .content(FontIcon::new().glyph("\u{E70F}").font_size(12.0))
-                                                .opacity(if hovered { 0.7 } else { 0.0 })
+                                                .opacity(0.6)
                                                 .is_enabled(!self.loading)
                                                 .on_click(context.callback(move |()| Msg::OtherOpen(first)))
                                                 .tooltip(tr("Jiný seriál…", "Other show…")),
@@ -1546,14 +1551,11 @@ impl Component for RenameWindow {
                 let subfolder = (norm(&folder) != norm(&plan.hint.name) && folder != name).then_some(folder.clone());
 
                 cells.push(
-                    // ✎ shows when the mouse is over the line (it keeps its place, nothing moves)
                     Border::new()
                         .grid_row(row)
                         .grid_column(2)
                         .grid_column_span(3)
                         .background(Color::transparent())
-                        .on_pointer_entered(context.callback(move |_| Msg::Hover(Some(g))))
-                        .on_pointer_exited(context.callback(move |_| Msg::Hover(None)))
                         .content(Grid::new()
                         // name, ✎ right after it
                         .columns([GridLength::Auto, GridLength::Auto, GridLength::STAR])
@@ -1584,7 +1586,7 @@ impl Component for RenameWindow {
                                 .style(ButtonStyle::Subtle)
                                 .padding(Thickness::new(6.0, 4.0, 6.0, 4.0))
                                 .content(FontIcon::new().glyph("\u{E70F}").font_size(12.0))
-                                .opacity(if self.hovered == Some(g) { 0.7 } else { 0.0 })
+                                .opacity(0.6)
                                 .is_enabled(!self.loading)
                                 .on_click(context.callback(move |()| Msg::OtherOpen(g)))
                                 .tooltip(tr("Jiný seriál…", "Other show…")),
@@ -1953,11 +1955,7 @@ impl Component for RenameWindow {
             )
             .on_drop(context.callback(Msg::Dropped))
             .content(root);
-        let root: View = if let Some(t) = &self.custom {
-            root.content_dialog(self.custom_view(t, context))
-        } else {
-            root.into()
-        };
+        let root: View = root.into();
         // Mica: the window takes a tint of the desktop, like Notepad or Settings.
         context.window_visuals(WindowVisuals::new().backdrop(SystemBackdrop::Mica).theme(theme()));
         context.window_frame("Episodist", root)
