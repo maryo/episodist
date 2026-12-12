@@ -8,7 +8,7 @@ use std::time::Duration;
 use episodist::config::Config;
 use episodist::naming::{PRESETS, SubtitleLanguage, Vars, has_language_code, norm, render, validate};
 use episodist::parse::{Rules, ShowHint};
-use episodist::plan::{Action, Group, GroupPlan, MediaKind, Options, apply, collect, plan_group};
+use episodist::plan::{Action, Group, GroupPlan, MediaKind, Options, apply_ops, collect, operations, plan_group};
 use episodist::tvmaze::{Client, Show};
 use windows_reactor::*;
 
@@ -62,7 +62,7 @@ fn keep_minimum_size() {
 }
 
 /// The system's dialog to pick folders (several at once); none when cancelled.
-fn pick_folders(title: &str, start: Option<&Path>) -> Vec<PathBuf> {
+fn pick_folders(title: &str, start: Option<&Path>, many: bool) -> Vec<PathBuf> {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
     use windows::Win32::UI::Shell::{FOS_ALLOWMULTISELECT, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
     use windows::core::HSTRING;
@@ -71,9 +71,10 @@ fn pick_folders(title: &str, start: Option<&Path>) -> Vec<PathBuf> {
     let run = || -> windows::core::Result<Vec<PathBuf>> {
         unsafe {
             let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-            dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_ALLOWMULTISELECT)?;
+            let multi = if many { FOS_ALLOWMULTISELECT } else { Default::default() };
+            dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | multi)?;
             dialog.SetTitle(&HSTRING::from(title))?;
-            dialog.SetOkButtonLabel(&HSTRING::from(tr("Přidat", "Add")))?;
+            dialog.SetOkButtonLabel(&HSTRING::from(if many { tr("Přidat", "Add") } else { tr("Vybrat", "Choose") }))?;
             // open where the last folder added is (its parent: the shows next to it)
             if let Some(start) = start {
                 use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName};
@@ -96,6 +97,37 @@ fn pick_folders(title: &str, start: Option<&Path>) -> Vec<PathBuf> {
         }
     };
     run().unwrap_or_default()
+}
+
+/// Folders of the library: (label, structure).
+const STRUCTURES: &[(&str, &str)] = &[
+    ("Nocturne\\Season 1", "{show}\\Season {season}"),
+    ("Nocturne (2026)\\Season 01", "{show} ({year})\\Season {season:2}"),
+    ("Nocturne\\S01", "{show}\\S{season:2}"),
+    ("Nocturne\\Série 1", "{show}\\Série {season}"),
+    ("Nocturne", "{show}"),
+];
+
+/// No episode or subtitle file left in `dir` (two levels, as when collecting).
+fn dir_has_no_media(dir: &Path) -> bool {
+    fn any(dir: &Path, depth: usize) -> bool {
+        std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
+            let p = e.path();
+            if p.is_dir() { depth < 2 && any(&p, depth + 1) } else { episodist::plan::media_kind(&p).is_some() }
+        })
+    }
+    !any(dir, 0)
+}
+
+/// Where a section's files end up: the library folder they move to, or their own folder.
+fn target_dir(plan: &GroupPlan) -> PathBuf {
+    plan.items
+        .iter()
+        .find_map(|i| match &i.action {
+            Action::Rename(dst) if dst.parent() != i.src.parent() => dst.parent().map(Path::to_path_buf),
+            _ => None,
+        })
+        .unwrap_or_else(|| plan.dir.clone())
 }
 
 /// Breaks a text into lines of at most about `width` characters (a tooltip cuts a long line off).
@@ -287,6 +319,8 @@ struct Settings {
     ignore_minor_differences: bool,
     /// Show ids by normalized show name: chosen in this window, then remembered in config.json
     ids: HashMap<String, u64>,
+    /// The library's folders (files moved there when moving is on)
+    library: Option<episodist::plan::Library>,
 }
 
 struct Ambiguous {
@@ -318,6 +352,7 @@ fn plan_all(engine: &Engine, s: &Settings, progress: &dyn Fn(usize, usize, &str)
         ignore_minor_differences: s.ignore_minor_differences,
         show_name: None,
         show_id: None,
+        library: s.library.clone(),
         remembered: &remembered,
         choose: &mut choose,
     };
@@ -388,6 +423,14 @@ enum Msg {
     MenuDone(Slot<Result<bool, String>>),
     // "no" to the offer to add it
     MenuOfferNo,
+    // move the files into the library (remembered)
+    MoveFiles(bool),
+    // the library's folder: pick it; its folders (index of a preset)
+    LibraryPick,
+    Structure(Option<usize>),
+    // moving files: bytes done, bytes in all; then what was done
+    Moving(u64, u64),
+    Renamed(Slot<(Vec<(PathBuf, PathBuf)>, Vec<String>)>),
     // settings: open, closed, the language (0 as Windows, 1 Czech, 2 English), generic titles left out
     SettingsOpen,
     SettingsClosed,
@@ -455,6 +498,8 @@ struct RenameWindow {
     menu_busy: bool,
     /// The settings dialog is open
     settings: bool,
+    /// Renaming / moving in the background: (bytes done, bytes in all)
+    moving: Option<(u64, u64)>,
     /// Asking Windows whether the menu entry is there, or adding / taking it out
     menu_task: Option<ComponentTask>,
     /// Planning: folders done, of all, the show now
@@ -493,6 +538,11 @@ impl RenameWindow {
             keep_generic_titles: self.config.naming.keep_generic_titles,
             ignore_minor_differences: self.config.naming.ignore_minor_differences,
             ids,
+            library: self.config.library.root.clone().map(|root| episodist::plan::Library {
+                root,
+                structure: self.config.library.structure.clone(),
+                move_files: self.config.library.move_files,
+            }),
         }
     }
 
@@ -594,6 +644,21 @@ impl RenameWindow {
         v
     }
 
+    /// The new name, and the folder in front of it when the file moves: the folder within the
+    /// library ("Nocturne\\Season 1\\"), or the whole folder outside it.
+    fn new_label(&self, from: &Path, to: &Path) -> (String, String) {
+        let name = file_name(to);
+        if from.parent() == to.parent() {
+            return (String::new(), name);
+        }
+        let dir = to.parent().unwrap_or(Path::new(""));
+        let folder = match self.config.library.root.as_deref().and_then(|root| dir.strip_prefix(root).ok()) {
+            Some(inside) => inside.display().to_string(),
+            None => dir.display().to_string(),
+        };
+        (format!("{folder}\\"), name)
+    }
+
     /// How a format looks on the first episode of the list.
     fn example(&self, template: &str) -> String {
         let (show, year, ep) = self
@@ -688,15 +753,46 @@ impl RenameWindow {
         (rename, ok, skipped)
     }
 
+    /// Renames and moves the checked files in the background (moving to another drive copies,
+    /// which takes a while: a bar shows how far it is).
     fn do_rename(&mut self, context: &ComponentContext<Self>) {
-        let (done, errors) = apply(&self.plans);
+        if self.moving.is_some() {
+            return;
+        }
+        let ops = operations(&self.plans);
+        let Some(engine) = self.engine.clone() else { return };
+        self.moving = Some((0, 0));
+        let report = context.completion();
+        self.task = Some(context.spawn_background(move |_| {
+            let mut last = std::time::Instant::now();
+            let mut progress = |done: u64, total: u64| {
+                if last.elapsed().as_millis() > 150 {
+                    last = std::time::Instant::now();
+                    let _ = report.clone().complete(Msg::Moving(done, total));
+                }
+            };
+            let result = apply_ops(&ops, &engine.rules, &mut progress);
+            Msg::Renamed(Arc::new(Mutex::new(Some(result))))
+        }));
+    }
+
+    fn after_rename(&mut self, done: Vec<(PathBuf, PathBuf)>, errors: Vec<String>, context: &ComponentContext<Self>) {
         let count = done.len();
-        // Files given by name are known by their new names from now on.
+        // Files given by name are known by their new names from now on; files moved into the
+        // library are shown there (their folders), and what is gone (an emptied release folder) goes.
         for (from, to) in &done {
             for p in self.paths.iter_mut().filter(|p| *p == from) {
                 *p = to.clone();
             }
+            if from.parent() != to.parent()
+                && let Some(dir) = to.parent()
+                && !self.paths.iter().any(|p| p == dir || p.parent() == Some(dir))
+            {
+                self.paths.push(dir.to_path_buf());
+            }
         }
+        let moved_from: Vec<&Path> = done.iter().filter(|(f, t)| f.parent() != t.parent()).filter_map(|(f, _)| f.parent()).collect();
+        self.paths.retain(|p| p.exists() && !(p.is_dir() && moved_from.contains(&p.as_path()) && dir_has_no_media(p)));
         let mut problems: Vec<String> = errors;
         if let Some(h) = &self.history {
             match episodist::history::record(h, done) {
@@ -741,8 +837,17 @@ impl RenameWindow {
                         for p in self.paths.iter_mut().filter(|p| *p == to) {
                             *p = from.clone();
                         }
+                        // moved back out of the library: show them where they are again
+                        if from.parent() != to.parent()
+                            && let Some(dir) = from.parent()
+                            && !self.paths.iter().any(|p| p == dir || dir.starts_with(p))
+                        {
+                            self.paths.push(dir.to_path_buf());
+                        }
                     }
                 }
+                // a library folder emptied by this is gone
+                self.paths.retain(|p| p.exists());
                 self.last_renamed = episodist::history::last(&h).map_or(0, |b| b.renames.len());
                 self.notice = Some(format!("{} {done}.", tr("Vráceno původních názvů:", "Names given back:")));
                 self.load(context);
@@ -855,7 +960,7 @@ impl RenameWindow {
         const F5: u32 = 0x74;
         const O: u32 = 0x4f;
         match (key, control) {
-            (ENTER, true) if !self.loading && self.counts().0 > 0 => self.do_rename(context),
+            (ENTER, true) if !self.loading && self.moving.is_none() && self.counts().0 > 0 => self.do_rename(context),
             (O, true) if !self.loading => self.update(Msg::Browse, context),
             (F5, _) if !self.paths.is_empty() => self.update(Msg::Refresh, context),
             (ENTER, false) if self.custom.is_some() => self.update(Msg::CustomDone, context),
@@ -895,6 +1000,27 @@ impl RenameWindow {
                         TextBlock::new().text(menu_text).text_wrapping(TextWrapping::Wrap).vertical_alignment(VerticalAlignment::Center),
                         Border::new().grid_column(1).content(menu_button),
                     )),
+                )),
+                StackPanel::new().spacing(6.0).children((
+                    heading(tr("Knihovna seriálů", "Library of shows")),
+                    Grid::new().columns([GridLength::STAR, GridLength::Auto]).column_spacing(12.0).children((
+                        TextBlock::new()
+                            .text(self.config.library.root.as_ref().map_or_else(
+                                || tr("Nenastavena: soubory zůstanou, kde jsou.", "Not set: files stay where they are.").to_string(),
+                                |r| r.display().to_string(),
+                            ))
+                            .text_trimming(TextTrimming::CharacterEllipsis)
+                            .vertical_alignment(VerticalAlignment::Center),
+                        Button::new()
+                            .grid_column(1)
+                            .content(tr("Vybrat…", "Choose…"))
+                            .on_click(context.callback(|()| Msg::LibraryPick)),
+                    )),
+                    ComboBox::new()
+                        .items_source(STRUCTURES.iter().map(|(label, _)| format!("{label}\\")).collect::<Vec<_>>())
+                        .selected_index(STRUCTURES.iter().position(|(_, t)| *t == self.config.library.structure))
+                        .is_enabled(self.config.library.root.is_some())
+                        .on_selection_changed(context.callback(Msg::Structure)),
                 )),
                 StackPanel::new().spacing(6.0).children((
                     heading(tr("Jazyk", "Language")),
@@ -997,6 +1123,7 @@ impl Component for RenameWindow {
             menu: None,
             menu_busy: false,
             settings: false,
+            moving: None,
             menu_task: None,
             history: episodist::history::default_path(),
             last_renamed: 0,
@@ -1090,7 +1217,7 @@ impl Component for RenameWindow {
             }
             Msg::Browse => {
                 let start = self.paths.last().and_then(|p| if p.is_dir() { p.parent() } else { p.parent().and_then(Path::parent) });
-                let picked = pick_folders(tr("Vyber složky se seriály", "Pick folders with shows"), start);
+                let picked = pick_folders(tr("Vyber složky se seriály", "Pick folders with shows"), start, true);
                 let mut added = false;
                 for path in picked {
                     if !self.paths.contains(&path) {
@@ -1302,6 +1429,41 @@ impl Component for RenameWindow {
                     None => {}
                 }
             }
+            Msg::MoveFiles(on) => {
+                if on != self.config.library.move_files {
+                    self.config.library.move_files = on;
+                    let _ = self.config.save(&self.config_path);
+                    self.replan(context);
+                }
+            }
+            Msg::LibraryPick => {
+                let start = self.config.library.root.clone().or_else(|| self.paths.first().cloned());
+                if let Some(root) = pick_folders(tr("Knihovna seriálů", "Library of shows"), start.as_deref(), false)
+                    .into_iter()
+                    .next()
+                {
+                    self.config.library.root = Some(root);
+                    let _ = self.config.save(&self.config_path);
+                    self.replan(context);
+                }
+            }
+            Msg::Structure(Some(i)) => {
+                if let Some((_, t)) = STRUCTURES.get(i)
+                    && *t != self.config.library.structure
+                {
+                    self.config.library.structure = t.to_string();
+                    let _ = self.config.save(&self.config_path);
+                    self.replan(context);
+                }
+            }
+            Msg::Structure(None) => {}
+            Msg::Moving(done, total) => self.moving = Some((done, total)),
+            Msg::Renamed(slot) => {
+                if let Some((done, errors)) = take(&slot) {
+                    self.moving = None;
+                    self.after_rename(done, errors, context);
+                }
+            }
             Msg::MenuOfferNo => {
                 self.config.menu_offer_dismissed = true;
                 let _ = self.config.save(&self.config_path);
@@ -1328,7 +1490,8 @@ impl Component for RenameWindow {
         // Header: what the window is for; the shows are in the table
         // no heading: the window's title says Episodist, the buttons stand on the right
         // (a narrow window: their icons only, the names in tooltips)
-        let narrow = self.width < 720.0;
+        // (with "Undo renaming" there is one button more)
+        let narrow = self.width < if self.last_renamed > 0 { 900.0 } else { 720.0 };
         context.on_window_size(context.callback(|s: WindowSize| Msg::Width(s.width)));
         let mut header_parts: Vec<View> = Vec::new();
         // Undo the last renaming (kept between runs).
@@ -1434,14 +1597,14 @@ impl Component for RenameWindow {
             match &item.action {
                 Action::Rename(dst) => {
                     need_old = need_old.max(file_name(&item.src).chars().count());
-                    need_new = need_new.max(file_name(dst).chars().count());
+                    need_new = need_new.max(self.new_label(&item.src, dst).0.chars().count() + file_name(dst).chars().count());
                 }
                 Action::Skip(_) => need_old = need_old.max(file_name(&item.src).chars().count()),
                 Action::Unchanged => {}
             }
             for c in &item.companions {
                 need_old = need_old.max(file_name(&c.from).chars().count());
-                need_new = need_new.max(file_name(&c.to).chars().count());
+                need_new = need_new.max(self.new_label(&c.from, &c.to).0.chars().count() + file_name(&c.to).chars().count());
             }
         }
         let (need_old, need_new) = (need_old as f64 * 7.4, need_new as f64 * 7.8);
@@ -1493,6 +1656,28 @@ impl Component for RenameWindow {
                 .text_trimming(TextTrimming::CharacterEllipsis)
                 .vertical_alignment(VerticalAlignment::Center)
                 .tooltip(text)
+        };
+        // the new name; a file that moves has its folder in front of it, in grey
+        let target = |from: &Path, to: &Path, r: i32| -> View {
+            let (folder, name) = self.new_label(from, to);
+            if folder.is_empty() {
+                return cell(name, r, 3, true, 0.0);
+            }
+            Grid::new()
+                .grid_row(r)
+                .grid_column(4)
+                .columns([GridLength::Auto, GridLength::STAR])
+                .vertical_alignment(VerticalAlignment::Center)
+                .children((
+                    TextBlock::new().text(folder.clone()).opacity(0.6),
+                    TextBlock::new()
+                        .grid_column(1)
+                        .text(name.clone())
+                        .font_weight(FontWeight::SEMI_BOLD)
+                        .text_trimming(TextTrimming::CharacterEllipsis)
+                        .tooltip(to.display().to_string()),
+                ))
+                .into()
         };
         // cannot be renamed: a warning sign in the checkbox's place, why in its tooltip
         let warn = |r: i32, indent: f64, why: String| -> View {
@@ -1788,7 +1973,7 @@ impl Component for RenameWindow {
                     cells.push(tick(row).into());
                 }
                 // "Nocturne (2026, Apple TV) · Season 1", the whole folder in the tooltip
-                let folder = file_name(&plan.dir);
+                let folder = file_name(&target_dir(plan));
                 let name = plan.show.as_ref().map_or_else(|| plan.hint.name.clone(), |s| s.label());
                 let subfolder = (norm(&folder) != norm(&plan.hint.name) && folder != name).then_some(folder.clone());
 
@@ -1915,9 +2100,9 @@ impl Component for RenameWindow {
                 let (new, note, checkable) = match &item.action {
                     // the video already has its name; only its subtitles may change
                     Action::Rename(dst) if *dst == item.src => (None, None, false),
-                    Action::Rename(dst) => (Some(file_name(dst)), item.note.clone(), true),
+                    Action::Rename(dst) => (Some(dst.clone()), item.note.clone(), true),
                     Action::Unchanged => (None, None, false),
-                    Action::Skip(why) => (Some("—".to_string()), Some(why.clone()), false),
+                    Action::Skip(why) => (Some(PathBuf::new()), Some(why.clone()), false),
                 };
                 match new {
                     Some(new) => {
@@ -1940,7 +2125,7 @@ impl Component for RenameWindow {
                         });
                         // nothing to put in place of a name that cannot be made
                         if checkable {
-                            cells.push(cell(new, row, 3, true, 0.0));
+                            cells.push(target(&item.src, &new, row));
                         }
                     }
                     None => fine_row(&mut cells, &mut row, old),
@@ -1954,7 +2139,7 @@ impl Component for RenameWindow {
                     cells.push(line(row));
                     cells.push(check(sub.checked, row, indent, Box::new(move |on| Msg::CheckSubtitle(g, i, c, on))));
                     cells.push(cell(file_name(&sub.from), row, 1, false, indent));
-                    cells.push(cell(file_name(&sub.to), row, 3, true, 0.0));
+                    cells.push(target(&sub.from, &sub.to, row));
                 }
             }
         }
@@ -2142,10 +2327,39 @@ impl Component for RenameWindow {
             None
         };
         let mut left_parts: Vec<View> = Vec::new();
-        if let Some(l) = language {
+        if let Some((done, total)) = self.moving {
+            let gb = |b: u64| format!("{:.1}", b as f64 / 1e9).replace('.', if czech() { "," } else { "." });
+            let (bar, text) = if total == 0 {
+                (ProgressBar::new().is_indeterminate(true), tr("Přejmenovávám…", "Renaming…").to_string())
+            } else {
+                (
+                    ProgressBar::new().maximum(total as f64).value(done as f64),
+                    format!("{} {} / {} GB", tr("Přesouvám", "Moving"), gb(done), gb(total)),
+                )
+            };
+            left_parts.push(bar.width(200.0).vertical_alignment(VerticalAlignment::Center).into());
+            left_parts.push(TextBlock::new().text(text).vertical_alignment(VerticalAlignment::Center).into());
+        } else if let Some(root) = &self.config.library.root
+            && self.plans.iter().flat_map(|p| &p.items).any(|i| i.misplaced)
+        {
+            left_parts.push(
+                CheckBox::new()
+                    .is_checked(self.config.library.move_files)
+                    .content(tr("Přesunout do knihovny", "Move into the library"))
+                    .is_enabled(!self.loading)
+                    .on_is_checked_changed(context.callback(|v: Option<bool>| Msg::MoveFiles(v.unwrap_or(false))))
+                    .tooltip(root.display().to_string())
+                    .into(),
+            );
+        }
+        if let Some(l) = language
+            && self.moving.is_none()
+        {
             left_parts.push(l.into());
         }
         let left = StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(16.0)
             .vertical_alignment(VerticalAlignment::Center)
             .horizontal_alignment(HorizontalAlignment::Right)
             // a checkbox's text sits a little high next to a button's
@@ -2163,7 +2377,7 @@ impl Component for RenameWindow {
                     .min_width(120.0)
                     .style(ButtonStyle::Accent)
                     .content(if rename > 0 { format!("{} ({rename})", tr("Přejmenovat", "Rename")) } else { tr("Přejmenovat", "Rename").to_string() })
-                    .is_enabled(!self.loading && rename > 0)
+                    .is_enabled(!self.loading && self.moving.is_none() && rename > 0)
                     .on_click(context.callback(|()| Msg::Rename))
                     .tooltip("Ctrl+Enter"),
                 Button::new()
