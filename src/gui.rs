@@ -378,6 +378,9 @@ enum Msg {
     /// own format: typed (and used when it is right), back to the list
     CustomApply(String),
     CustomDone,
+    CustomCancel,
+    // a key pressed in the window: VK code, Ctrl held
+    Key(u32, bool),
     // files or folders dropped on the window
     Dropped(DroppedData),
     // ask TVmaze again
@@ -432,6 +435,8 @@ struct RenameWindow {
     pick_timer: Option<ComponentTimer>,
     /// Waiting a moment after typing an own format before using it
     custom_timer: Option<ComponentTimer>,
+    /// The format before typing an own one (Esc goes back to it)
+    custom_before: String,
     /// Planning: folders done, of all, the show now
     progress: Option<(usize, usize, String)>,
     config: Config,
@@ -682,8 +687,9 @@ impl RenameWindow {
         }
         // Remember the format, the checkbox and the shows picked by hand.
         self.config.naming.template = self.template.clone();
-        if !PRESETS.iter().any(|(_, p)| *p == self.template) && !self.config.naming.custom_templates.contains(&self.template) {
-            self.config.naming.custom_templates.push(self.template.clone());
+        // of own formats only the last one used is kept (the list does not fill up with tries)
+        if !PRESETS.iter().any(|(_, p)| *p == self.template) {
+            self.config.naming.custom_templates = vec![self.template.clone()];
         }
         self.config.naming.subtitle_language =
             if self.remove_language { SubtitleLanguage::Remove } else { SubtitleLanguage::Keep };
@@ -820,6 +826,25 @@ impl RenameWindow {
         ))
     }
 
+    /// Keys: Ctrl+Enter renames, Ctrl+O adds a folder, F5 reloads; in the own format Enter is done
+    /// and Esc goes back; while picking another show Esc leaves it. The rest is Tab, arrows,
+    /// Space and Enter of the controls themselves.
+    fn on_key(&mut self, key: u32, control: bool, context: &ComponentContext<Self>) {
+        const ENTER: u32 = 0x0d;
+        const ESCAPE: u32 = 0x1b;
+        const F5: u32 = 0x74;
+        const O: u32 = 0x4f;
+        match (key, control) {
+            (ENTER, true) if !self.loading && self.counts().0 > 0 => self.do_rename(context),
+            (O, true) if !self.loading => self.update(Msg::Browse, context),
+            (F5, _) if !self.paths.is_empty() => self.update(Msg::Refresh, context),
+            (ENTER, false) if self.custom.is_some() => self.update(Msg::CustomDone, context),
+            (ESCAPE, _) if self.custom.is_some() => self.update(Msg::CustomCancel, context),
+            (ESCAPE, _) if self.changing.is_some() => self.changing = None,
+            _ => {}
+        }
+    }
+
     /// The own format, typed right where the format box is: the box, Use / ✕, the name it makes.
     fn custom_view(&self, text: &str, context: &ViewContext<Self>) -> View {
         let valid = validate(text);
@@ -834,8 +859,8 @@ impl RenameWindow {
             "Placeholders: {show} {year} {season} {episode} {title} {airdate}\n\
              Padded numbers: {episode:2} = 05. An empty value takes the separator in front of it along.",
         );
-        // the label above, the box with ✕ (back to the list) inside at its right end; what is
-        // typed is used as soon as it is right
+        // the label above, the box with ✓ (done, back to the list) inside at its right end; what
+        // is typed is used as soon as it is right
         let small = |glyph: &'static str| FontIcon::new().glyph(glyph).font_size(12.0);
         StackPanel::new()
             .spacing(8.0)
@@ -855,9 +880,9 @@ impl RenameWindow {
                         .width(28.0)
                         .height(24.0)
                         .padding(Thickness::uniform(0.0))
-                        .content(small("\u{E711}"))
+                        .content(small("\u{E73E}").foreground(ThemeBrush::AccentText))
                         .on_click(context.callback(|()| Msg::CustomDone))
-                        .tooltip(tr("Zpět na výběr formátů", "Back to the formats")),
+                        .tooltip(tr("Hotovo (Enter); Esc vrátí původní formát", "Done (Enter); Esc goes back to the format before")),
                 )),
             ))
             .into()
@@ -887,6 +912,7 @@ impl Component for RenameWindow {
             open: HashMap::new(),
             progress: None,
             custom_timer: None,
+            custom_before: String::new(),
             history: episodist::history::default_path(),
             last_renamed: 0,
             notice: None,
@@ -1101,6 +1127,7 @@ impl Component for RenameWindow {
                 }
             }
             Msg::Format(Some(n)) if n == self.formats.len() => {
+                self.custom_before = self.template.clone();
                 self.custom = Some(self.template.clone());
             }
             Msg::Format(Some(n)) => {
@@ -1149,6 +1176,14 @@ impl Component for RenameWindow {
             }
             // back to the list; what was typed stays in use (and in the list)
             Msg::CustomDone => self.custom = None,
+            // Esc: back to the list with the format from before
+            Msg::CustomCancel => {
+                if self.custom.take().is_some() && self.template != self.custom_before {
+                    self.template = self.custom_before.clone();
+                    self.replan(context);
+                }
+            }
+            Msg::Key(key, control) => self.on_key(key, control, context),
         }
     }
 
@@ -1195,7 +1230,14 @@ impl Component for RenameWindow {
             }
         };
         // Pick folders with the system's dialog (besides dropping them, or the context menu).
-        header_parts.push(tool(3, "\u{E838}", tr("Přidat složku…", "Add folder…"), None, !self.loading, || Msg::Browse));
+        header_parts.push(tool(
+            3,
+            "\u{E838}",
+            tr("Přidat složku…", "Add folder…"),
+            Some(tr("Přidat složky se seriály (Ctrl+O)", "Add folders with shows (Ctrl+O)")),
+            !self.loading,
+            || Msg::Browse,
+        ));
         if !self.paths.is_empty() {
             // Ask TVmaze again: answers are kept between runs (an hour to a week).
             header_parts.push(tool(
@@ -1203,8 +1245,8 @@ impl Component for RenameWindow {
                 "\u{E72C}",
                 tr("Načíst z TVmaze", "Reload from TVmaze"),
                 Some(tr(
-                    "Znovu načíst seriály a díly z TVmaze (jinak se pamatují hodinu až týden)",
-                    "Load the shows and episodes from TVmaze again (otherwise kept for an hour to a week)",
+                    "Znovu načíst seriály a díly z TVmaze, jinak se pamatují hodinu až týden (F5)",
+                    "Load the shows and episodes from TVmaze again, otherwise kept for an hour to a week (F5)",
                 )),
                 !self.loading && self.engine.is_some(),
                 || Msg::Refresh,
@@ -1978,7 +2020,8 @@ impl Component for RenameWindow {
                     .style(ButtonStyle::Accent)
                     .content(if rename > 0 { format!("{} ({rename})", tr("Přejmenovat", "Rename")) } else { tr("Přejmenovat", "Rename").to_string() })
                     .is_enabled(!self.loading && rename > 0)
-                    .on_click(context.callback(|()| Msg::Rename)),
+                    .on_click(context.callback(|()| Msg::Rename))
+                    .tooltip("Ctrl+Enter"),
                 Button::new()
                     .grid_column(2)
                     .min_width(120.0)
@@ -2015,6 +2058,25 @@ impl Component for RenameWindow {
                     .storage_items(DragDropAction::new(DragDropOperation::Link).caption(tr("Přidat", "Add"))),
             )
             .on_drop(context.callback(Msg::Dropped))
+            .on_preview_key_down({
+                let sender = context.sender();
+                let own_format = self.custom.is_some();
+                let changing = self.changing.is_some();
+                RoutedCallback::new(move |k: KeyEventInfo| {
+                    // the modifiers of the event are not always filled in: ask Windows
+                    let control = k.modifiers.contains(InputModifiers::CONTROL)
+                        || unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) } < 0;
+                    let ours = match (k.key.0, control) {
+                        (0x0d, true) | (0x4f, true) | (0x74, _) => true,
+                        (0x0d, false) | (0x1b, _) => own_format || (changing && k.key.0 == 0x1b),
+                        _ => false,
+                    };
+                    if ours {
+                        let _ = sender.send(Msg::Key(k.key.0, control));
+                    }
+                    ours
+                })
+            })
             .content(root);
         let root: View = root.into();
         // Mica: the window takes a tint of the desktop, like Notepad or Settings.
