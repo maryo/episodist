@@ -76,10 +76,15 @@ enum Command {
     Formats,
     /// Give the files of the last renaming their names back
     Undo,
+    /// Add "Rename episodes" to the Explorer context menu (Windows 11; asks for admin once)
+    Install,
+    /// Take it out of the context menu again
+    Uninstall,
 }
 
 #[cfg(windows)]
 mod gui;
+mod install;
 
 /// Windows gives a program started from Explorer a console of its own; one started from a
 /// terminal shares the terminal's.
@@ -156,6 +161,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             print_formats(&config);
             Ok(ExitCode::SUCCESS)
         }
+        Command::Install => install::install().map(|()| ExitCode::SUCCESS),
+        Command::Uninstall => install::uninstall().map(|()| ExitCode::SUCCESS),
         Command::Undo => {
             let Some(history) = episodist::history::default_path() else {
                 anyhow::bail!("no place for the history (LOCALAPPDATA / HOME not set)");

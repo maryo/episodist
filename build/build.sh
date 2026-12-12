@@ -12,7 +12,7 @@ run() {
         episodist-build "$@"
 }
 case "$target" in
-    windows) run cargo xwin build --release --target x86_64-pc-windows-msvc "$@"
+    windows) run cargo xwin build --release --target x86_64-pc-windows-msvc --workspace "$@"
              echo "target/docker/x86_64-pc-windows-msvc/release/episodist.exe" ;;
     linux)   run cargo build --release "$@"
              echo "target/docker/release/episodist" ;;
