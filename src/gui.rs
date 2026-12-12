@@ -1264,6 +1264,16 @@ impl Component for RenameWindow {
                 .vertical_alignment(VerticalAlignment::Center)
                 .tooltip(text)
         };
+        // no new name: a light dash in the middle of the line
+        let no_name = |r: i32| -> View {
+            TextBlock::new()
+                .grid_row(r)
+                .grid_column(4)
+                .text("–")
+                .opacity(0.5)
+                .vertical_alignment(VerticalAlignment::Center)
+                .into()
+        };
         // (i) before the new name, its tooltip says why. Blue: just so you know (no title yet,
         // paired by guess). Amber (!): cannot be renamed.
         let icon = |note: String, r: i32, warning: bool| -> View {
@@ -1355,13 +1365,8 @@ impl Component for RenameWindow {
         let sections = self.plans.len() > 1;
         for g in 0..self.plans.len() {
             let plan = &self.plans[g];
-            // the files sit a step right of their show's line, one more under a season
-            let nested_here = fold_width > 16.0 && per_show.get(&show_key(plan)).is_some_and(|v| v.len() > 1);
-            let indent = match (sections, nested_here) {
-                (false, _) => 0.0,
-                (true, false) => 16.0,
-                (true, true) => 32.0,
-            };
+            // the files sit a step right of their show's line (the same under a season)
+            let indent = if sections { 16.0 } else { 0.0 };
             // the shows still to be picked are in their own list above the table
             if self.is_pending(g) {
                 continue;
@@ -1685,7 +1690,11 @@ impl Component for RenameWindow {
                         if let Some(n) = note {
                             cells.push(icon(n, row, !checkable));
                         }
-                        cells.push(cell(new, row, 3, true, 0.0));
+                        if checkable {
+                            cells.push(cell(new, row, 3, true, 0.0));
+                        } else {
+                            cells.push(no_name(row));
+                        }
                     }
                     None if show_fine => fine_row(&mut cells, &mut row, old),
                     None => {}
@@ -1757,7 +1766,7 @@ impl Component for RenameWindow {
                     tr("není to video ani titulky", "not a video or subtitle file")
                 };
                 cells.push(icon(why.to_string(), row, true));
-                cells.push(cell("—".to_string(), row, 3, true, 0.0));
+                cells.push(no_name(row));
             }
         }
         // Shows that could not be told apart: their own list above the table (they have nothing
