@@ -78,8 +78,7 @@ enum Command {
     Undo,
     /// Open the rename window (Windows)
     Gui {
-        /// Episode files, subtitle files or folders
-        #[arg(required = true)]
+        /// Episode files, subtitle files or folders (none: an empty window to drop them on)
         paths: Vec<PathBuf>,
     },
 }

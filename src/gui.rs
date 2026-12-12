@@ -14,104 +14,14 @@ use windows_reactor::*;
 
 // ------------------------------------------------------------------ language
 
-/// What the extra button of the open dialog picked: the folder shown in it.
-#[windows::core::implement(
-    windows::Win32::UI::Shell::IFileDialogEvents,
-    windows::Win32::UI::Shell::IFileDialogControlEvents
-)]
-struct WholeFolder {
-    picked: Arc<Mutex<Option<PathBuf>>>,
-}
-
-const WHOLE_FOLDER_BUTTON: u32 = 1;
-
-impl windows::Win32::UI::Shell::IFileDialogControlEvents_Impl for WholeFolder_Impl {
-    fn OnButtonClicked(
-        &self,
-        pfdc: windows::core::Ref<windows::Win32::UI::Shell::IFileDialogCustomize>,
-        dwidctl: u32,
-    ) -> windows::core::Result<()> {
-        use windows::Win32::UI::Shell::{IFileDialog, SIGDN_FILESYSPATH};
-        use windows::core::Interface;
-        if dwidctl != WHOLE_FOLDER_BUTTON {
-            return Ok(());
-        }
-        let Some(customize) = pfdc.as_ref() else { return Ok(()) };
-        let dialog: IFileDialog = customize.cast()?;
-        unsafe {
-            let folder = dialog.GetFolder()?;
-            let name = folder.GetDisplayName(SIGDN_FILESYSPATH)?;
-            *self.picked.lock().unwrap() = Some(PathBuf::from(name.to_string().unwrap_or_default()));
-            windows::Win32::System::Com::CoTaskMemFree(Some(name.0 as *const _));
-            // S_FALSE: closed, nothing picked in the list
-            dialog.Close(windows::Win32::Foundation::S_FALSE)?;
-        }
-        Ok(())
-    }
-    fn OnItemSelected(&self, _: windows::core::Ref<windows::Win32::UI::Shell::IFileDialogCustomize>, _: u32, _: u32) -> windows::core::Result<()> {
-        Ok(())
-    }
-    fn OnCheckButtonToggled(
-        &self,
-        _: windows::core::Ref<windows::Win32::UI::Shell::IFileDialogCustomize>,
-        _: u32,
-        _: windows::core::BOOL,
-    ) -> windows::core::Result<()> {
-        Ok(())
-    }
-    fn OnControlActivating(&self, _: windows::core::Ref<windows::Win32::UI::Shell::IFileDialogCustomize>, _: u32) -> windows::core::Result<()> {
-        Ok(())
-    }
-}
-
-impl windows::Win32::UI::Shell::IFileDialogEvents_Impl for WholeFolder_Impl {
-    fn OnFileOk(&self, _: windows::core::Ref<windows::Win32::UI::Shell::IFileDialog>) -> windows::core::Result<()> {
-        Ok(())
-    }
-    fn OnFolderChanging(
-        &self,
-        _: windows::core::Ref<windows::Win32::UI::Shell::IFileDialog>,
-        _: windows::core::Ref<windows::Win32::UI::Shell::IShellItem>,
-    ) -> windows::core::Result<()> {
-        Ok(())
-    }
-    fn OnFolderChange(&self, _: windows::core::Ref<windows::Win32::UI::Shell::IFileDialog>) -> windows::core::Result<()> {
-        Ok(())
-    }
-    fn OnSelectionChange(&self, _: windows::core::Ref<windows::Win32::UI::Shell::IFileDialog>) -> windows::core::Result<()> {
-        Ok(())
-    }
-    fn OnShareViolation(
-        &self,
-        _: windows::core::Ref<windows::Win32::UI::Shell::IFileDialog>,
-        _: windows::core::Ref<windows::Win32::UI::Shell::IShellItem>,
-    ) -> windows::core::Result<windows::Win32::UI::Shell::FDE_SHAREVIOLATION_RESPONSE> {
-        Ok(windows::Win32::UI::Shell::FDESVR_DEFAULT)
-    }
-    fn OnTypeChange(&self, _: windows::core::Ref<windows::Win32::UI::Shell::IFileDialog>) -> windows::core::Result<()> {
-        Ok(())
-    }
-    fn OnOverwrite(
-        &self,
-        _: windows::core::Ref<windows::Win32::UI::Shell::IFileDialog>,
-        _: windows::core::Ref<windows::Win32::UI::Shell::IShellItem>,
-    ) -> windows::core::Result<windows::Win32::UI::Shell::FDE_OVERWRITE_RESPONSE> {
-        Ok(windows::Win32::UI::Shell::FDEOR_DEFAULT)
-    }
-}
-
-/// The system's open dialog: files (several at once), or with its extra button the whole folder
-/// it shows; none when cancelled.
-fn pick_paths(title: &str) -> Vec<PathBuf> {
+/// The system's dialog to pick folders (several at once); none when cancelled.
+fn pick_folders(title: &str) -> Vec<PathBuf> {
     use windows::Win32::Foundation::{HWND, LPARAM};
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
     use windows::Win32::System::Threading::GetCurrentThreadId;
-    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-    use windows::Win32::UI::Shell::{
-        FOS_ALLOWMULTISELECT, FileOpenDialog, IFileDialogCustomize, IFileDialogEvents, IFileOpenDialog, SIGDN_FILESYSPATH,
-    };
+    use windows::Win32::UI::Shell::{FOS_ALLOWMULTISELECT, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
     use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, IsWindowVisible};
-    use windows::core::{HSTRING, Interface, PCWSTR};
+    use windows::core::HSTRING;
     // our window (this thread's visible one), so the dialog sits over it
     unsafe extern "system" fn first_visible(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         if unsafe { IsWindowVisible(hwnd) }.as_bool() {
@@ -124,40 +34,14 @@ fn pick_paths(title: &str) -> Vec<PathBuf> {
     unsafe {
         let _ = EnumThreadWindows(GetCurrentThreadId(), Some(first_visible), LPARAM(&mut owner as *mut HWND as isize));
     }
-    let picked = Arc::new(Mutex::new(None));
     let run = || -> windows::core::Result<Vec<PathBuf>> {
         unsafe {
             let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-            dialog.SetOptions(dialog.GetOptions()? | FOS_ALLOWMULTISELECT)?;
+            dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_ALLOWMULTISELECT)?;
             dialog.SetTitle(&HSTRING::from(title))?;
-            dialog.SetOkButtonLabel(&HSTRING::from(tr("Přidat soubory", "Add files")))?;
-            let video = HSTRING::from(tr("Videa a titulky", "Videos and subtitles"));
-            let all = HSTRING::from(tr("Všechny soubory", "All files"));
-            let video_spec = HSTRING::from(
-                episodist::plan::VIDEO_EXT
-                    .iter()
-                    .chain(episodist::plan::SUBTITLE_EXT)
-                    .map(|e| format!("*.{e}"))
-                    .collect::<Vec<_>>()
-                    .join(";"),
-            );
-            let any = HSTRING::from("*.*");
-            dialog.SetFileTypes(&[
-                COMDLG_FILTERSPEC { pszName: PCWSTR(video.as_ptr()), pszSpec: PCWSTR(video_spec.as_ptr()) },
-                COMDLG_FILTERSPEC { pszName: PCWSTR(all.as_ptr()), pszSpec: PCWSTR(any.as_ptr()) },
-            ])?;
-            // "Add the whole folder": the folder shown, files or not
-            let customize: IFileDialogCustomize = dialog.cast()?;
-            customize.AddPushButton(WHOLE_FOLDER_BUTTON, &HSTRING::from(tr("Přidat celou složku", "Add the whole folder")))?;
-            let events: IFileDialogEvents = WholeFolder { picked: picked.clone() }.into();
-            let cookie = dialog.Advise(&events)?;
-            let shown = dialog.Show(Some(owner));
-            let _ = dialog.Unadvise(cookie);
-            if let Some(folder) = picked.lock().unwrap().take() {
-                return Ok(vec![folder]);
-            }
-            // cancelled (or closed by the folder button): nothing from the list
-            if shown.is_err() {
+            dialog.SetOkButtonLabel(&HSTRING::from(tr("Přidat", "Add")))?;
+            // cancelled: an error, and nothing picked
+            if dialog.Show(Some(owner)).is_err() {
                 return Ok(Vec::new());
             }
             let items = dialog.GetResults()?;
@@ -380,6 +264,8 @@ enum Msg {
     Refresh,
     // pick folders with the system's dialog
     Browse,
+    // empty the list
+    Clear,
     // give the files of the last renaming their names back
     Undo,
     // planning: folders done, of all, the show now
@@ -500,6 +386,12 @@ impl RenameWindow {
     /// Finds the episodes in `paths` (grouped by folder and show) and plans them.
     fn load(&mut self, context: &ComponentContext<Self>) {
         self.error = None;
+        // nothing given yet: the window waits for folders
+        if self.paths.is_empty() {
+            self.engine = None;
+            self.plans.clear();
+            return;
+        }
         self.open.clear();
         let rules = Rules::new(&self.config.advanced.episode_patterns, &self.config.folders.season_patterns);
         match rules.map_err(|e| e.to_string()).and_then(|r| {
@@ -921,8 +813,20 @@ impl Component for RenameWindow {
                 }
             }
             Msg::Dropped(_) => {}
+            Msg::Clear => {
+                self.paths.clear();
+                self.ignored.clear();
+                self.plans.clear();
+                self.pending.clear();
+                self.engine = None;
+                self.error = None;
+                self.notice = None;
+                self.changing = None;
+                self.open.clear();
+                self.show_open.clear();
+            }
             Msg::Browse => {
-                let picked = pick_paths(tr("Vyber díly nebo složku se seriálem", "Pick episodes or a show's folder"));
+                let picked = pick_folders(tr("Vyber složky se seriály", "Pick folders with shows"));
                 let mut added = false;
                 for path in picked {
                     if !self.paths.contains(&path) {
@@ -1107,6 +1011,7 @@ impl Component for RenameWindow {
         shows.dedup();
         let heading = match shows.len() {
             0 if self.loading => tr("Hledám seriál…", "Looking up the show…").to_string(),
+            0 if self.paths.is_empty() => tr("Přejmenování dílů", "Rename episodes").to_string(),
             0 => tr("Seriál nenalezen", "Show not found").to_string(),
             1 => shows[0].clone(),
             n => format!("{} {n}", tr("Seriálů:", "Shows:")),
@@ -1124,7 +1029,7 @@ impl Component for RenameWindow {
                 .vertical_alignment(VerticalAlignment::Center)
                 .into()
         }];
-        if self.plans.len() <= 1 && !single_change {
+        if self.plans.len() == 1 && !single_change {
             header_parts.push(
                 Button::new()
                     .grid_column(1)
@@ -1154,6 +1059,7 @@ impl Component for RenameWindow {
             );
         }
         // Ask TVmaze again: answers are kept between runs (an hour to a week).
+        if !self.paths.is_empty() {
         header_parts.push(
             Button::new()
                 .grid_column(3)
@@ -1168,20 +1074,35 @@ impl Component for RenameWindow {
                     "Load the shows and episodes from TVmaze again (otherwise kept for an hour to a week)",
                 )),
         );
+        }
         // Pick folders with the system's dialog (besides dropping them, or the context menu).
         header_parts.push(
             Button::new()
                 .grid_column(4)
                 .content(StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
                     FontIcon::new().glyph("\u{E838}").font_size(14.0),
-                    TextBlock::new().text(tr("Procházet…", "Browse…")),
+                    TextBlock::new().text(tr("Přidat složku…", "Add folder…")),
                 )))
                 .is_enabled(!self.loading)
                 .on_click(context.callback(|()| Msg::Browse))
-                .tooltip(tr("Přidat díly nebo celou složku", "Add episodes or a whole folder")),
+                .tooltip(tr(
+                    "Přidat složky se seriály (i víc najednou); soubory jde sem přetáhnout",
+                    "Add folders with shows (several at once); files can be dropped here",
+                )),
         );
+        // Empty the window, to start again with other folders.
+        if !self.paths.is_empty() {
+            header_parts.push(
+                Button::new()
+                    .grid_column(5)
+                    .content(FontIcon::new().glyph("\u{E894}").font_size(14.0))
+                    .is_enabled(!self.loading)
+                    .on_click(context.callback(|()| Msg::Clear))
+                    .tooltip(tr("Vyprázdnit seznam", "Empty the list")),
+            );
+        }
         let header = Grid::new()
-            .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto, GridLength::Auto, GridLength::Auto])
+            .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto, GridLength::Auto, GridLength::Auto, GridLength::Auto])
             .column_spacing(8.0)
             .children(header_parts);
 
@@ -1264,14 +1185,17 @@ impl Component for RenameWindow {
                 .vertical_alignment(VerticalAlignment::Center)
                 .tooltip(text)
         };
-        // no new name: a light dash in the middle of the line
-        let no_name = |r: i32| -> View {
+        // a name in grey: needs no renaming, or cannot be renamed
+        let dim = |text: String, r: i32, indent: f64| -> View {
             TextBlock::new()
                 .grid_row(r)
-                .grid_column(4)
-                .text("–")
-                .opacity(0.5)
+                .grid_column(2)
+                .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
+                .text(text.clone())
+                .opacity(0.7)
+                .text_trimming(TextTrimming::CharacterEllipsis)
                 .vertical_alignment(VerticalAlignment::Center)
+                .tooltip(text)
                 .into()
         };
         // (i) before the new name, its tooltip says why. Blue: just so you know (no title yet,
@@ -1686,14 +1610,14 @@ impl Component for RenameWindow {
                         if checkable {
                             cells.push(check(item.checked, row, indent, Box::new(move |on| Msg::Check(g, i, on))));
                         }
-                        cells.push(cell(old, row, 1, false, indent));
+                        // what cannot be renamed is grey, like what needs no renaming
+                        cells.push(if checkable { cell(old, row, 1, false, indent) } else { dim(old, row, indent) });
                         if let Some(n) = note {
                             cells.push(icon(n, row, !checkable));
                         }
+                        // nothing to put in place of a name that cannot be made
                         if checkable {
                             cells.push(cell(new, row, 3, true, 0.0));
-                        } else {
-                            cells.push(no_name(row));
                         }
                     }
                     None if show_fine => fine_row(&mut cells, &mut row, old),
@@ -1759,14 +1683,14 @@ impl Component for RenameWindow {
             for f in &self.ignored {
                 row += 1;
                 cells.push(line(row));
-                cells.push(cell(file_name(&f.path), row, 1, false, 0.0));
+                cells.push(dim(file_name(&f.path), row, 0.0));
                 let why = if f.missing {
                     tr("soubor neexistuje", "the file does not exist")
                 } else {
                     tr("není to video ani titulky", "not a video or subtitle file")
                 };
                 cells.push(icon(why.to_string(), row, true));
-                cells.push(no_name(row));
+
             }
         }
         // Shows that could not be told apart: their own list above the table (they have nothing
@@ -1858,7 +1782,24 @@ impl Component for RenameWindow {
             // one show: the empty fold column still has its spacing, take it back
             .margin(Thickness::new(if fold_width > 0.0 { 6.0 } else { -2.0 }, 0.0, 6.0, 0.0))
             .children(cells);
-        let body: View = if self.loading && self.plans.is_empty() {
+        let body: View = if self.paths.is_empty() {
+            StackPanel::new()
+                .grid_row(2)
+                .spacing(8.0)
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .vertical_alignment(VerticalAlignment::Center)
+                .children((
+                    FontIcon::new().glyph("\u{E8B7}").font_size(32.0).opacity(0.5),
+                    TextBlock::new()
+                        .text(tr(
+                            "Přetáhni sem složky nebo soubory se seriály,\nnebo je přidej tlačítkem Přidat složku…",
+                            "Drop folders or files with shows here,\nor add them with Add folder…",
+                        ))
+                        .text_alignment(TextAlignment::Center)
+                        .opacity(0.7),
+                ))
+                .into()
+        } else if self.loading && self.plans.is_empty() {
             StackPanel::new()
                 .grid_row(2)
                 .spacing(12.0)
