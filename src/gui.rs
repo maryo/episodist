@@ -1403,10 +1403,10 @@ impl Component for RenameWindow {
                     Border::new()
                         .border_brush(ThemeBrush::CardStroke)
                         .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
-                        .padding(Thickness::new(10.0, 4.0, 6.0, 4.0))
+                        .padding(Thickness::new(10.0, 2.0, 6.0, 2.0))
                         .content(
                             Grid::new()
-                                .columns([GridLength::Pixel(220.0), GridLength::STAR, GridLength::Auto])
+                                .columns([GridLength::Pixel(220.0), GridLength::Pixel(300.0), GridLength::Auto, GridLength::STAR])
                                 .column_spacing(12.0)
                                 .children((
                                     TextBlock::new()
@@ -1420,12 +1420,18 @@ impl Component for RenameWindow {
                                         .placeholder_text(tr("Vyber seriál…", "Pick the show…"))
                                         .items_source(a.candidates.iter().map(|s| s.label()).collect::<Vec<_>>())
                                         .horizontal_alignment(HorizontalAlignment::Stretch)
+                                        .min_height(28.0)
                                         .is_enabled(!self.loading)
                                         .on_selection_changed(context.callback(move |i: Option<usize>| Msg::PickInline(g, i))),
                                     // none of them: search TVmaze
-                                    HyperlinkButton::new()
+                                    Button::new()
                                         .grid_column(2)
-                                        .content(tr("Jiný…", "Other…"))
+                                        .min_height(28.0)
+                                        .padding(Thickness::new(10.0, 2.0, 10.0, 3.0))
+                                        .content(StackPanel::new().orientation(Orientation::Horizontal).spacing(6.0).children((
+                                            FontIcon::new().glyph("\u{E721}").font_size(12.0),
+                                            TextBlock::new().text(tr("Hledat…", "Search…")),
+                                        )))
                                         .is_enabled(!self.loading)
                                         .on_click(context.callback(move |()| Msg::OtherOpen(g))),
                                 )),
