@@ -14,6 +14,30 @@ use windows_reactor::*;
 
 // ------------------------------------------------------------------ language
 
+/// Breaks a text into lines of at most about `width` characters (a tooltip given plain text
+/// cuts it off instead of wrapping it).
+fn wrap(text: &str, width: usize) -> String {
+    let mut out = String::new();
+    let mut len = 0;
+    for word in text.split_whitespace() {
+        if len > 0 && len + 1 + word.chars().count() > width {
+            out.push('\n');
+            len = 0;
+        } else if len > 0 {
+            out.push(' ');
+            len += 1;
+        }
+        out.push_str(word);
+        len += word.chars().count();
+    }
+    out
+}
+
+/// Where a show's line has its counts (to compare): right | column | name.
+fn counts_at() -> String {
+    std::env::var("EPISODIST_COUNTS").unwrap_or_else(|_| "right".into())
+}
+
 /// The show of a section: name, what TVmaze says about it, and the folder.
 fn show_tip(plan: &GroupPlan) -> String {
     let mut lines = Vec::new();
@@ -22,10 +46,20 @@ fn show_tip(plan: &GroupPlan) -> String {
         let summary = show.summary_text();
         if !summary.is_empty() {
             let short: String = summary.chars().take(300).collect();
-            lines.push(if summary.chars().count() > 300 { format!("{short}…") } else { short });
+            let short = if summary.chars().count() > 300 { format!("{short}…") } else { short };
+            lines.push(wrap(&short, 40));
         }
     }
-    lines.push(plan.dir.display().to_string());
+    // the folder, a part of the path a line 
+    let path = plan.dir.display().to_string();
+    let mut folder = String::new();
+    for part in path.split_inclusive(['\\', '/']) {
+        if !folder.is_empty() && folder.rsplit('\n').next().map_or(0, |l| l.chars().count()) + part.chars().count() > 40 {
+            folder.push('\n');
+        }
+        folder.push_str(part);
+    }
+    lines.push(folder);
     lines.join("\n\n")
 }
 
@@ -1200,7 +1234,7 @@ impl Component for RenameWindow {
                 let folder = file_name(&plan.dir);
                 let name = plan.show.as_ref().map_or_else(|| plan.hint.name.clone(), |s| s.label());
                 let subfolder = (norm(&folder) != norm(&plan.hint.name) && folder != name).then_some(folder);
-                // what is in it, quietly: "3 to rename · 8 fine"
+                // what is in it, quietly: "3 to rename | 8 fine"
                 let mut counts = Vec::new();
                 if renames > 0 {
                     counts.push(format!("{renames} {}", tr("k přejmenování", "to rename")));
@@ -1213,13 +1247,13 @@ impl Component for RenameWindow {
                     Border::new()
                         .grid_row(row)
                         .grid_column(2)
-                        .grid_column_span(3)
+                        .grid_column_span(if counts_at() == "column" { 2 } else { 3 })
                         .background(Color::transparent())
                         .on_pointer_entered(context.callback(move |_| Msg::Hover(Some(g))))
                         .on_pointer_exited(context.callback(move |_| Msg::Hover(None)))
                         .content(Grid::new()
                         // name, ✎ right after it, the counts at the right end
-                        .columns([GridLength::Auto.max(460.0), GridLength::Auto, GridLength::STAR, GridLength::Auto])
+                        .columns([GridLength::Auto.max(460.0), GridLength::Auto, GridLength::Auto, GridLength::STAR, GridLength::Auto])
                         .column_spacing(4.0)
                         .vertical_alignment(VerticalAlignment::Center)
                         .children((
@@ -1241,7 +1275,13 @@ impl Component for RenameWindow {
                                     .collect::<Vec<View>>(),
                                 )
                                 .tooltip(show_tip(plan)),
-                            quiet(counts, 12.0).grid_column(3).vertical_alignment(VerticalAlignment::Center),
+                            quiet(if counts_at() == "right" { counts.clone() } else { Vec::new() }, 12.0)
+                                .grid_column(4)
+                                .vertical_alignment(VerticalAlignment::Center),
+                            quiet(if counts_at() == "name" { counts.clone() } else { Vec::new() }, 12.0)
+                                .grid_column(2)
+                                .margin(Thickness::new(8.0, 0.0, 0.0, 0.0))
+                                .vertical_alignment(VerticalAlignment::Center),
                             Button::new()
                                 .grid_column(1)
                                 .style(ButtonStyle::Subtle)
@@ -1254,6 +1294,9 @@ impl Component for RenameWindow {
                         )))
                         .into(),
                 );
+                if counts_at() == "column" {
+                    cells.push(quiet(counts, 12.0).grid_row(row).grid_column(4).vertical_alignment(VerticalAlignment::Center).into());
+                }
                 // "Change…": the box to pick another show in place of the title
                 if self.changing == Some(g) {
                     cells.pop();
