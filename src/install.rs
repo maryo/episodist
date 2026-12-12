@@ -46,6 +46,7 @@ fn install_dir() -> Result<PathBuf> {
 const FILES: [&str; 5] = ["episodist.exe", "episodist_shell.dll", "episodist.ico", "episodist.msix", "episodist.cer"];
 
 /// Whether the context menu entry is there (the package is registered for this user).
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn is_installed() -> bool {
     powershell("if (-not (Get-AppxPackage -Name Episodist)) { exit 1 }").is_ok()
 }
