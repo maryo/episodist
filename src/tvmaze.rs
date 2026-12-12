@@ -33,6 +33,9 @@ pub struct Show {
     /// Poster
     #[serde(default)]
     pub image: Option<Poster>,
+    /// "Drama", "Thriller"…
+    #[serde(default)]
+    pub genres: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
