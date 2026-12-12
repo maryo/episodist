@@ -14,6 +14,48 @@ use windows_reactor::*;
 
 // ------------------------------------------------------------------ language
 
+/// The system's dialog to pick folders (several at once); none when cancelled.
+fn pick_folders(title: &str) -> Vec<PathBuf> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
+    use windows::Win32::UI::Shell::{FOS_ALLOWMULTISELECT, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, IsWindowVisible};
+    // our window (this thread's visible one), so the dialog sits over it
+    unsafe extern "system" fn first_visible(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
+        if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            unsafe { *(found.0 as *mut HWND) = hwnd };
+            return false.into();
+        }
+        true.into()
+    }
+    let mut owner = HWND::default();
+    unsafe {
+        let _ = EnumThreadWindows(GetCurrentThreadId(), Some(first_visible), LPARAM(&mut owner as *mut HWND as isize));
+    }
+    use windows::core::HSTRING;
+    let run = || -> windows::core::Result<Vec<PathBuf>> {
+        unsafe {
+            let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_ALLOWMULTISELECT)?;
+            dialog.SetTitle(&HSTRING::from(title))?;
+            // cancelled: an error, and nothing picked
+            if dialog.Show(Some(owner)).is_err() {
+                return Ok(Vec::new());
+            }
+            let items = dialog.GetResults()?;
+            let mut out = Vec::new();
+            for i in 0..items.GetCount()? {
+                let name = items.GetItemAt(i)?.GetDisplayName(SIGDN_FILESYSPATH)?;
+                out.push(PathBuf::from(name.to_string().unwrap_or_default()));
+                CoTaskMemFree(Some(name.0 as *const _));
+            }
+            Ok(out)
+        }
+    };
+    run().unwrap_or_default()
+}
+
 /// What makes folders seasons of one show: the same TVmaze show (or the same name, not found).
 fn show_key(plan: &GroupPlan) -> String {
     match &plan.show {
@@ -219,6 +261,8 @@ enum Msg {
     Dropped(DroppedData),
     // ask TVmaze again
     Refresh,
+    // pick folders with the system's dialog
+    Browse,
     // give the files of the last renaming their names back
     Undo,
     // planning: folders done, of all, the show now
@@ -759,6 +803,20 @@ impl Component for RenameWindow {
                 }
             }
             Msg::Dropped(_) => {}
+            Msg::Browse => {
+                let picked = pick_folders(tr("Vyber složky se seriály", "Pick folders with shows"));
+                let mut added = false;
+                for path in picked {
+                    if !self.paths.contains(&path) {
+                        self.paths.push(path);
+                        added = true;
+                    }
+                }
+                if added && !self.loading {
+                    self.unchecked = self.unchecked_now();
+                    self.load(context);
+                }
+            }
             Msg::Undo => self.do_undo(context),
             Msg::Progress(done, total, name) => {
                 if self.loading {
@@ -981,13 +1039,31 @@ impl Component for RenameWindow {
         header_parts.push(
             Button::new()
                 .grid_column(3)
-                .content(FontIcon::new().glyph("\u{E72C}").font_size(16.0))
+                .content(StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
+                    FontIcon::new().glyph("\u{E72C}").font_size(14.0),
+                    TextBlock::new().text(tr("Načíst znovu", "Reload")),
+                )))
                 .is_enabled(!self.loading && self.engine.is_some())
                 .on_click(context.callback(|()| Msg::Refresh))
-                .tooltip(tr("Znovu načíst z TVmaze", "Load from TVmaze again")),
+                .tooltip(tr(
+                    "Znovu načíst seriály a díly z TVmaze (jinak se pamatují hodinu až týden)",
+                    "Load the shows and episodes from TVmaze again (otherwise kept for an hour to a week)",
+                )),
+        );
+        // Pick folders with the system's dialog (besides dropping them, or the context menu).
+        header_parts.push(
+            Button::new()
+                .grid_column(4)
+                .content(StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
+                    FontIcon::new().glyph("\u{E838}").font_size(14.0),
+                    TextBlock::new().text(tr("Procházet…", "Browse…")),
+                )))
+                .is_enabled(!self.loading)
+                .on_click(context.callback(|()| Msg::Browse))
+                .tooltip(tr("Přidat složky se seriály", "Add folders with shows")),
         );
         let header = Grid::new()
-            .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto, GridLength::Auto])
+            .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto, GridLength::Auto, GridLength::Auto])
             .column_spacing(8.0)
             .children(header_parts);
 
