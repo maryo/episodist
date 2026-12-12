@@ -1557,7 +1557,11 @@ impl Component for RenameWindow {
         // Settings: only an icon (not used often)
         header_parts.push(
             Button::new()
-                .content(FontIcon::new().glyph("\u{E713}").font_size(14.0))
+                // an empty line of text next to the icon: as high as the buttons with a name
+                .content(StackPanel::new().orientation(Orientation::Horizontal).children((
+                    FontIcon::new().glyph("\u{E713}").font_size(14.0),
+                    TextBlock::new().text(""),
+                )))
                 .on_click(context.callback(|()| Msg::SettingsOpen))
                 .tooltip(tr("Nastavení", "Settings")),
         );
