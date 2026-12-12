@@ -1166,11 +1166,8 @@ impl Component for RenameWindow {
         head.push(header_cell(tr("Současný název", "Current name"), 1));
         head.push(header_cell(tr("Nový název", "New name"), 3));
         // Set apart from the rows: the window's own (darker) colour and a firmer line under it.
-        // the header on the card's own colour; the shows' lines carry the darker one
+        // the header: no colour, no line; the shows' lines below carry the colour
         let table_header = Border::new()
-            .border_brush(ThemeBrush::CardStroke)
-            .border_thickness(Thickness::new(0.0, 0.0, 0.0, 2.0))
-            .corner_radius(CornerRadius::new(6.0, 6.0, 0.0, 0.0))
             .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
             .content(
                 Grid::new()
@@ -1703,21 +1700,19 @@ impl Component for RenameWindow {
                     .border_thickness(Thickness::uniform(1.0))
                     .corner_radius(CornerRadius::uniform(6.0))
             };
-            let table_card = card().grid_row(1).content(Grid::new().rows([GridLength::Auto, GridLength::STAR]).children((
-                table_header,
-                ScrollViewer::new()
-                    .grid_row(1)
-                    .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
-                    .content(table),
-            )));
+            // the column titles stand on the window itself, above the card with the rows
+            let table_card = card().grid_row(2).content(
+                ScrollViewer::new().horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled).content(table),
+            );
             let mut parts: Vec<View> = Vec::new();
             if let Some(p) = pick_bar {
                 parts.push(card().content(p).into());
             }
+            parts.push(table_header.grid_row(1).margin(Thickness::new(1.0, 2.0, 1.0, -4.0)).into());
             parts.push(table_card.into());
             Grid::new()
                 .grid_row(2)
-                .rows([GridLength::Auto, GridLength::STAR])
+                .rows([GridLength::Auto, GridLength::Auto, GridLength::STAR])
                 .row_spacing(6.0)
                 .children(parts)
                 .into()
