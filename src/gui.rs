@@ -14,13 +14,104 @@ use windows_reactor::*;
 
 // ------------------------------------------------------------------ language
 
-/// The system's dialog to pick folders (several at once); none when cancelled.
-fn pick_folders(title: &str) -> Vec<PathBuf> {
-    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
-    use windows::Win32::UI::Shell::{FOS_ALLOWMULTISELECT, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
+/// What the extra button of the open dialog picked: the folder shown in it.
+#[windows::core::implement(
+    windows::Win32::UI::Shell::IFileDialogEvents,
+    windows::Win32::UI::Shell::IFileDialogControlEvents
+)]
+struct WholeFolder {
+    picked: Arc<Mutex<Option<PathBuf>>>,
+}
+
+const WHOLE_FOLDER_BUTTON: u32 = 1;
+
+impl windows::Win32::UI::Shell::IFileDialogControlEvents_Impl for WholeFolder_Impl {
+    fn OnButtonClicked(
+        &self,
+        pfdc: windows::core::Ref<windows::Win32::UI::Shell::IFileDialogCustomize>,
+        dwidctl: u32,
+    ) -> windows::core::Result<()> {
+        use windows::Win32::UI::Shell::{IFileDialog, SIGDN_FILESYSPATH};
+        use windows::core::Interface;
+        if dwidctl != WHOLE_FOLDER_BUTTON {
+            return Ok(());
+        }
+        let Some(customize) = pfdc.as_ref() else { return Ok(()) };
+        let dialog: IFileDialog = customize.cast()?;
+        unsafe {
+            let folder = dialog.GetFolder()?;
+            let name = folder.GetDisplayName(SIGDN_FILESYSPATH)?;
+            *self.picked.lock().unwrap() = Some(PathBuf::from(name.to_string().unwrap_or_default()));
+            windows::Win32::System::Com::CoTaskMemFree(Some(name.0 as *const _));
+            // S_FALSE: closed, nothing picked in the list
+            dialog.Close(windows::Win32::Foundation::S_FALSE)?;
+        }
+        Ok(())
+    }
+    fn OnItemSelected(&self, _: windows::core::Ref<windows::Win32::UI::Shell::IFileDialogCustomize>, _: u32, _: u32) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnCheckButtonToggled(
+        &self,
+        _: windows::core::Ref<windows::Win32::UI::Shell::IFileDialogCustomize>,
+        _: u32,
+        _: windows::core::BOOL,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnControlActivating(&self, _: windows::core::Ref<windows::Win32::UI::Shell::IFileDialogCustomize>, _: u32) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+impl windows::Win32::UI::Shell::IFileDialogEvents_Impl for WholeFolder_Impl {
+    fn OnFileOk(&self, _: windows::core::Ref<windows::Win32::UI::Shell::IFileDialog>) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnFolderChanging(
+        &self,
+        _: windows::core::Ref<windows::Win32::UI::Shell::IFileDialog>,
+        _: windows::core::Ref<windows::Win32::UI::Shell::IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnFolderChange(&self, _: windows::core::Ref<windows::Win32::UI::Shell::IFileDialog>) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnSelectionChange(&self, _: windows::core::Ref<windows::Win32::UI::Shell::IFileDialog>) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnShareViolation(
+        &self,
+        _: windows::core::Ref<windows::Win32::UI::Shell::IFileDialog>,
+        _: windows::core::Ref<windows::Win32::UI::Shell::IShellItem>,
+    ) -> windows::core::Result<windows::Win32::UI::Shell::FDE_SHAREVIOLATION_RESPONSE> {
+        Ok(windows::Win32::UI::Shell::FDESVR_DEFAULT)
+    }
+    fn OnTypeChange(&self, _: windows::core::Ref<windows::Win32::UI::Shell::IFileDialog>) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnOverwrite(
+        &self,
+        _: windows::core::Ref<windows::Win32::UI::Shell::IFileDialog>,
+        _: windows::core::Ref<windows::Win32::UI::Shell::IShellItem>,
+    ) -> windows::core::Result<windows::Win32::UI::Shell::FDE_OVERWRITE_RESPONSE> {
+        Ok(windows::Win32::UI::Shell::FDEOR_DEFAULT)
+    }
+}
+
+/// The system's open dialog: files (several at once), or with its extra button the whole folder
+/// it shows; none when cancelled.
+fn pick_paths(title: &str) -> Vec<PathBuf> {
     use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
     use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{
+        FOS_ALLOWMULTISELECT, FileOpenDialog, IFileDialogCustomize, IFileDialogEvents, IFileOpenDialog, SIGDN_FILESYSPATH,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, IsWindowVisible};
+    use windows::core::{HSTRING, Interface, PCWSTR};
     // our window (this thread's visible one), so the dialog sits over it
     unsafe extern "system" fn first_visible(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         if unsafe { IsWindowVisible(hwnd) }.as_bool() {
@@ -33,14 +124,40 @@ fn pick_folders(title: &str) -> Vec<PathBuf> {
     unsafe {
         let _ = EnumThreadWindows(GetCurrentThreadId(), Some(first_visible), LPARAM(&mut owner as *mut HWND as isize));
     }
-    use windows::core::HSTRING;
+    let picked = Arc::new(Mutex::new(None));
     let run = || -> windows::core::Result<Vec<PathBuf>> {
         unsafe {
             let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-            dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_ALLOWMULTISELECT)?;
+            dialog.SetOptions(dialog.GetOptions()? | FOS_ALLOWMULTISELECT)?;
             dialog.SetTitle(&HSTRING::from(title))?;
-            // cancelled: an error, and nothing picked
-            if dialog.Show(Some(owner)).is_err() {
+            dialog.SetOkButtonLabel(&HSTRING::from(tr("Přidat soubory", "Add files")))?;
+            let video = HSTRING::from(tr("Videa a titulky", "Videos and subtitles"));
+            let all = HSTRING::from(tr("Všechny soubory", "All files"));
+            let video_spec = HSTRING::from(
+                episodist::plan::VIDEO_EXT
+                    .iter()
+                    .chain(episodist::plan::SUBTITLE_EXT)
+                    .map(|e| format!("*.{e}"))
+                    .collect::<Vec<_>>()
+                    .join(";"),
+            );
+            let any = HSTRING::from("*.*");
+            dialog.SetFileTypes(&[
+                COMDLG_FILTERSPEC { pszName: PCWSTR(video.as_ptr()), pszSpec: PCWSTR(video_spec.as_ptr()) },
+                COMDLG_FILTERSPEC { pszName: PCWSTR(all.as_ptr()), pszSpec: PCWSTR(any.as_ptr()) },
+            ])?;
+            // "Add the whole folder": the folder shown, files or not
+            let customize: IFileDialogCustomize = dialog.cast()?;
+            customize.AddPushButton(WHOLE_FOLDER_BUTTON, &HSTRING::from(tr("Přidat celou složku", "Add the whole folder")))?;
+            let events: IFileDialogEvents = WholeFolder { picked: picked.clone() }.into();
+            let cookie = dialog.Advise(&events)?;
+            let shown = dialog.Show(Some(owner));
+            let _ = dialog.Unadvise(cookie);
+            if let Some(folder) = picked.lock().unwrap().take() {
+                return Ok(vec![folder]);
+            }
+            // cancelled (or closed by the folder button): nothing from the list
+            if shown.is_err() {
                 return Ok(Vec::new());
             }
             let items = dialog.GetResults()?;
@@ -805,7 +922,7 @@ impl Component for RenameWindow {
             }
             Msg::Dropped(_) => {}
             Msg::Browse => {
-                let picked = pick_folders(tr("Vyber složky se seriály", "Pick folders with shows"));
+                let picked = pick_paths(tr("Vyber díly nebo složku se seriálem", "Pick episodes or a show's folder"));
                 let mut added = false;
                 for path in picked {
                     if !self.paths.contains(&path) {
@@ -1061,7 +1178,7 @@ impl Component for RenameWindow {
                 )))
                 .is_enabled(!self.loading)
                 .on_click(context.callback(|()| Msg::Browse))
-                .tooltip(tr("Přidat složky se seriály", "Add folders with shows")),
+                .tooltip(tr("Přidat díly nebo celou složku", "Add episodes or a whole folder")),
         );
         let header = Grid::new()
             .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto, GridLength::Auto, GridLength::Auto])
