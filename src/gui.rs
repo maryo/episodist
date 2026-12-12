@@ -1062,7 +1062,7 @@ impl Component for RenameWindow {
         if !self.paths.is_empty() {
         header_parts.push(
             Button::new()
-                .grid_column(3)
+                .grid_column(4)
                 .content(StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
                     FontIcon::new().glyph("\u{E72C}").font_size(14.0),
                     TextBlock::new().text(tr("Načíst znovu", "Reload")),
@@ -1078,7 +1078,7 @@ impl Component for RenameWindow {
         // Pick folders with the system's dialog (besides dropping them, or the context menu).
         header_parts.push(
             Button::new()
-                .grid_column(4)
+                .grid_column(3)
                 .content(StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
                     FontIcon::new().glyph("\u{E838}").font_size(14.0),
                     TextBlock::new().text(tr("Přidat složku…", "Add folder…")),
@@ -1867,7 +1867,11 @@ impl Component for RenameWindow {
         if let Some(l) = language {
             left_parts.push(l.into());
         }
-        let left = StackPanel::new().vertical_alignment(VerticalAlignment::Center).children(left_parts);
+        let left = StackPanel::new()
+            .vertical_alignment(VerticalAlignment::Center)
+            .horizontal_alignment(HorizontalAlignment::Right)
+            .margin(Thickness::new(0.0, 0.0, 8.0, 0.0))
+            .children(left_parts);
         let footer = Grid::new()
             .grid_row(4)
             .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
