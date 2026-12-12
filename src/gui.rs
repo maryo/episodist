@@ -1215,12 +1215,7 @@ impl Component for RenameWindow {
                     shown_key = Some(key.clone());
                     let first = seasons[0];
                     let show_open = self.is_show_open(&key);
-                    let (mut renames, mut fine_n) = (0, 0);
-                    for &s in &seasons {
-                        let (r, f) = self.group_counts(s);
-                        renames += r;
-                        fine_n += f;
-                    }
+                    let renames: usize = seasons.iter().map(|&s| self.group_counts(s).0).sum();
                     let todo_any = renames > 0;
                     row += 1;
                     section_rows.push(row);
@@ -1272,9 +1267,7 @@ impl Component for RenameWindow {
                     if renames > 0 {
                         counts.push(format!("{renames} {}", tr("k přejmenování", "to rename")));
                     }
-                    if fine_n > 0 {
-                        counts.push(format!("{fine_n} {}", tr("v pořádku", "fine")));
-                    }
+
                     if seasons.contains(&self.changing.unwrap_or(usize::MAX)) {
                         cells.push(
                             self.change_row(first, context)
@@ -1383,9 +1376,7 @@ impl Component for RenameWindow {
                 if renames > 0 {
                     counts.push(format!("{renames} {}", tr("k přejmenování", "to rename")));
                 }
-                if !fine.is_empty() {
-                    counts.push(format!("{} {}", fine.len(), tr("v pořádku", "fine")));
-                }
+
                 cells.push(
                     // ✎ shows when the mouse is over the line (it keeps its place, nothing moves)
                     Border::new()
@@ -1486,29 +1477,63 @@ impl Component for RenameWindow {
                 let ep = it.episode.as_ref().map(|e| (e.season, e.episodes.first().copied().unwrap_or(0)));
                 (ep.is_none(), ep, !is_video(&it.src), file_name(&it.src))
             });
+            // the files already named right: in their place among the others, with a tick
+            // (one show: only when opened with the line at the end)
+            let show_fine = if sections { true } else { self.open.get(&g).copied().unwrap_or(false) };
+            let fine_row = |cells: &mut Vec<View>, row: &mut i32, name: String| {
+                *row += 1;
+                cells.push(line(*row));
+                cells.push(
+                    tick(*row)
+                        .grid_column_span(2)
+                        .horizontal_alignment(HorizontalAlignment::Left)
+                        .margin(Thickness::new(indent + 4.0, 0.0, 0.0, 0.0))
+                        .into(),
+                );
+                cells.push(
+                    TextBlock::new()
+                        .grid_row(*row)
+                        .grid_column(2)
+                        .grid_column_span(3)
+                        .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
+                        .text(name.clone())
+                        .opacity(0.7)
+                        .text_trimming(TextTrimming::CharacterEllipsis)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .tooltip(name)
+                        .into(),
+                );
+            };
             for (i, item) in order {
                 let old = file_name(&item.src);
                 let (new, note, checkable) = match &item.action {
-                    // the video already has its name; only its subtitles change
+                    // the video already has its name; only its subtitles may change
                     Action::Rename(dst) if *dst == item.src => (None, None, false),
                     Action::Rename(dst) => (Some(file_name(dst)), item.note.clone(), true),
-                    Action::Unchanged => continue,
+                    Action::Unchanged => (None, None, false),
                     Action::Skip(why) => (Some("—".to_string()), Some(why.clone()), false),
                 };
-                if let Some(new) = new {
-                    row += 1;
-                    cells.push(line(row));
-                    if checkable {
-                        cells.push(check(item.checked, row, indent, Box::new(move |on| Msg::Check(g, i, on))));
+                match new {
+                    Some(new) => {
+                        row += 1;
+                        cells.push(line(row));
+                        if checkable {
+                            cells.push(check(item.checked, row, indent, Box::new(move |on| Msg::Check(g, i, on))));
+                        }
+                        cells.push(cell(old, row, 1, false, indent));
+                        if let Some(n) = note {
+                            cells.push(icon(n, row, !checkable));
+                        }
+                        cells.push(cell(new, row, 3, true, 0.0));
                     }
-                    cells.push(cell(old, row, 1, false, indent));
-                    if let Some(n) = note {
-                        cells.push(icon(n, row, !checkable));
-                    }
-                    cells.push(cell(new, row, 3, true, 0.0));
+                    None if show_fine => fine_row(&mut cells, &mut row, old),
+                    None => {}
                 }
                 for (c, sub) in item.companions.iter().enumerate() {
                     if sub.from == sub.to {
+                        if show_fine {
+                            fine_row(&mut cells, &mut row, file_name(&sub.from));
+                        }
                         continue;
                     }
                     row += 1;
@@ -1518,8 +1543,7 @@ impl Component for RenameWindow {
                     cells.push(cell(file_name(&sub.to), row, 3, true, 0.0));
                 }
             }
-            // One show: the files done are one line at the end, to open.
-            let show_fine = if sections { true } else { self.open.get(&g).copied().unwrap_or(false) };
+            // One show: the files done open with a line at the end.
             if !sections && !fine.is_empty() {
                 row += 1;
                 cells.push(line(row));
@@ -1533,32 +1557,17 @@ impl Component for RenameWindow {
                             TextBlock::new().text(format!(
                                 "{} {}",
                                 fine.len(),
-                                tr("už pojmenováno správně", "already named right")
+                                if show_fine {
+                                    tr("už pojmenováno správně (skrýt)", "already named right (hide)")
+                                } else {
+                                    tr("už pojmenováno správně", "already named right")
+                                }
                             )),
                             FontIcon::new().glyph(if show_fine { "\u{E70E}" } else { "\u{E70D}" }).font_size(10.0),
                         )))
                         .on_click(context.callback(move |()| Msg::Toggle(g)))
                         .into(),
                 );
-            }
-            if show_fine {
-                for name in fine {
-                    row += 1;
-                    cells.push(line(row));
-                    cells.push(tick(row).grid_column_span(2).horizontal_alignment(HorizontalAlignment::Left).margin(Thickness::new(indent + 4.0, 0.0, 0.0, 0.0)).into());
-                    cells.push(
-                        TextBlock::new()
-                            .grid_row(row)
-                            .grid_column(2)
-                            .grid_column_span(3)
-                            .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
-                            .text(name.clone())
-                            .opacity(0.7)
-                            .text_trimming(TextTrimming::CharacterEllipsis)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .tooltip(name),
-                    );
-                }
             }
         }
         // Files given by name that are no videos or subtitles: shown, so they are not silently gone.
@@ -1717,11 +1726,10 @@ impl Component for RenameWindow {
         };
 
         // Bottom: language codes, summary, buttons
-        let (rename, ok, skipped) = self.counts();
+        let (rename, _, skipped) = self.counts();
         let summary = quiet(
             vec![
                 format!("{rename} {}", tr("k přejmenování", "to rename")),
-                format!("{ok} {}", tr("už v pořádku", "already fine")),
                 format!("{skipped} {}", tr("vynecháno", "left out")),
             ],
             12.0,
