@@ -91,6 +91,30 @@ fn pick_folders(title: &str) -> Vec<PathBuf> {
     run().unwrap_or_default()
 }
 
+/// Breaks a text into lines of at most about `width` characters (a tooltip cuts a long line off).
+fn wrap(text: &str, width: usize) -> String {
+    let mut out = String::new();
+    let mut len = 0;
+    for word in text.split_whitespace() {
+        let n = word.chars().count();
+        if len > 0 && len + 1 + n > width {
+            out.push('\n');
+            len = 0;
+        } else if len > 0 {
+            out.push(' ');
+            len += 1;
+        }
+        out.push_str(word);
+        len += n;
+    }
+    out
+}
+
+/// An icon as text in the icon font: unlike an icon element it shows its tooltip.
+fn glyph_text(glyph: &str, size: f64, color: Brush) -> TextBlock {
+    TextBlock::new().text(glyph).font_family("Segoe Fluent Icons, Segoe MDL2 Assets").font_size(size).foreground(color)
+}
+
 /// What makes folders seasons of one show: the same TVmaze show (or the same name, not found).
 fn show_key(plan: &GroupPlan) -> String {
     match &plan.show {
@@ -1266,16 +1290,16 @@ impl Component for RenameWindow {
         };
         // cannot be renamed: a warning sign in the checkbox's place, why in its tooltip
         let warn = |r: i32, indent: f64, why: String| -> View {
-            FontIcon::new()
+            Border::new()
                 .grid_row(r)
                 .grid_column(1)
                 .grid_column_span(2)
                 .horizontal_alignment(HorizontalAlignment::Left)
-                .margin(Thickness::new(indent + 4.0, 0.0, 0.0, 0.0))
-                .glyph("\u{E7BA}")
-                .font_size(14.0)
-                .foreground(Color::rgb(0xD2, 0x92, 0x00))
+                .margin(Thickness::new(indent + 2.0, 0.0, 0.0, 0.0))
+                .padding(Thickness::new(2.0, 4.0, 2.0, 4.0))
+                .background(Color::transparent())
                 .vertical_alignment(VerticalAlignment::Center)
+                .content(glyph_text("\u{E7BA}", 14.0, Color::rgb(0xD2, 0x92, 0x00).into()))
                 .tooltip(why)
         };
         // a name in grey: needs no renaming, or cannot be renamed
@@ -1291,6 +1315,18 @@ impl Component for RenameWindow {
                 .tooltip(text)
                 .into()
         };
+        // a current name with a note under it in its tooltip (why it waits, why it cannot be renamed)
+        let noted = |text: String, r: i32, indent: f64, grey: bool, why: &str| -> View {
+            TextBlock::new()
+                .grid_row(r)
+                .grid_column(2)
+                .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
+                .text(text.clone())
+                .opacity(if grey { 0.7 } else { 1.0 })
+                .text_trimming(TextTrimming::CharacterEllipsis)
+                .vertical_alignment(VerticalAlignment::Center)
+                .tooltip(format!("{text}\n\n{}", wrap(why, 44)))
+        };
         // (i) before the new name, its tooltip says why. Blue: just so you know (no title yet,
         // paired by guess). Amber (!): cannot be renamed.
         let icon = |note: String, r: i32, warning: bool| -> View {
@@ -1299,13 +1335,13 @@ impl Component for RenameWindow {
             } else {
                 ("\u{E946}", ThemeBrush::AccentText.into())
             };
-            FontIcon::new()
+            // in a see-through box: the icon alone does not catch the mouse for its tooltip
+            Border::new()
                 .grid_row(r)
                 .grid_column(3)
-                .glyph(glyph)
-                .font_size(16.0)
-                .foreground(color)
+                .background(Color::transparent())
                 .vertical_alignment(VerticalAlignment::Center)
+                .content(glyph_text(glyph, 16.0, color))
                 .tooltip(note)
         };
         let line = |r: i32| -> View {
@@ -1683,14 +1719,19 @@ impl Component for RenameWindow {
                         cells.push(line(row));
                         if checkable {
                             cells.push(check(item.checked, row, indent, Box::new(move |on| Msg::Check(g, i, on))));
-                            if let Some(n) = note {
-                                cells.push(icon(note_text(&n), row, false));
+                            if let Some(n) = &note {
+                                cells.push(icon(note_text(n), row, false));
                             }
                         } else {
                             cells.push(warn(row, indent, note.as_deref().map(note_text).unwrap_or_default()));
                         }
                         // what cannot be renamed is grey, like what needs no renaming
-                        cells.push(if checkable { cell(old, row, 1, false, indent) } else { dim(old, row, indent) });
+                        let why = note.as_deref().map(note_text);
+                        cells.push(match (&why, checkable) {
+                            (Some(w), _) => noted(old, row, indent, !checkable, w),
+                            (None, true) => cell(old, row, 1, false, indent),
+                            (None, false) => dim(old, row, indent),
+                        });
                         // nothing to put in place of a name that cannot be made
                         if checkable {
                             cells.push(cell(new, row, 3, true, 0.0));
@@ -1730,12 +1771,12 @@ impl Component for RenameWindow {
             for f in &self.ignored {
                 row += 1;
                 cells.push(line(row));
-                cells.push(dim(file_name(&f.path), row, 0.0));
                 let why = if f.missing {
                     tr("soubor neexistuje", "the file does not exist")
                 } else {
                     tr("není to video ani titulky", "not a video or subtitle file")
                 };
+                cells.push(noted(file_name(&f.path), row, 0.0, true, why));
                 cells.push(warn(row, 0.0, why.to_string()));
 
             }
