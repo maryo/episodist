@@ -17,10 +17,15 @@ fn here() -> Result<PathBuf> {
 
 /// A PowerShell command; its error output becomes the error.
 fn powershell(script: &str) -> Result<()> {
-    let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
-        .output()
-        .context("cannot run PowerShell")?;
+    let mut command = Command::new("powershell.exe");
+    command.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script]);
+    // from the window: no console window flashing up
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let out = command.output().context("cannot run PowerShell")?;
     if !out.status.success() {
         bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -39,6 +44,11 @@ fn install_dir() -> Result<PathBuf> {
 }
 
 const FILES: [&str; 5] = ["episodist.exe", "episodist_shell.dll", "episodist.ico", "episodist.msix", "episodist.cer"];
+
+/// Whether the context menu entry is there (the package is registered for this user).
+pub fn is_installed() -> bool {
+    powershell("if (-not (Get-AppxPackage -Name Episodist)) { exit 1 }").is_ok()
+}
 
 pub fn install() -> Result<()> {
     if !cfg!(windows) {

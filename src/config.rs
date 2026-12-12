@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 pub struct Config {
     /// Language of the window: "auto" (as Windows is set: Czech or English), "cs", "en"
     pub language: String,
+    /// The window offered the context menu entry and the answer was no (do not ask again)
+    pub menu_offer_dismissed: bool,
     pub naming: Naming,
     pub folders: Folders,
     /// Shows chosen by hand when the name was ambiguous, keyed by the normalized show name.
@@ -25,6 +27,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             language: "auto".into(),
+            menu_offer_dismissed: false,
             naming: Naming::default(),
             folders: Folders::default(),
             shows: BTreeMap::new(),

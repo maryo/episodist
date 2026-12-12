@@ -381,6 +381,18 @@ enum Msg {
     CustomCancel,
     // a key pressed in the window: VK code, Ctrl held
     Key(u32, bool),
+    // the context menu entry: whether it is there; add it / take it out; done (or why not)
+    MenuState(bool),
+    MenuAdd,
+    MenuRemove,
+    MenuDone(Slot<Result<bool, String>>),
+    // "no" to the offer to add it
+    MenuOfferNo,
+    // settings: open, closed, the language (0 as Windows, 1 Czech, 2 English), generic titles left out
+    SettingsOpen,
+    SettingsClosed,
+    Language(Option<usize>),
+    GenericTitles(bool),
     // files or folders dropped on the window
     Dropped(DroppedData),
     // ask TVmaze again
@@ -437,6 +449,14 @@ struct RenameWindow {
     custom_timer: Option<ComponentTimer>,
     /// The format before typing an own one (Esc goes back to it)
     custom_before: String,
+    /// Whether the context menu entry is there (None: not known yet)
+    menu: Option<bool>,
+    /// Adding or taking out the context menu entry
+    menu_busy: bool,
+    /// The settings dialog is open
+    settings: bool,
+    /// Asking Windows whether the menu entry is there, or adding / taking it out
+    menu_task: Option<ComponentTask>,
     /// Planning: folders done, of all, the show now
     progress: Option<(usize, usize, String)>,
     config: Config,
@@ -845,6 +865,67 @@ impl RenameWindow {
         }
     }
 
+    /// Settings: the context menu entry, the language, generic titles.
+    fn settings_view(&self, context: &ViewContext<Self>) -> ContentDialog {
+        let heading = |t: &'static str| TextBlock::new().text(t).font_weight(FontWeight::SEMI_BOLD);
+        let (menu_text, menu_button): (&str, View) = match (self.menu, self.menu_busy) {
+            (_, true) => (tr("Pracuji…", "Working…"), ProgressRing::new().is_active(true).width(20.0).height(20.0).into()),
+            (Some(true), _) => (
+                tr("Položka „Přejmenovat epizody“ je v nabídce.", "“Rename episodes” is in the menu."),
+                Button::new().content(tr("Odebrat", "Take out")).on_click(context.callback(|()| Msg::MenuRemove)).into(),
+            ),
+            (Some(false), _) => (
+                tr("Položka „Přejmenovat epizody“ v nabídce není.", "“Rename episodes” is not in the menu."),
+                Button::new()
+                    .style(ButtonStyle::Accent)
+                    .content(tr("Přidat", "Add"))
+                    .on_click(context.callback(|()| Msg::MenuAdd))
+                    .into(),
+            ),
+            (None, _) => (tr("Zjišťuji…", "Finding out…"), Border::new().into()),
+        };
+        let language = ["auto", "cs", "en"].iter().position(|l| *l == self.config.language).unwrap_or(0);
+        ContentDialog::new()
+            .is_open(true)
+            .title(tr("Nastavení", "Settings"))
+            .content(StackPanel::new().spacing(14.0).min_width(420.0).children((
+                StackPanel::new().spacing(6.0).children((
+                    heading(tr("Nabídka po kliknutí pravým tlačítkem", "Right-click menu")),
+                    Grid::new().columns([GridLength::STAR, GridLength::Auto]).column_spacing(12.0).children((
+                        TextBlock::new().text(menu_text).text_wrapping(TextWrapping::Wrap).vertical_alignment(VerticalAlignment::Center),
+                        Border::new().grid_column(1).content(menu_button),
+                    )),
+                )),
+                StackPanel::new().spacing(6.0).children((
+                    heading(tr("Jazyk", "Language")),
+                    ComboBox::new()
+                        .items_source(vec![
+                            tr("Podle Windows", "As Windows is set").to_string(),
+                            "Čeština".to_string(),
+                            "English".to_string(),
+                        ])
+                        .selected_index(Some(language))
+                        .on_selection_changed(context.callback(Msg::Language)),
+                    TextBlock::new()
+                        .text(tr("Projeví se po novém spuštění.", "Takes effect when Episodist starts again."))
+                        .font_size(12.0)
+                        .opacity(0.7),
+                )),
+                StackPanel::new().spacing(6.0).children((
+                    heading(tr("Názvy dílů", "Episode titles")),
+                    CheckBox::new()
+                        .is_checked(!self.config.naming.keep_generic_titles)
+                        .content(tr(
+                            "Vynechat obecné názvy a číslování („Díl 3“, „Kapitola 1: …“)",
+                            "Leave out generic titles and numbering (“Episode 3”, “Chapter 1: …”)",
+                        ))
+                        .on_is_checked_changed(context.callback(|v: Option<bool>| Msg::GenericTitles(v.unwrap_or(false)))),
+                )),
+            )))
+            .close_button_text(tr("Zavřít", "Close"))
+            .on_closed(context.callback(|_: ContentDialogResult| Msg::SettingsClosed))
+    }
+
     /// The own format, typed right where the format box is: the box, Use / ✕, the name it makes.
     fn custom_view(&self, text: &str, context: &ViewContext<Self>) -> View {
         let valid = validate(text);
@@ -913,6 +994,10 @@ impl Component for RenameWindow {
             progress: None,
             custom_timer: None,
             custom_before: String::new(),
+            menu: None,
+            menu_busy: false,
+            settings: false,
+            menu_task: None,
             history: episodist::history::default_path(),
             last_renamed: 0,
             notice: None,
@@ -938,6 +1023,8 @@ impl Component for RenameWindow {
             config,
         };
         me.last_renamed = me.history.as_deref().and_then(episodist::history::last).map_or(0, |b| b.renames.len());
+        // is the context menu entry there? (asked in the background: PowerShell takes a moment)
+        me.menu_task = Some(context.spawn_background(|_| Msg::MenuState(crate::install::is_installed())));
         me.load(context);
         me
     }
@@ -1184,6 +1271,56 @@ impl Component for RenameWindow {
                 }
             }
             Msg::Key(key, control) => self.on_key(key, control, context),
+            Msg::MenuState(there) => self.menu = Some(there),
+            Msg::MenuAdd | Msg::MenuRemove if !self.menu_busy => {
+                let add = matches!(message, Msg::MenuAdd);
+                self.menu_busy = true;
+                self.menu_task = Some(context.spawn_background(move |_| {
+                    let done = if add { crate::install::install() } else { crate::install::uninstall() };
+                    Msg::MenuDone(Arc::new(Mutex::new(Some(done.map(|()| add).map_err(|e| format!("{e:#}"))))))
+                }));
+            }
+            Msg::MenuAdd | Msg::MenuRemove => {}
+            Msg::MenuDone(slot) => {
+                self.menu_busy = false;
+                match take(&slot) {
+                    Some(Ok(there)) => {
+                        self.menu = Some(there);
+                        self.notice = Some(
+                            if there {
+                                tr(
+                                    "Hotovo: klikni pravým tlačítkem na složku se seriálem → Přejmenovat epizody.",
+                                    "Done: right-click a folder with a show → Rename episodes.",
+                                )
+                            } else {
+                                tr("Položka z nabídky odebrána.", "The menu entry is gone.")
+                            }
+                            .to_string(),
+                        );
+                    }
+                    Some(Err(e)) => self.error = Some(e),
+                    None => {}
+                }
+            }
+            Msg::MenuOfferNo => {
+                self.config.menu_offer_dismissed = true;
+                let _ = self.config.save(&self.config_path);
+            }
+            Msg::SettingsOpen => self.settings = true,
+            Msg::SettingsClosed => {
+                self.settings = false;
+                let _ = self.config.save(&self.config_path);
+            }
+            Msg::Language(Some(i)) => {
+                self.config.language = ["auto", "cs", "en"].get(i).unwrap_or(&"auto").to_string();
+            }
+            Msg::Language(None) => {}
+            Msg::GenericTitles(leave_out) => {
+                if self.config.naming.keep_generic_titles == leave_out {
+                    self.config.naming.keep_generic_titles = !leave_out;
+                    self.replan(context);
+                }
+            }
         }
     }
 
@@ -1254,6 +1391,13 @@ impl Component for RenameWindow {
             // Empty the window, to start again with other folders.
             header_parts.push(tool(5, "\u{E894}", tr("Vyprázdnit", "Empty"), None, !self.loading, || Msg::Clear));
         }
+        // Settings: only an icon (not used often)
+        header_parts.push(
+            Button::new()
+                .content(FontIcon::new().glyph("\u{E713}").font_size(14.0))
+                .on_click(context.callback(|()| Msg::SettingsOpen))
+                .tooltip(tr("Nastavení", "Settings")),
+        );
         // side by side, 8 px apart (only the buttons there are)
         let header = StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children(header_parts);
 
@@ -2044,9 +2188,45 @@ impl Component for RenameWindow {
             .is_open(self.notice.is_some() && self.error.is_none())
             .is_closable(false);
         let error = StackPanel::new().grid_row(3).children((error, notice));
-        let parts: Vec<View> = vec![format.into(), body, error.into(), footer.into()];
+        // The first time (no menu entry yet): offer to add it. "No" is remembered; Settings can
+        // add it later.
+        let offer: View = if self.menu == Some(false) && !self.config.menu_offer_dismissed {
+            Border::new()
+                .grid_row(0)
+                .background(Color::argb(0x26, 0x00, 0x78, 0xD4))
+                .corner_radius(CornerRadius::uniform(6.0))
+                .padding(Thickness::new(12.0, 6.0, 8.0, 6.0))
+                .content(
+                    Grid::new().columns([GridLength::Auto, GridLength::STAR, GridLength::Auto, GridLength::Auto]).column_spacing(10.0).children((
+                        FontIcon::new().glyph("\u{E946}").font_size(16.0).foreground(ThemeBrush::AccentText).vertical_alignment(VerticalAlignment::Center),
+                        TextBlock::new()
+                            .grid_column(1)
+                            .text(tr(
+                                "Přidat „Přejmenovat epizody“ do nabídky po kliknutí pravým tlačítkem?",
+                                "Add “Rename episodes” to the right-click menu?",
+                            ))
+                            .text_wrapping(TextWrapping::Wrap)
+                            .vertical_alignment(VerticalAlignment::Center),
+                        Button::new()
+                            .grid_column(2)
+                            .style(ButtonStyle::Accent)
+                            .content(tr("Přidat", "Add"))
+                            .is_enabled(!self.menu_busy)
+                            .on_click(context.callback(|()| Msg::MenuAdd)),
+                        Button::new()
+                            .grid_column(3)
+                            .content(tr("Ne", "No"))
+                            .is_enabled(!self.menu_busy)
+                            .on_click(context.callback(|()| Msg::MenuOfferNo)),
+                    )),
+                )
+                .into()
+        } else {
+            Border::new().grid_row(0).into()
+        };
+        let parts: Vec<View> = vec![offer, format.into(), body, error.into(), footer.into()];
         let root = Grid::new()
-            .rows([GridLength::Pixel(0.0), GridLength::Auto, GridLength::STAR, GridLength::Auto, GridLength::Auto])
+            .rows([GridLength::Auto, GridLength::Auto, GridLength::STAR, GridLength::Auto, GridLength::Auto])
             .row_spacing(8.0)
             .margin(Thickness::new(12.0, 8.0, 12.0, 10.0))
             .children(parts);
@@ -2078,7 +2258,7 @@ impl Component for RenameWindow {
                 })
             })
             .content(root);
-        let root: View = root.into();
+        let root: View = if self.settings { root.content_dialog(self.settings_view(context)) } else { root.into() };
         // Mica: the window takes a tint of the desktop, like Notepad or Settings.
         context.window_visuals(WindowVisuals::new().backdrop(SystemBackdrop::Mica).theme(theme()));
         context.window_frame("Episodist", root)
