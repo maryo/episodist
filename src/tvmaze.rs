@@ -30,6 +30,15 @@ pub struct Show {
     /// HTML description
     #[serde(default)]
     pub summary: Option<String>,
+    /// Poster
+    #[serde(default)]
+    pub image: Option<Poster>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Poster {
+    /// about 210 × 295
+    pub medium: Option<String>,
 }
 
 impl Show {

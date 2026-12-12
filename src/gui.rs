@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use episodist::config::Config;
 use episodist::naming::{PRESETS, SubtitleLanguage, Vars, has_language_code, norm, render, validate};
@@ -218,8 +219,13 @@ enum Msg {
     Progress(usize, usize, String),
     // show or hide the files of a section that are named right
     Toggle(usize),
-    // a show picked from the list above the table
-    PickInline(usize, Option<usize>),
+    // the list of shows to pick, above the table: one box each, the candidates shown on
+    // entering it, typing searches TVmaze
+    PickFocus(usize),
+    PickText(usize, String),
+    PickSearch(usize, String),
+    PickResults(usize, String, Slot<Result<Vec<Show>, String>>),
+    PickChosen(usize, String),
 }
 
 /// A list of shows to pick from: the ambiguous one, or search results for "Other show…".
@@ -251,6 +257,13 @@ struct RenameWindow {
     last_renamed: usize,
     /// "Renamed 124 files." / "124 files have their names back."
     notice: Option<String>,
+    /// The box of the list of shows to pick that has the focus, what is typed in it, and what
+    /// TVmaze found for that
+    pick_focus: Option<usize>,
+    pick_text: String,
+    pick_found: Vec<Show>,
+    /// Waiting a moment after typing before asking TVmaze
+    pick_timer: Option<ComponentTimer>,
     /// Planning: folders done, of all, the show now
     progress: Option<(usize, usize, String)>,
     config: Config,
@@ -574,20 +587,32 @@ impl RenameWindow {
             let summary = s.summary_text();
             // A line under each show; the last one has none.
             let separator = if i + 1 < count { 1.0 } else { 0.0 };
+            let poster = s.image.as_ref().and_then(|i| i.medium.clone());
+            let poster: View = match Image::new().width(48.0).height(68.0).stretch(Stretch::UniformToFill).source_optional(poster) {
+                Ok(img) => img.into(),
+                Err(_) => Border::new().width(48.0).into(),
+            };
             DataItem::new(i.to_string(), s.label()).content(
                 Border::new()
                     .width(452.0)
                     .padding(Thickness::new(0.0, 8.0, 0.0, 8.0))
                     .border_brush(ThemeBrush::CardStroke)
                     .border_thickness(Thickness::new(0.0, 0.0, 0.0, separator))
-                    .content(StackPanel::new().spacing(2.0).children((
+                    .content(Grid::new().columns([GridLength::Auto, GridLength::STAR]).column_spacing(12.0).children((
+                        Border::new()
+                            .corner_radius(CornerRadius::uniform(4.0))
+                            .background(ThemeBrush::SolidBackground)
+                            .vertical_alignment(VerticalAlignment::Top)
+                            .content(poster),
+                        StackPanel::new().grid_column(1).spacing(2.0).children((
                         TextBlock::new().text(s.label()).font_weight(FontWeight::SEMI_BOLD),
                         TextBlock::new()
                             .text(summary)
                             .font_size(12.0)
                             .text_wrapping(TextWrapping::Wrap)
                             .text_trimming(TextTrimming::WordEllipsis)
-                            .max_lines(2),
+                            .max_lines(3),
+                    )),
                     ))),
             )
         });
@@ -690,6 +715,10 @@ impl Component for RenameWindow {
             history: episodist::history::default_path(),
             last_renamed: 0,
             notice: None,
+            pick_focus: None,
+            pick_text: String::new(),
+            pick_found: Vec::new(),
+            pick_timer: None,
             template: config.naming.template.clone(),
             formats: Self::all_formats(&config),
             remove_language: config.naming.subtitle_language == SubtitleLanguage::Remove,
@@ -759,15 +788,56 @@ impl Component for RenameWindow {
                 let open = self.is_open(g);
                 self.open.insert(g, !open);
             }
-            Msg::PickInline(g, Some(i)) => {
-                let show = self.pending.iter().find(|a| a.group == g).and_then(|a| a.candidates.get(i).cloned());
+            Msg::PickFocus(g) => {
+                if self.pick_focus != Some(g) {
+                    self.pick_focus = Some(g);
+                    self.pick_text.clear();
+                    self.pick_found.clear();
+                }
+            }
+            Msg::PickText(g, text) => {
+                self.pick_focus = Some(g);
+                self.pick_text = text.clone();
+                if text.trim().chars().count() >= 2 {
+                    // ask when the typing stops
+                    self.pick_timer = Some(context.set_local_timeout(Duration::from_millis(400), move || Msg::PickSearch(g, text)));
+                } else {
+                    self.pick_found.clear();
+                }
+            }
+            Msg::PickSearch(g, text) => {
+                if self.pick_focus == Some(g) && self.pick_text == text
+                    && let Some(engine) = self.engine.clone()
+                {
+                    self.task = Some(context.spawn_background(move |_| {
+                        let r = engine.client.search(&text).map_err(|e| format!("{e:#}"));
+                        Msg::PickResults(g, text, Arc::new(Mutex::new(Some(r))))
+                    }));
+                }
+            }
+            Msg::PickResults(g, text, slot) => {
+                if self.pick_focus == Some(g) && self.pick_text == text
+                    && let Some(Ok(shows)) = take(&slot)
+                {
+                    self.pick_found = shows;
+                }
+            }
+            Msg::PickChosen(g, label) => {
+                let pending = self.pending.iter().find(|a| a.group == g);
+                let show = self
+                    .pick_found
+                    .iter()
+                    .chain(pending.map(|a| a.candidates.iter()).into_iter().flatten())
+                    .find(|s| s.label() == label)
+                    .cloned();
                 if let (Some(show), Some(engine)) = (show, &self.engine) {
                     let name = engine.groups[g].hint.name.clone();
                     self.chosen.insert(norm(&name), show);
+                    self.pick_focus = None;
+                    self.pick_found.clear();
                     self.replan(context);
                 }
             }
-            Msg::PickInline(_, None) => {}
             Msg::Refresh => {
                 if !self.loading {
                     self.unchecked = self.unchecked_now();
@@ -1423,16 +1493,33 @@ impl Component for RenameWindow {
                         .tooltip(dir)
                         .into(),
                 );
+                // The candidates appear on entering the box; typing searches TVmaze instead.
+                let suggestions: Vec<String> = if self.pick_focus != Some(g) {
+                    Vec::new()
+                } else if !self.pick_found.is_empty() && !self.pick_text.trim().is_empty() {
+                    self.pick_found.iter().map(|s| s.label()).collect()
+                } else {
+                    a.candidates.iter().map(|s| s.label()).collect()
+                };
                 cells.push(
-                    ComboBox::new()
+                    Border::new()
                         .grid_row(r)
                         .grid_column(1)
                         .margin(Thickness::new(0.0, 2.0, 0.0, 2.0))
-                        .placeholder_text(tr("Vyber seriál…", "Pick the show…"))
-                        .items_source(a.candidates.iter().map(|s| s.label()).collect::<Vec<_>>())
-                        .horizontal_alignment(HorizontalAlignment::Stretch)
-                        .is_enabled(!self.loading)
-                        .on_selection_changed(context.callback(move |i: Option<usize>| Msg::PickInline(g, i)))
+                        .on_got_focus(context.callback(move |_| Msg::PickFocus(g)))
+                        .content(
+                            AutoSuggestBox::new()
+                                .placeholder_text(format!(
+                                    "{} ({})",
+                                    tr("Vyber nebo napiš název", "Pick or type a name"),
+                                    a.candidates.len()
+                                ))
+                                .query_icon(Symbol::Find)
+                                .items_source(suggestions)
+                                .is_enabled(!self.loading)
+                                .on_text_changed(context.callback(move |t: std::rc::Rc<str>| Msg::PickText(g, t.to_string())))
+                                .on_suggestion_chosen(context.callback(move |t: std::rc::Rc<str>| Msg::PickChosen(g, t.to_string()))),
+                        )
                         .into(),
                 );
                 // none of them: search TVmaze
