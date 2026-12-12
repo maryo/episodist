@@ -45,25 +45,6 @@ fn show_tip(plan: &GroupPlan) -> String {
     lines.join("\n")
 }
 
-/// Small grey texts side by side, a thin line between them ("16 to rename | 8 fine").
-fn quiet(parts: Vec<String>, size: f64) -> StackPanel {
-    let mut items: Vec<View> = Vec::new();
-    for (i, p) in parts.into_iter().enumerate() {
-        if i > 0 {
-            items.push(
-                Border::new()
-                    .width(1.0)
-                    .height(size)
-                    .background(ThemeBrush::PrimaryText)
-                    .opacity(0.25)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .into(),
-            );
-        }
-        items.push(TextBlock::new().text(p).font_size(size).opacity(0.7).vertical_alignment(VerticalAlignment::Center).into());
-    }
-    StackPanel::new().orientation(Orientation::Horizontal).spacing(10.0).children(items)
-}
 
 
 fn czech() -> bool {
@@ -1259,10 +1240,6 @@ impl Component for RenameWindow {
                         cells.push(tick(row).into());
                     }
                     let name = plan.show.as_ref().map_or_else(|| plan.hint.name.clone(), |s| s.label());
-                    let mut counts = Vec::new();
-                    if renames > 0 {
-                        counts.push(format!("{renames} {}", tr("k přejmenování", "to rename")));
-                    }
 
                     if seasons.contains(&self.changing.unwrap_or(usize::MAX)) {
                         cells.push(
@@ -1279,13 +1256,13 @@ impl Component for RenameWindow {
                             Border::new()
                                 .grid_row(row)
                                 .grid_column(2)
-                                .grid_column_span(2)
+                                .grid_column_span(3)
                                 .background(Color::transparent())
                                 .on_pointer_entered(context.callback(move |_| Msg::Hover(Some(first))))
                                 .on_pointer_exited(context.callback(move |_| Msg::Hover(None)))
                                 .content(
                                     Grid::new()
-                                        .columns([GridLength::Auto.max(460.0), GridLength::Auto, GridLength::STAR])
+                                        .columns([GridLength::Auto, GridLength::Auto, GridLength::STAR])
                                         .column_spacing(4.0)
                                         .vertical_alignment(VerticalAlignment::Center)
                                         .children((
@@ -1308,13 +1285,11 @@ impl Component for RenameWindow {
                                 )
                                 .into(),
                         );
-                        cells.push(quiet(counts, 12.0).grid_row(row).grid_column(4).vertical_alignment(VerticalAlignment::Center).into());
                     }
                 }
                 if nested && !self.is_show_open(&key) {
                     continue;
                 }
-                let (renames, _) = self.group_counts(g);
                 row += 1;
                 section_rows.push(row);
                 // the show's line, set apart a little from its files (a season's line: not)
@@ -1366,24 +1341,19 @@ impl Component for RenameWindow {
                 let folder = file_name(&plan.dir);
                 let name = plan.show.as_ref().map_or_else(|| plan.hint.name.clone(), |s| s.label());
                 let subfolder = (norm(&folder) != norm(&plan.hint.name) && folder != name).then_some(folder.clone());
-                // what is in it, quietly: "3 to rename | 8 fine"
-                let mut counts = Vec::new();
-                if renames > 0 {
-                    counts.push(format!("{renames} {}", tr("k přejmenování", "to rename")));
-                }
 
                 cells.push(
                     // ✎ shows when the mouse is over the line (it keeps its place, nothing moves)
                     Border::new()
                         .grid_row(row)
                         .grid_column(2)
-                        .grid_column_span(2)
+                        .grid_column_span(3)
                         .background(Color::transparent())
                         .on_pointer_entered(context.callback(move |_| Msg::Hover(Some(g))))
                         .on_pointer_exited(context.callback(move |_| Msg::Hover(None)))
                         .content(Grid::new()
                         // name, ✎ right after it
-                        .columns([GridLength::Auto.max(460.0), GridLength::Auto, GridLength::STAR])
+                        .columns([GridLength::Auto, GridLength::Auto, GridLength::STAR])
                         .column_spacing(4.0)
                         .vertical_alignment(VerticalAlignment::Center)
                         .children((
@@ -1425,13 +1395,12 @@ impl Component for RenameWindow {
                         TextBlock::new()
                             .grid_row(row)
                             .grid_column(2)
-                            .grid_column_span(2)
+                            .grid_column_span(3)
                             .text(folder)
                             .vertical_alignment(VerticalAlignment::Center)
                             .tooltip(plan.dir.display().to_string())
                             .into(),
                     );
-                    cells.push(quiet(counts, 12.0).grid_row(row).grid_column(4).vertical_alignment(VerticalAlignment::Center).into());
                 } else if self.changing == Some(g) {
                     // "Change…": the box to pick another show in place of the title (and its counts)
                     cells.pop();
@@ -1443,9 +1412,6 @@ impl Component for RenameWindow {
                             .vertical_alignment(VerticalAlignment::Center)
                             .into(),
                     );
-                } else {
-                    // the counts start where the new names do
-                    cells.push(quiet(counts, 12.0).grid_row(row).grid_column(4).vertical_alignment(VerticalAlignment::Center).into());
                 }
             }
             if sections && !expanded {
@@ -1719,14 +1685,7 @@ impl Component for RenameWindow {
         };
 
         // Bottom: language codes, summary, buttons
-        let (rename, _, skipped) = self.counts();
-        let summary = quiet(
-            vec![
-                format!("{rename} {}", tr("k přejmenování", "to rename")),
-                format!("{skipped} {}", tr("vynecháno", "left out")),
-            ],
-            12.0,
-        );
+        let (rename, _, _) = self.counts();
         let language = if self.has_language_codes() {
             Some(
                 CheckBox::new()
@@ -1742,7 +1701,6 @@ impl Component for RenameWindow {
         if let Some(l) = language {
             left_parts.push(l.into());
         }
-        left_parts.push(summary.into());
         let left = StackPanel::new().vertical_alignment(VerticalAlignment::Center).children(left_parts);
         let footer = Grid::new()
             .grid_row(4)
