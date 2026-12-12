@@ -585,6 +585,15 @@ impl RenameWindow {
         })
     }
 
+    /// A show with several seasons is open when there is something to do in it (or by hand).
+    fn is_show_open(&self, key: &str) -> bool {
+        self.show_open.get(key).copied().unwrap_or_else(|| {
+            self.plans.iter().enumerate().any(|(g, p)| {
+                show_key(p) == key && !self.is_pending(g) && (p.error.is_some() || self.group_counts(g).0 > 0)
+            })
+        })
+    }
+
     /// Files to rename in one show's section (videos and subtitles), and files already fine.
     fn group_counts(&self, g: usize) -> (usize, usize) {
         let Some(plan) = self.plans.get(g) else { return (0, 0) };
@@ -777,7 +786,7 @@ impl Component for RenameWindow {
             }
             Msg::Hover(g) => self.hovered = g,
             Msg::ToggleShow(k) => {
-                let open = self.show_open.get(&k).copied().unwrap_or(true);
+                let open = self.is_show_open(&k);
                 self.show_open.insert(k, !open);
             }
             Msg::Toggle(g) => {
@@ -1057,6 +1066,8 @@ impl Component for RenameWindow {
                 GridLength::STAR.max(need_old),
                 GridLength::Pixel(18.0),
                 GridLength::STAR.max(need_new),
+                // what the names do not need: the lines and tints still go to the right edge
+                GridLength::Star(0.001),
             ]
         };
         // One grid for all the rows, so the columns line up in every row; the header is a grid of
@@ -1098,7 +1109,7 @@ impl Component for RenameWindow {
         let line = |r: i32| -> View {
             Border::new()
                 .grid_row(r)
-                .grid_column_span(5)
+                .grid_column_span(6)
                 .margin(Thickness::new(-6.0, 0.0, -6.0, 0.0))
                 .border_brush(ThemeBrush::CardStroke)
                 .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
@@ -1203,7 +1214,7 @@ impl Component for RenameWindow {
                 if nested && shown_key.as_deref() != Some(key.as_str()) {
                     shown_key = Some(key.clone());
                     let first = seasons[0];
-                    let show_open = self.show_open.get(&key).copied().unwrap_or(true);
+                    let show_open = self.is_show_open(&key);
                     let (mut renames, mut fine_n) = (0, 0);
                     for &s in &seasons {
                         let (r, f) = self.group_counts(s);
@@ -1216,7 +1227,7 @@ impl Component for RenameWindow {
                     cells.push(
                         Border::new()
                             .grid_row(row)
-                            .grid_column_span(5)
+                            .grid_column_span(6)
                             .margin(Thickness::new(-6.0, 0.0, -6.0, 0.0))
                             .background(ThemeBrush::SolidBackground)
                             .opacity(0.5)
@@ -1311,7 +1322,7 @@ impl Component for RenameWindow {
                         cells.push(quiet(counts, 12.0).grid_row(row).grid_column(4).vertical_alignment(VerticalAlignment::Center).into());
                     }
                 }
-                if nested && !self.show_open.get(&key).copied().unwrap_or(true) {
+                if nested && !self.is_show_open(&key) {
                     continue;
                 }
                 let (renames, _) = self.group_counts(g);
@@ -1322,7 +1333,7 @@ impl Component for RenameWindow {
                     cells.push(
                         Border::new()
                             .grid_row(row)
-                            .grid_column_span(5)
+                            .grid_column_span(6)
                             .margin(Thickness::new(-6.0, 0.0, -6.0, 0.0))
                             .background(ThemeBrush::SolidBackground)
                             .opacity(0.5)
