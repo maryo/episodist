@@ -981,17 +981,33 @@ impl Component for RenameWindow {
                     .into(),
             );
         }
+        // Undo the last renaming (kept between runs).
+        if self.last_renamed > 0 {
+            header_parts.push(
+                Button::new()
+                    .grid_column(2)
+                    .content(FontIcon::new().glyph("\u{E7A7}").font_size(16.0))
+                    .is_enabled(!self.loading)
+                    .on_click(context.callback(|()| Msg::Undo))
+                    .tooltip(format!(
+                        "{} ({} {})",
+                        tr("Vrátit poslední přejmenování", "Undo the last renaming"),
+                        self.last_renamed,
+                        tr("souborů", "files")
+                    )),
+            );
+        }
         // Ask TVmaze again: answers are kept between runs (an hour to a week).
         header_parts.push(
             Button::new()
-                .grid_column(2)
+                .grid_column(3)
                 .content(FontIcon::new().glyph("\u{E72C}").font_size(16.0))
                 .is_enabled(!self.loading && self.engine.is_some())
                 .on_click(context.callback(|()| Msg::Refresh))
                 .tooltip(tr("Znovu načíst z TVmaze", "Load from TVmaze again")),
         );
         let header = Grid::new()
-            .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
+            .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto, GridLength::Auto])
             .column_spacing(8.0)
             .children(header_parts);
 
@@ -1430,7 +1446,7 @@ impl Component for RenameWindow {
                     Border::new()
                         .border_brush(ThemeBrush::CardStroke)
                         .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
-                        .padding(Thickness::new(36.0, 0.0, 6.0, 0.0))
+                        .padding(Thickness::new(10.0, 0.0, 6.0, 0.0))
                         .content(Grid::new()
                         .columns([GridLength::Auto.max(520.0), GridLength::Auto, GridLength::STAR])
                         .column_spacing(12.0)
@@ -1511,20 +1527,6 @@ impl Component for RenameWindow {
             left_parts.push(l.into());
         }
         left_parts.push(TextBlock::new().text(summary).font_size(12.0).into());
-        if self.last_renamed > 0 {
-            left_parts.push(
-                HyperlinkButton::new()
-                    .margin(Thickness::new(-12.0, -4.0, 0.0, -6.0))
-                    .content(TextBlock::new().font_size(12.0).text(format!(
-                        "{} ({})",
-                        tr("Vrátit poslední přejmenování", "Undo the last renaming"),
-                        self.last_renamed
-                    )))
-                    .is_enabled(!self.loading)
-                    .on_click(context.callback(|()| Msg::Undo))
-                    .into(),
-            );
-        }
         let left = StackPanel::new().vertical_alignment(VerticalAlignment::Center).children(left_parts);
         let footer = Grid::new()
             .grid_row(4)
