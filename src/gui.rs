@@ -610,7 +610,7 @@ impl RenameWindow {
     fn is_open(&self, g: usize) -> bool {
         self.open.get(&g).copied().unwrap_or_else(|| {
             let Some(plan) = self.plans.get(g) else { return false };
-            self.plans.len() > 1
+            !self.plans.is_empty()
                 && (plan.error.is_some()
                     || plan.items.iter().any(|i| match &i.action {
                         Action::Rename(dst) => *dst != i.src || i.companions.iter().any(|c| c.from != c.to),
@@ -1004,49 +1004,16 @@ impl Component for RenameWindow {
     }
 
     fn view(&self, _input: &Input, context: &mut ViewContext<Self>) -> View {
-        // Header: the show and "Other show…"
-        // shows, not folders: a show's seasons are counted once
-        let mut shows: Vec<String> = self.plans.iter().filter_map(|p| p.show.as_ref().map(|s| s.label())).collect();
-        shows.sort();
-        shows.dedup();
-        let heading = match shows.len() {
-            0 if self.loading => tr("Hledám seriál…", "Looking up the show…").to_string(),
-            0 if self.paths.is_empty() => tr("Přejmenování dílů", "Rename episodes").to_string(),
-            0 => tr("Seriál nenalezen", "Show not found").to_string(),
-            1 => shows[0].clone(),
-            n => format!("{} {n}", tr("Seriálů:", "Shows:")),
-        };
-        // With more shows, each section of the table has its own "Change…" instead.
-        let single_change = self.plans.len() <= 1 && self.changing == Some(0);
-        let title = TextBlock::new()
-            .text(heading)
-            .font_size(20.0)
-            .font_weight(FontWeight::SEMI_BOLD)
-            .text_trimming(TextTrimming::CharacterEllipsis)
-            .vertical_alignment(VerticalAlignment::Center);
-        let mut header_parts: Vec<View> = vec![if single_change {
-            self.change_row(0, context).vertical_alignment(VerticalAlignment::Center).into()
-        } else if self.plans.len() == 1 {
-            // one show: ✎ right after its name (as on the shows' lines), to pick another one
-            Grid::new()
-                .columns([GridLength::Auto.max(520.0), GridLength::Auto, GridLength::STAR])
-                .column_spacing(4.0)
+        // Header: what the window is for; the shows are in the table
+        let mut header_parts: Vec<View> = vec![
+            TextBlock::new()
+                .text(tr("Přejmenování dílů", "Rename episodes"))
+                .font_size(20.0)
+                .font_weight(FontWeight::SEMI_BOLD)
+                .text_trimming(TextTrimming::CharacterEllipsis)
                 .vertical_alignment(VerticalAlignment::Center)
-                .children((
-                    title,
-                    Button::new()
-                        .grid_column(1)
-                        .style(ButtonStyle::Subtle)
-                        .padding(Thickness::new(6.0, 4.0, 6.0, 4.0))
-                        .content(FontIcon::new().glyph("\u{E70F}").font_size(14.0).opacity(0.7))
-                        .is_enabled(!self.loading && self.engine.is_some())
-                        .on_click(context.callback(|()| Msg::OtherOpen(0)))
-                        .tooltip(tr("Jiný seriál…", "Other show…")),
-                ))
-                .into()
-        } else {
-            title.into()
-        }];
+                .into(),
+        ];
         // Undo the last renaming (kept between runs).
         if self.last_renamed > 0 {
             header_parts.push(
@@ -1153,7 +1120,7 @@ impl Component for RenameWindow {
             }
         }
         let mut shown_key: Option<String> = None;
-        let fold_width = if self.plans.len() <= 1 {
+        let fold_width = if self.plans.is_empty() {
             0.0
         } else if per_show.values().any(|v| v.len() > 1) {
             32.0
@@ -1308,7 +1275,8 @@ impl Component for RenameWindow {
                     .margin(Thickness::new(if fold_width > 0.0 { 0.0 } else { -8.0 }, 0.0, 0.0, 0.0))
                     .children(head),
             );
-        let sections = self.plans.len() > 1;
+        // every show has its line in the table, also when there is only one
+        let sections = !self.plans.is_empty();
         for g in 0..self.plans.len() {
             let plan = &self.plans[g];
             // the files sit a step right of their show's line (the same under a season)
@@ -1878,7 +1846,8 @@ impl Component for RenameWindow {
         let left = StackPanel::new()
             .vertical_alignment(VerticalAlignment::Center)
             .horizontal_alignment(HorizontalAlignment::Right)
-            .margin(Thickness::new(0.0, 0.0, 8.0, 0.0))
+            // a checkbox's text sits a little high next to a button's
+            .margin(Thickness::new(0.0, 4.0, 8.0, 0.0))
             .children(left_parts);
         let footer = Grid::new()
             .grid_row(4)
