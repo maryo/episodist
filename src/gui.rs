@@ -13,15 +13,26 @@ use windows_reactor::*;
 
 // ------------------------------------------------------------------ language
 
-/// "1 možnost", "3 možnosti", "5 možností"
-fn options(n: usize) -> String {
-    let word = match n {
-        1 => tr("možnost", "option"),
-        2..=4 => tr("možnosti", "options"),
-        _ => tr("možností", "options"),
-    };
-    format!("{n} {word}")
+/// Small grey texts side by side, a thin line between them ("16 to rename | 8 fine").
+fn quiet(parts: Vec<String>, size: f64) -> StackPanel {
+    let mut items: Vec<View> = Vec::new();
+    for (i, p) in parts.into_iter().enumerate() {
+        if i > 0 {
+            items.push(
+                Border::new()
+                    .width(1.0)
+                    .height(size)
+                    .background(ThemeBrush::PrimaryText)
+                    .opacity(0.25)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .into(),
+            );
+        }
+        items.push(TextBlock::new().text(p).font_size(size).opacity(0.7).vertical_alignment(VerticalAlignment::Center).into());
+    }
+    StackPanel::new().orientation(Orientation::Horizontal).spacing(10.0).children(items)
 }
+
 
 fn czech() -> bool {
     static CZECH: OnceLock<bool> = OnceLock::new();
@@ -207,9 +218,8 @@ enum Msg {
     Progress(usize, usize, String),
     // show or hide the files of a section that are named right
     Toggle(usize),
-    // pick the show of one section, or go through all that need it
-    PickGroup(usize),
-    PickAll,
+    // a show picked from the list above the table
+    PickInline(usize, Option<usize>),
 }
 
 /// A list of shows to pick from: the ambiguous one, or search results for "Other show…".
@@ -241,12 +251,8 @@ struct RenameWindow {
     last_renamed: usize,
     /// "Renamed 124 files." / "124 files have their names back."
     notice: Option<String>,
-    /// How many shows there were to pick when going through them started ("2 / 6")
-    walk_total: usize,
     /// Planning: folders done, of all, the show now
     progress: Option<(usize, usize, String)>,
-    /// Going through the shows to pick, one after another ("Pick…" in the bar above the table)
-    walking: bool,
     config: Config,
     config_path: PathBuf,
     plans: Vec<GroupPlan>,
@@ -562,41 +568,6 @@ impl RenameWindow {
         (renames, fine)
     }
 
-    /// The next show to pick, while going through them.
-    fn next_ambiguous(&mut self) {
-        match self.pending.first() {
-            Some(a) => {
-                let g = a.group;
-                self.open_pick(g);
-            }
-            None => self.walking = false,
-        }
-    }
-
-    /// "Which show is …": the candidates of one section.
-    fn open_pick(&mut self, g: usize) {
-        if self.picker.is_some() {
-            return;
-        }
-        if let Some(a) = self.pending.iter().find(|a| a.group == g) {
-            self.picker = Some(ShowPicker {
-                group: a.group,
-                title: if self.walking && self.walk_total > 1 {
-                    let n = self.walk_total;
-                    let k = (n + 1).saturating_sub(self.pending.len()).max(1);
-                    format!("{} „{}“ ({k}/{n})", tr("Který seriál je", "Which show is"), a.hint.name)
-                } else {
-                    format!("{} „{}“", tr("Který seriál je", "Which show is"), a.hint.name)
-                },
-                query: a.hint.name.clone(),
-                selected: None,
-                shows: a.candidates.clone(),
-                searching: false,
-                other: false,
-            });
-        }
-    }
-
     fn picker_view(&self, p: &ShowPicker, context: &ViewContext<Self>) -> ContentDialog {
         let count = p.shows.len();
         let items = p.shows.iter().enumerate().map(|(i, s)| {
@@ -715,9 +686,7 @@ impl Component for RenameWindow {
             ignored: Vec::new(),
             refresh: false,
             open: HashMap::new(),
-            walking: false,
             progress: None,
-            walk_total: 0,
             history: episodist::history::default_path(),
             last_renamed: 0,
             notice: None,
@@ -760,9 +729,6 @@ impl Component for RenameWindow {
                         self.unchecked.clear();
                         self.plans = planned.plans;
                         self.pending = planned.ambiguous;
-                        if self.walking {
-                            self.next_ambiguous();
-                        }
                     }
                     Some(Err(e)) => self.error = Some(e),
                     None => {}
@@ -793,12 +759,15 @@ impl Component for RenameWindow {
                 let open = self.is_open(g);
                 self.open.insert(g, !open);
             }
-            Msg::PickGroup(g) => self.open_pick(g),
-            Msg::PickAll => {
-                self.walking = true;
-                self.walk_total = self.pending.len();
-                self.next_ambiguous();
+            Msg::PickInline(g, Some(i)) => {
+                let show = self.pending.iter().find(|a| a.group == g).and_then(|a| a.candidates.get(i).cloned());
+                if let (Some(show), Some(engine)) = (show, &self.engine) {
+                    let name = engine.groups[g].hint.name.clone();
+                    self.chosen.insert(norm(&name), show);
+                    self.replan(context);
+                }
             }
+            Msg::PickInline(_, None) => {}
             Msg::Refresh => {
                 if !self.loading {
                     self.unchecked = self.unchecked_now();
@@ -876,11 +845,7 @@ impl Component for RenameWindow {
                     {
                         let name = engine.groups[p.group].hint.name.clone();
                         self.chosen.insert(norm(&name), show);
-                        // the next one opens when the new plan is there
                         self.replan(context);
-                    } else {
-                        // cancelled: stop going through them
-                        self.walking = false;
                     }
                 }
             }
@@ -986,7 +951,10 @@ impl Component for RenameWindow {
             header_parts.push(
                 Button::new()
                     .grid_column(2)
-                    .content(FontIcon::new().glyph("\u{E7A7}").font_size(16.0))
+                    .content(StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
+                        FontIcon::new().glyph("\u{E7A7}").font_size(14.0),
+                        TextBlock::new().text(tr("Vrátit přejmenování", "Undo renaming")),
+                    )))
                     .is_enabled(!self.loading)
                     .on_click(context.callback(|()| Msg::Undo))
                     .tooltip(format!(
@@ -1226,11 +1194,7 @@ impl Component for RenameWindow {
                 // "Nocturne (2026, Apple TV) · Season 1", the whole folder in the tooltip
                 let folder = file_name(&plan.dir);
                 let name = plan.show.as_ref().map_or_else(|| plan.hint.name.clone(), |s| s.label());
-                let title = if norm(&folder) == norm(&plan.hint.name) || plan.show.is_none() && folder == name {
-                    name
-                } else {
-                    format!("{name} · {folder}")
-                };
+                let subfolder = (norm(&folder) != norm(&plan.hint.name) && folder != name).then_some(folder);
                 // what is in it, quietly: "3 to rename · 8 fine"
                 let mut counts = Vec::new();
                 if renames > 0 {
@@ -1248,18 +1212,25 @@ impl Component for RenameWindow {
                         .column_spacing(12.0)
                         .margin(Thickness::new(0.0, 6.0, 0.0, 0.0))
                         .children((
-                            TextBlock::new()
-                                .text(title)
-                                .font_weight(FontWeight::SEMI_BOLD)
-                                .text_trimming(TextTrimming::CharacterEllipsis)
-                                .vertical_alignment(VerticalAlignment::Center)
+                            StackPanel::new()
+                                .orientation(Orientation::Horizontal)
+                                .spacing(8.0)
+                                .children(
+                                    std::iter::once(
+                                        TextBlock::new()
+                                            .text(name)
+                                            .font_weight(FontWeight::SEMI_BOLD)
+                                            .text_trimming(TextTrimming::CharacterEllipsis)
+                                            .vertical_alignment(VerticalAlignment::Center)
+                                            .into(),
+                                    )
+                                    .chain(subfolder.map(|f| {
+                                        TextBlock::new().text(f).opacity(0.7).vertical_alignment(VerticalAlignment::Center).into()
+                                    }))
+                                    .collect::<Vec<View>>(),
+                                )
                                 .tooltip(plan.dir.display().to_string()),
-                            TextBlock::new()
-                                .grid_column(1)
-                                .text(counts.join(" · "))
-                                .font_size(12.0)
-                                .opacity(0.7)
-                                .vertical_alignment(VerticalAlignment::Center),
+                            quiet(counts, 12.0).grid_column(1).vertical_alignment(VerticalAlignment::Center),
                             HyperlinkButton::new()
                                 .grid_column(2)
                                 .content(tr("Změnit…", "Change…"))
@@ -1397,7 +1368,8 @@ impl Component for RenameWindow {
             }
         }
         // Shows that could not be told apart: their own list above the table (they have nothing
-        // to show in its columns yet). Picked, a show moves down into the table.
+        // to show in its columns yet), the candidates right there to pick from. Picked, a show
+        // moves down into the table.
         let pick_bar: View = if self.pending.is_empty() {
             Border::new().into()
         } else {
@@ -1412,30 +1384,15 @@ impl Component for RenameWindow {
                 .border_brush(ThemeBrush::CardStroke)
                 .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
                 .corner_radius(CornerRadius::new(6.0, 6.0, 0.0, 0.0))
-                .padding(Thickness::new(10.0, 6.0, 8.0, 6.0))
-                .content(
-                Grid::new()
-                    .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
-                    .column_spacing(10.0)
-                    .children((
-                        FontIcon::new()
-                            .glyph("\u{E946}")
-                            .font_size(16.0)
-                            .foreground(ThemeBrush::AccentText)
-                            .vertical_alignment(VerticalAlignment::Center),
-                        TextBlock::new()
-                            .grid_column(1)
-                            .text(text)
-                            .text_wrapping(TextWrapping::Wrap)
-                            .vertical_alignment(VerticalAlignment::Center),
-                        Button::new()
-                            .grid_column(2)
-                            .content(if n == 1 { tr("Vybrat…", "Pick…") } else { tr("Vybrat postupně…", "Pick one by one…") })
-                            .style(ButtonStyle::Accent)
-                            .is_enabled(!self.loading)
-                            .on_click(context.callback(|()| Msg::PickAll)),
-                    )),
-                );
+                .padding(Thickness::new(10.0, 8.0, 8.0, 8.0))
+                .content(StackPanel::new().orientation(Orientation::Horizontal).spacing(10.0).children((
+                    FontIcon::new()
+                        .glyph("\u{E946}")
+                        .font_size(16.0)
+                        .foreground(ThemeBrush::AccentText)
+                        .vertical_alignment(VerticalAlignment::Center),
+                    TextBlock::new().text(text).vertical_alignment(VerticalAlignment::Center),
+                )));
             let mut rows: Vec<View> = Vec::new();
             let mut pending: Vec<&Ambiguous> = self.pending.iter().collect();
             pending.sort_by_key(|a| a.hint.name.to_lowercase());
@@ -1446,27 +1403,38 @@ impl Component for RenameWindow {
                     Border::new()
                         .border_brush(ThemeBrush::CardStroke)
                         .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
-                        .padding(Thickness::new(10.0, 0.0, 6.0, 0.0))
-                        .content(Grid::new()
-                        .columns([GridLength::Auto.max(520.0), GridLength::Auto, GridLength::STAR])
-                        .column_spacing(12.0)
-                        .children((
-                            TextBlock::new()
-                                .text(format!("„{}“ · {}", a.hint.name, options(a.candidates.len())))
-                                .text_trimming(TextTrimming::CharacterEllipsis)
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .tooltip(dir),
-                            HyperlinkButton::new()
-                                .grid_column(1)
-                                .content(tr("Vybrat…", "Pick…"))
-                                .is_enabled(!self.loading)
-                                .on_click(context.callback(move |()| Msg::PickGroup(g))),
-                        )))
+                        .padding(Thickness::new(10.0, 4.0, 6.0, 4.0))
+                        .content(
+                            Grid::new()
+                                .columns([GridLength::Pixel(220.0), GridLength::STAR, GridLength::Auto])
+                                .column_spacing(12.0)
+                                .children((
+                                    TextBlock::new()
+                                        .text(a.hint.name.clone())
+                                        .font_weight(FontWeight::SEMI_BOLD)
+                                        .text_trimming(TextTrimming::CharacterEllipsis)
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .tooltip(dir),
+                                    ComboBox::new()
+                                        .grid_column(1)
+                                        .placeholder_text(tr("Vyber seriál…", "Pick the show…"))
+                                        .items_source(a.candidates.iter().map(|s| s.label()).collect::<Vec<_>>())
+                                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                                        .is_enabled(!self.loading)
+                                        .on_selection_changed(context.callback(move |i: Option<usize>| Msg::PickInline(g, i))),
+                                    // none of them: search TVmaze
+                                    HyperlinkButton::new()
+                                        .grid_column(2)
+                                        .content(tr("Jiný…", "Other…"))
+                                        .is_enabled(!self.loading)
+                                        .on_click(context.callback(move |()| Msg::OtherOpen(g))),
+                                )),
+                        )
                         .into(),
                 );
             }
             StackPanel::new()
-                .children((message, ScrollViewer::new().max_height(170.0).content(StackPanel::new().children(rows))))
+                .children((message, ScrollViewer::new().max_height(200.0).content(StackPanel::new().children(rows))))
                 .into()
         };
         let table = Grid::new()
@@ -1505,11 +1473,13 @@ impl Component for RenameWindow {
 
         // Bottom: language codes, summary, buttons
         let (rename, ok, skipped) = self.counts();
-        let summary = format!(
-            "{rename} {} · {ok} {} · {skipped} {}",
-            tr("k přejmenování", "to rename"),
-            tr("už v pořádku", "already fine"),
-            tr("vynecháno", "left out"),
+        let summary = quiet(
+            vec![
+                format!("{rename} {}", tr("k přejmenování", "to rename")),
+                format!("{ok} {}", tr("už v pořádku", "already fine")),
+                format!("{skipped} {}", tr("vynecháno", "left out")),
+            ],
+            12.0,
         );
         let language = if self.has_language_codes() {
             Some(
@@ -1526,7 +1496,7 @@ impl Component for RenameWindow {
         if let Some(l) = language {
             left_parts.push(l.into());
         }
-        left_parts.push(TextBlock::new().text(summary).font_size(12.0).into());
+        left_parts.push(summary.into());
         let left = StackPanel::new().vertical_alignment(VerticalAlignment::Center).children(left_parts);
         let footer = Grid::new()
             .grid_row(4)
