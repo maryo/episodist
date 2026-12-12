@@ -1018,27 +1018,35 @@ impl Component for RenameWindow {
         };
         // With more shows, each section of the table has its own "Change…" instead.
         let single_change = self.plans.len() <= 1 && self.changing == Some(0);
+        let title = TextBlock::new()
+            .text(heading)
+            .font_size(20.0)
+            .font_weight(FontWeight::SEMI_BOLD)
+            .text_trimming(TextTrimming::CharacterEllipsis)
+            .vertical_alignment(VerticalAlignment::Center);
         let mut header_parts: Vec<View> = vec![if single_change {
             self.change_row(0, context).vertical_alignment(VerticalAlignment::Center).into()
-        } else {
-            TextBlock::new()
-                .text(heading)
-                .font_size(20.0)
-                .font_weight(FontWeight::SEMI_BOLD)
-                .text_trimming(TextTrimming::CharacterEllipsis)
+        } else if self.plans.len() == 1 {
+            // one show: ✎ right after its name (as on the shows' lines), to pick another one
+            Grid::new()
+                .columns([GridLength::Auto.max(520.0), GridLength::Auto, GridLength::STAR])
+                .column_spacing(4.0)
                 .vertical_alignment(VerticalAlignment::Center)
+                .children((
+                    title,
+                    Button::new()
+                        .grid_column(1)
+                        .style(ButtonStyle::Subtle)
+                        .padding(Thickness::new(6.0, 4.0, 6.0, 4.0))
+                        .content(FontIcon::new().glyph("\u{E70F}").font_size(14.0).opacity(0.7))
+                        .is_enabled(!self.loading && self.engine.is_some())
+                        .on_click(context.callback(|()| Msg::OtherOpen(0)))
+                        .tooltip(tr("Jiný seriál…", "Other show…")),
+                ))
                 .into()
+        } else {
+            title.into()
         }];
-        if self.plans.len() == 1 && !single_change {
-            header_parts.push(
-                Button::new()
-                    .grid_column(1)
-                    .content(tr("Jiný seriál…", "Other show…"))
-                    .is_enabled(!self.loading && self.engine.is_some())
-                    .on_click(context.callback(|()| Msg::OtherOpen(0)))
-                    .into(),
-            );
-        }
         // Undo the last renaming (kept between runs).
         if self.last_renamed > 0 {
             header_parts.push(
