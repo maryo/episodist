@@ -14,15 +14,11 @@ use windows_reactor::*;
 
 // ------------------------------------------------------------------ language
 
-/// The system's dialog to pick folders (several at once); none when cancelled.
-fn pick_folders(title: &str) -> Vec<PathBuf> {
+/// This thread's visible window: ours.
+fn own_window() -> windows::Win32::Foundation::HWND {
     use windows::Win32::Foundation::{HWND, LPARAM};
-    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
     use windows::Win32::System::Threading::GetCurrentThreadId;
-    use windows::Win32::UI::Shell::{FOS_ALLOWMULTISELECT, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
     use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, IsWindowVisible};
-    use windows::core::HSTRING;
-    // our window (this thread's visible one), so the dialog sits over it
     unsafe extern "system" fn first_visible(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         if unsafe { IsWindowVisible(hwnd) }.as_bool() {
             unsafe { *(found.0 as *mut HWND) = hwnd };
@@ -34,6 +30,44 @@ fn pick_folders(title: &str) -> Vec<PathBuf> {
     unsafe {
         let _ = EnumThreadWindows(GetCurrentThreadId(), Some(first_visible), LPARAM(&mut owner as *mut HWND as isize));
     }
+    owner
+}
+
+/// The smallest window (outer size, at 100 %) where everything still fits.
+const MIN_WINDOW: (i32, i32) = (580, 440);
+
+/// Windows asks the window how small it may get; the answer is `MIN_WINDOW` (scaled for the
+/// display). WinUI's own minimum is not applied when the window is dragged smaller.
+fn keep_minimum_size() {
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{MINMAXINFO, WM_GETMINMAXINFO};
+    unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _: usize, _: usize) -> LRESULT {
+        let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+        if msg == WM_GETMINMAXINFO {
+            let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as i32;
+            let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+            info.ptMinTrackSize.x = MIN_WINDOW.0 * dpi / 96;
+            info.ptMinTrackSize.y = MIN_WINDOW.1 * dpi / 96;
+        }
+        result
+    }
+    let hwnd = own_window();
+    if !hwnd.is_invalid() {
+        unsafe {
+            let _ = SetWindowSubclass(hwnd, Some(proc), 1, 0);
+        }
+    }
+}
+
+/// The system's dialog to pick folders (several at once); none when cancelled.
+fn pick_folders(title: &str) -> Vec<PathBuf> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
+    use windows::Win32::UI::Shell::{FOS_ALLOWMULTISELECT, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
+    use windows::core::HSTRING;
+    // over our window
+    let owner = own_window();
     let run = || -> windows::core::Result<Vec<PathBuf>> {
         unsafe {
             let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
@@ -329,6 +363,8 @@ struct RenameWindow {
     hovered: Option<usize>,
     /// The window's width: narrow, the buttons show only their icons
     width: f64,
+    /// The window keeps a smallest size (set up once it exists)
+    minimum_set: bool,
     /// Shows with several seasons folded by hand
     show_open: HashMap<String, bool>,
     pending: Vec<Ambiguous>,
@@ -767,6 +803,7 @@ impl Component for RenameWindow {
             changing: None,
             hovered: None,
             width: 780.0,
+            minimum_set: false,
             show_open: HashMap::new(),
             pending: Vec::new(),
             custom: None,
@@ -830,7 +867,13 @@ impl Component for RenameWindow {
                 self.open.clear();
                 self.show_open.clear();
             }
-            Msg::Width(w) => self.width = w,
+            Msg::Width(w) => {
+                if !self.minimum_set {
+                    self.minimum_set = true;
+                    keep_minimum_size();
+                }
+                self.width = w;
+            }
             Msg::Browse => {
                 let picked = pick_folders(tr("Vyber složky se seriály", "Pick folders with shows"));
                 let mut added = false;
