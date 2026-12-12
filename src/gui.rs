@@ -1065,7 +1065,7 @@ impl Component for RenameWindow {
                 .grid_column(4)
                 .content(StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
                     FontIcon::new().glyph("\u{E72C}").font_size(14.0),
-                    TextBlock::new().text(tr("Načíst znovu", "Reload")),
+                    TextBlock::new().text(tr("Načíst z TVmaze", "Reload from TVmaze")),
                 )))
                 .is_enabled(!self.loading && self.engine.is_some())
                 .on_click(context.callback(|()| Msg::Refresh))
@@ -1093,7 +1093,7 @@ impl Component for RenameWindow {
                 Button::new()
                     .grid_column(5)
                     .content(StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
-                        FontIcon::new().glyph("\u{E894}").font_size(12.0),
+                        FontIcon::new().glyph("\u{E894}").font_size(14.0),
                         TextBlock::new().text(tr("Vyprázdnit", "Empty")),
                     )))
                     .is_enabled(!self.loading)
