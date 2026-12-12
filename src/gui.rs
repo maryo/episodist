@@ -496,7 +496,8 @@ impl RenameWindow {
     fn all_checked(&self, groups: Option<&[usize]>) -> Option<bool> {
         let mut states = Vec::new();
         let plans = self.plans.iter().enumerate().filter(|(g, _)| groups.is_none_or(|x| x.contains(g)));
-        for item in plans.flat_map(|(_, p)| &p.items) {
+        // "all" leaves out the episodes that have no title yet: those are checked one by one
+        for item in plans.flat_map(|(_, p)| &p.items).filter(|i| !i.waiting) {
             if let Action::Rename(dst) = &item.action {
                 if *dst != item.src {
                     states.push(item.checked);
@@ -914,7 +915,7 @@ impl Component for RenameWindow {
             Msg::CheckAll(groups, on) => {
                 // A click on a partly checked box: WinUI reports "checked" — select everything.
                 let plans = self.plans.iter_mut().enumerate().filter(|(g, _)| groups.as_ref().is_none_or(|x| x.contains(g)));
-                for item in plans.flat_map(|(_, p)| &mut p.items) {
+                for item in plans.flat_map(|(_, p)| &mut p.items).filter(|i| !i.waiting) {
                     if matches!(item.action, Action::Rename(_)) {
                         item.checked = on;
                         for c in &mut item.companions {
@@ -1237,7 +1238,13 @@ impl Component for RenameWindow {
         let sections = self.plans.len() > 1;
         for g in 0..self.plans.len() {
             let plan = &self.plans[g];
-            let indent = if fold_width > 16.0 && per_show.get(&show_key(plan)).is_some_and(|v| v.len() > 1) { 16.0 } else { 0.0 };
+            // the files sit a step right of their show's line, one more under a season
+            let nested_here = fold_width > 16.0 && per_show.get(&show_key(plan)).is_some_and(|v| v.len() > 1);
+            let indent = match (sections, nested_here) {
+                (false, _) => 0.0,
+                (true, false) => 16.0,
+                (true, true) => 32.0,
+            };
             // the shows still to be picked are in their own list above the table
             if self.is_pending(g) {
                 continue;

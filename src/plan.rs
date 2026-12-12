@@ -64,6 +64,8 @@ pub struct Item {
     pub note: Option<String>,
     /// The episode the file was matched to (for previews of other formats)
     pub episode: Option<EpisodeInfo>,
+    /// The episode has no real title yet: checked only one by one, not with "all"
+    pub waiting: bool,
 }
 
 /// A subtitle file named like the video ("X.mkv" + "X.cs.srt"), renamed together with it.
@@ -417,6 +419,7 @@ fn plan_file(src: &Path, kind: MediaKind, ctx: &FileCtx, opts: &Options, taken: 
         checked: false,
         note: None,
         episode: None,
+        waiting: false,
     };
     let mut pending = None;
     let dir = src.parent().unwrap_or(Path::new("."));
@@ -549,14 +552,16 @@ fn plan_file(src: &Path, kind: MediaKind, ctx: &FileCtx, opts: &Options, taken: 
             checked: false,
             note: None,
             episode: Some(info),
+            waiting: false,
         };
     }
     let checked = pending.is_none() || opts.allow_placeholder;
     for c in &mut companions {
         c.checked = checked;
     }
+    let waiting = pending.is_some();
     let note = pending.or(paired_note);
-    Item { src: src.to_path_buf(), action: Action::Rename(dst), companions, checked, note, episode: Some(info) }
+    Item { src: src.to_path_buf(), action: Action::Rename(dst), companions, checked, note, episode: Some(info), waiting }
 }
 
 /// `title` appears in the (normalized) file name as whole words.
