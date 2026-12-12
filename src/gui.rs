@@ -828,26 +828,44 @@ impl RenameWindow {
             "Placeholders: {show} {year} {season} {episode} {title} {airdate}\n\
              Padded numbers: {episode:2} = 05. An empty value takes the separator in front of it along.",
         );
-        Grid::new().columns([GridLength::STAR, GridLength::Auto, GridLength::Auto]).column_spacing(8.0).children((
+        // the label above, the box with ✓ (use) and ✕ (back to the list) inside at its right end
+        let small = |glyph: &'static str| FontIcon::new().glyph(glyph).font_size(12.0);
+        StackPanel::new()
+            .spacing(8.0)
+            .children((
+                TextBlock::new().text(label).text_trimming(TextTrimming::CharacterEllipsis),
+                Grid::new().children((
                     TextBox::new()
-                        .header(label)
                         .text(text)
+                        .padding(Thickness::new(10.0, 5.0, 64.0, 6.0))
                         .on_text_changed(context.callback(|t: std::rc::Rc<str>| Msg::CustomText(t.to_string())))
-                        .tooltip(help),
-                    Button::new()
-                        .grid_column(1)
-                        .vertical_alignment(VerticalAlignment::Bottom)
-                        .style(ButtonStyle::Accent)
-                        .content(tr("Použít", "Use"))
-                        .is_enabled(valid.is_ok())
-                        .on_click(context.callback(|()| Msg::CustomDone(true))),
-                    Button::new()
-                        .grid_column(2)
-                        .vertical_alignment(VerticalAlignment::Bottom)
-                        .content(FontIcon::new().glyph("\u{E711}").font_size(12.0))
-                        .on_click(context.callback(|()| Msg::CustomDone(false)))
-                        .tooltip(tr("Zpět na výběr", "Back to the list")),
-                ))
+                        .tooltip(help.lines().map(|l| wrap(l, 44)).collect::<Vec<_>>().join("\n")),
+                    StackPanel::new()
+                        .orientation(Orientation::Horizontal)
+                        .horizontal_alignment(HorizontalAlignment::Right)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .margin(Thickness::new(0.0, 0.0, 4.0, 0.0))
+                        .children((
+                            Button::new()
+                                .style(ButtonStyle::Subtle)
+                                .width(28.0)
+                                .height(24.0)
+                                .padding(Thickness::uniform(0.0))
+                                .content(small("\u{E73E}").foreground(ThemeBrush::AccentText))
+                                .is_enabled(valid.is_ok())
+                                .on_click(context.callback(|()| Msg::CustomDone(true)))
+                                .tooltip(tr("Použít", "Use")),
+                            Button::new()
+                                .style(ButtonStyle::Subtle)
+                                .width(28.0)
+                                .height(24.0)
+                                .padding(Thickness::uniform(0.0))
+                                .content(small("\u{E711}"))
+                                .on_click(context.callback(|()| Msg::CustomDone(false)))
+                                .tooltip(tr("Zpět na výběr", "Back to the list")),
+                        )),
+                )),
+            ))
             .into()
     }
 }
