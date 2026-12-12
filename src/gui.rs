@@ -1112,10 +1112,8 @@ impl Component for RenameWindow {
             // Empty the window, to start again with other folders.
             header_parts.push(tool(5, "\u{E894}", tr("Vyprázdnit", "Empty"), None, !self.loading, || Msg::Clear));
         }
-        let header = Grid::new()
-            .columns([GridLength::Auto, GridLength::Auto, GridLength::Auto, GridLength::Auto, GridLength::Auto, GridLength::Auto])
-            .column_spacing(8.0)
-            .children(header_parts);
+        // side by side, 8 px apart (only the buttons there are)
+        let header = StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children(header_parts);
 
         // Format
         let mut format_items: Vec<String> = self.formats.iter().map(|t| self.example(t)).collect();
@@ -1124,15 +1122,20 @@ impl Component for RenameWindow {
             .header(tr("Formát názvu", "Name format"))
             .items_source(format_items)
             .selected_index(self.formats.iter().position(|t| *t == self.template))
+            // as wide as there is room for, up to a limit (no need for more in a wide window)
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .is_enabled(!self.loading)
             .on_selection_changed(context.callback(Msg::Format));
         // the format on the left, the buttons on its right, in one line
         let format = Grid::new()
             .grid_row(1)
-            .columns([GridLength::STAR, GridLength::Auto])
-            .column_spacing(16.0)
-            .children((format, header.grid_column(1).vertical_alignment(VerticalAlignment::Bottom)));
+            // the box takes the room up to 420 px, what is left stays empty before the buttons
+            .columns([GridLength::STAR.max(420.0), GridLength::Star(0.001), GridLength::Auto])
+            .children((
+                format,
+                // the same gap as between the buttons
+                header.grid_column(2).margin(Thickness::new(8.0, 0.0, 0.0, 0.0)).vertical_alignment(VerticalAlignment::Bottom),
+            ));
 
         // [x] | current name | (i) | new name
         // How wide each name column would like to be (about 7.8 px a character of 14 px text).
