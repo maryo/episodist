@@ -62,7 +62,7 @@ fn keep_minimum_size() {
 }
 
 /// The system's dialog to pick folders (several at once); none when cancelled.
-fn pick_folders(title: &str) -> Vec<PathBuf> {
+fn pick_folders(title: &str, start: Option<&Path>) -> Vec<PathBuf> {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
     use windows::Win32::UI::Shell::{FOS_ALLOWMULTISELECT, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
     use windows::core::HSTRING;
@@ -74,6 +74,13 @@ fn pick_folders(title: &str) -> Vec<PathBuf> {
             dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_ALLOWMULTISELECT)?;
             dialog.SetTitle(&HSTRING::from(title))?;
             dialog.SetOkButtonLabel(&HSTRING::from(tr("Přidat", "Add")))?;
+            // open where the last folder added is (its parent: the shows next to it)
+            if let Some(start) = start {
+                use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName};
+                if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(start.as_os_str()), None) {
+                    let _ = dialog.SetFolder(&item);
+                }
+            }
             // cancelled: an error, and nothing picked
             if dialog.Show(Some(owner)).is_err() {
                 return Ok(Vec::new());
@@ -956,7 +963,8 @@ impl Component for RenameWindow {
                 self.width = w;
             }
             Msg::Browse => {
-                let picked = pick_folders(tr("Vyber složky se seriály", "Pick folders with shows"));
+                let start = self.paths.last().and_then(|p| if p.is_dir() { p.parent() } else { p.parent().and_then(Path::parent) });
+                let picked = pick_folders(tr("Vyber složky se seriály", "Pick folders with shows"), start);
                 let mut added = false;
                 for path in picked {
                     if !self.paths.contains(&path) {
