@@ -142,8 +142,10 @@ fn list_dir(dir: &Path) -> Result<Vec<PathBuf>> {
 fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<()> {
     for p in list_dir(dir)? {
         if p.is_dir() {
+            // a folder inside that cannot be read (no access, a system link) is left out;
+            // only the folder given has to be readable
             if depth < MAX_DEPTH {
-                walk(&p, depth + 1, out)?;
+                let _ = walk(&p, depth + 1, out);
             }
         } else if media_kind(&p).is_some() && !is_sample(&p) {
             out.push(p);
