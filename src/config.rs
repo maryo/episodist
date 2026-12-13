@@ -20,6 +20,7 @@ pub struct Config {
     pub naming: Naming,
     pub folders: Folders,
     pub library: Library,
+    pub timing: Timing,
     /// Shows chosen by hand when the name was ambiguous, keyed by the normalized show name.
     pub shows: BTreeMap<String, ShowRef>,
     pub advanced: Advanced,
@@ -33,6 +34,7 @@ impl Default for Config {
             naming: Naming::default(),
             folders: Folders::default(),
             library: Library::default(),
+            timing: Timing::default(),
             shows: BTreeMap::new(),
             advanced: Advanced::default(),
         }
@@ -81,6 +83,22 @@ pub struct Library {
     pub structure: String,
     /// Move files into these folders (from Downloads, or from a wrong folder)
     pub move_files: bool,
+}
+
+/// Subtitle timing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Timing {
+    /// Check the subtitles' timing against the video and fix it (the window's checkbox)
+    pub check: bool,
+    /// A line off by at most this many milliseconds counts as fitting
+    pub tolerance_ms: i64,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Timing { check: false, tolerance_ms: 150 }
+    }
 }
 
 pub const DEFAULT_STRUCTURE: &str = "{show}\\Season {season}";

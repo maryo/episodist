@@ -438,7 +438,7 @@ fn rename(req: Request, rules: &Rules, config: &mut Config, config_path: &Path) 
         println!("Copies of files already there put in the Recycle Bin: {}", out.trashed);
     }
     if let Some(history) = episodist::history::default_path()
-        && let Err(e) = episodist::history::record(&history, out.moved, out.in_bin)
+        && let Err(e) = episodist::history::record(&history, out.moved, out.in_bin, vec![])
     {
         eprintln!("warning: cannot keep the names for undo: {e:#}");
     }
@@ -498,7 +498,7 @@ fn print_plan(plan: &GroupPlan, hint_source: &str) {
                     println!("    ({note})");
                 }
                 print_clash(&item.clash);
-                for c in &item.companions {
+                for c in item.companions.iter().filter(|c| c.from != c.to) {
                     let (from, to) = (&c.from, &c.to);
                     println!("    {}\n      → {}", file_name(from), shown(from, to));
                     print_clash(&c.clash);
@@ -514,6 +514,7 @@ fn print_plan(plan: &GroupPlan, hint_source: &str) {
 fn sync(paths: &[PathBuf], tolerance: i64, yes: bool, video: Option<&Path>, reference: Option<&Path>) -> Result<ExitCode> {
     use episodist::sync::{Fit, Subtitles, align, reference_from_mkv};
     let mut failed = false;
+    let mut retimed = Vec::new();
     // a video is read once for all its subtitles
     let mut read_videos: std::collections::HashMap<PathBuf, episodist::sync::Reference> = Default::default();
     for sub in paths {
@@ -563,20 +564,26 @@ fn sync(paths: &[PathBuf], tolerance: i64, yes: bool, video: Option<&Path>, refe
                 let speed = speed.map(|s| format!(", frame rate × {s:.4}")).unwrap_or_default();
                 println!("  ⏱ off by {:+.2} s, {parts} part(s){speed} ({label}; {overlap}; {took})", *shift as f64 / 1000.0);
                 if yes {
-                    let fixed = result.fixed(&subs);
-                    let tmp = sub.with_extension("episodist-sync.tmp");
-                    std::fs::write(&tmp, fixed)?;
-                    let ops = [episodist::fsops::Op::Move { from: tmp.clone(), to: sub.clone(), replace: true }];
-                    match episodist::fsops::perform(&ops, 0).results.remove(0) {
-                        Ok(()) => println!("    fixed (the old file is in the Recycle Bin)"),
+                    match episodist::sync::replace_with(sub, &result.fixed(&subs), 0) {
+                        Ok(bin) => {
+                            println!("    fixed (the old file is in the Recycle Bin)");
+                            retimed.push((std::path::absolute(sub).unwrap_or(sub.clone()), bin));
+                        }
                         Err(e) => {
-                            let _ = std::fs::remove_file(&tmp);
                             println!("    ! {e}");
                             failed = true;
                         }
                     }
                 }
             }
+        }
+    }
+    if !retimed.is_empty() {
+        println!("To undo: episodist undo");
+        if let Some(history) = episodist::history::default_path()
+            && let Err(e) = episodist::history::record(&history, vec![], vec![], retimed)
+        {
+            eprintln!("warning: cannot keep the old timing for undo: {e:#}");
         }
     }
     Ok(if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS })

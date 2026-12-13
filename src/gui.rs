@@ -447,6 +447,73 @@ fn plan_all(engine: &Engine, s: &Settings, progress: &dyn Fn(usize, usize, &str)
 /// Values that cross from the background thread to the UI thread.
 type Slot<T> = Arc<Mutex<Option<T>>>;
 
+/// How a subtitle file's timing fits its video.
+#[derive(Clone)]
+enum Timing {
+    Checking,
+    Fine,
+    /// To be fixed: what is wrong ("+1,2 s"), the fixed file
+    Off { note: String, fixed: Arc<Vec<u8>> },
+    /// Fixed, but not to be trusted: left unchecked
+    Unsure { note: String, fixed: Arc<Vec<u8>> },
+    /// Cannot be checked (why)
+    Missing(String),
+}
+
+/// The videos' own subtitles once read (reading a video takes a while), by size and time.
+type References = Arc<Mutex<HashMap<(u64, Option<std::time::SystemTime>), Option<episodist::sync::Reference>>>>;
+
+/// Checks `subs` (subtitle, its video) against the videos; tells the window each result.
+fn check_timing(subs: Vec<(PathBuf, PathBuf)>, tolerance: i64, references: &References, tell: &dyn Fn(PathBuf, Timing)) {
+    use episodist::sync::{Fit, Subtitles, align, reference_from_mkv};
+    let seconds = |ms: i64| {
+        let s = format!("{:+.1} s", ms as f64 / 1000.0);
+        if czech() { s.replace('.', ",") } else { s }
+    };
+    for (sub, video) in subs {
+        let key = std::fs::metadata(&video).map(|m| (m.len(), m.modified().ok())).unwrap_or((0, None));
+        let known = references.lock().unwrap().get(&key).cloned();
+        let reference = match known {
+            Some(r) => r,
+            None => {
+                let r = reference_from_mkv(&video).ok().flatten();
+                references.lock().unwrap().insert(key, r.clone());
+                r
+            }
+        };
+        let Some(reference) = reference else {
+            tell(sub, Timing::Missing(tr("Video nemá vlastní titulky, se kterými by šlo časování porovnat.", "The video has no subtitles of its own to compare the timing with.").into()));
+            continue;
+        };
+        let subs = match Subtitles::read(&sub) {
+            Ok(s) => s,
+            Err(e) => {
+                tell(sub, Timing::Missing(format!("{}: {e}", tr("Časování nejde ověřit", "The timing cannot be checked"))));
+                continue;
+            }
+        };
+        let result = align(&subs, &reference, tolerance);
+        let timing = match &result.fit {
+            Fit::Fine => Timing::Fine,
+            Fit::Off { shift, parts, speed } => {
+                let mut note = format!("{} {}", tr("Posun", "Shift"), seconds(*shift));
+                if *parts > 1 {
+                    note += &format!(", {parts} {}", tr("úseky s vlastním posunem", "parts with their own shift"));
+                }
+                if let Some(k) = speed {
+                    note += &format!(", {} × {k:.3}", tr("jiná snímková frekvence", "another frame rate"));
+                }
+                Timing::Off { note, fixed: Arc::new(result.fixed(&subs)) }
+            }
+            Fit::Unsure => Timing::Unsure {
+                note: tr("Nejisté: titulky na video moc nesedí ani po srovnání (jiná verze, jiný díl?).", "Not sure: the subtitles hardly fit the video even when aligned (another version, another episode?).").into(),
+                fixed: Arc::new(result.fixed(&subs)),
+            },
+        };
+        tell(sub, timing);
+    }
+}
+
 fn take<T>(slot: &Slot<T>) -> Option<T> {
     slot.lock().unwrap().take()
 }
@@ -486,8 +553,13 @@ enum Msg {
     // no library any more (files stay where they are)
     LibraryClear,
     Structure(Option<usize>),
-    // renamed and moved (the system shows its dialog when it takes a while): what was done
-    Renamed(Slot<Outcome>),
+    // renamed and moved (the system shows its dialog when it takes a while): what was done, the
+    // subtitles with fixed timing (file, old one in the Recycle Bin) and their problems
+    Renamed(Slot<(Outcome, Vec<(PathBuf, PathBuf)>)>),
+    // check the subtitles' timing (remembered); one result; the tolerance in ms (Settings)
+    TimingCheck(bool),
+    Timed(Slot<(PathBuf, Timing)>),
+    Tolerance(f64),
     // undone: how many, the problems (or why not at all)
     Undone(Slot<Result<(usize, Vec<String>), String>>),
     // a different file has the new name: keep both (0) or replace it (1); remembered
@@ -587,6 +659,11 @@ struct RenameWindow {
     pending: Vec<Ambiguous>,
     custom: Option<String>,
     task: Option<ComponentTask>,
+    /// Subtitles' timing, by file, and the tolerance it was checked with
+    timing: HashMap<PathBuf, Timing>,
+    checked_with: i64,
+    timing_task: Option<ComponentTask>,
+    references: References,
 }
 
 impl RenameWindow {
@@ -811,10 +888,76 @@ impl RenameWindow {
                 .filter(|c| c.checked && c.from != c.to)
                 .count();
         let ok = items().filter(|i| matches!(i.action, Action::Unchanged)).count();
+        // subtitles named right whose timing gets fixed
+        let rename = rename
+            + self.retimes().iter().filter(|(to, _)| items().flat_map(|i| &i.companions).any(|c| c.to == *to && c.from == c.to)).count();
         let skipped = items().filter(|i| matches!(i.action, Action::Skip(_))).count()
             + items().filter(|i| !i.checked && matches!(i.action, Action::Rename(_))).count()
             + self.ignored.len();
         (rename, ok, skipped)
+    }
+
+    /// Checks the timing of the subtitles next to the videos in the background (each video is read
+    /// once, then kept); results come one by one.
+    fn start_timing(&mut self, context: &ComponentContext<Self>) {
+        if !self.config.timing.check {
+            self.timing.clear();
+            self.timing_task = None;
+            return;
+        }
+        let mut todo = Vec::new();
+        for item in self.plans.iter().flat_map(|p| &p.items) {
+            if !matches!(item.action, Action::Rename(_) | Action::Unchanged) || !is_video(&item.src) {
+                continue;
+            }
+            for c in &item.companions {
+                if !self.timing.contains_key(&c.from) {
+                    todo.push((c.from.clone(), item.src.clone()));
+                }
+            }
+        }
+        if todo.is_empty() {
+            return;
+        }
+        // a video's subtitles one after another (the video is read once)
+        todo.sort_by(|a, b| a.1.cmp(&b.1));
+        for (sub, _) in &todo {
+            self.timing.insert(sub.clone(), Timing::Checking);
+        }
+        let tolerance = self.config.timing.tolerance_ms;
+        self.checked_with = tolerance;
+        let references = self.references.clone();
+        let report = context.completion();
+        self.timing_task = Some(context.spawn_background(move |_| {
+            let tell = |sub: PathBuf, t: Timing| {
+                let _ = report.clone().complete(Msg::Timed(Arc::new(Mutex::new(Some((sub, t))))));
+            };
+            check_timing(todo, tolerance, &references, &tell);
+            Msg::Timed(Arc::new(Mutex::new(None)))
+        }));
+    }
+
+    /// The subtitle's timing is to be fixed (found off, or not sure: shown as a row to check).
+    fn retime(&self, c: &episodist::plan::Companion) -> bool {
+        self.config.timing.check && matches!(self.timing.get(&c.from), Some(Timing::Off { .. } | Timing::Unsure { .. }))
+    }
+
+    /// The subtitles to get fixed timing (checked, found off): where they end up, the fixed file.
+    fn retimes(&self) -> Vec<(PathBuf, Arc<Vec<u8>>)> {
+        if !self.config.timing.check {
+            return Vec::new();
+        }
+        self.plans
+            .iter()
+            .flat_map(|p| &p.items)
+            .filter(|i| matches!(i.action, Action::Rename(_) | Action::Unchanged))
+            .flat_map(|i| &i.companions)
+            .filter(|c| c.checked && !matches!(c.clash, Clash::Same(_)))
+            .filter_map(|c| match self.timing.get(&c.from) {
+                Some(Timing::Off { fixed, .. } | Timing::Unsure { fixed, .. }) => Some((c.to.clone(), fixed.clone())),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Renames and moves the checked files in the background, with the system's own file
@@ -824,16 +967,30 @@ impl RenameWindow {
             return;
         }
         let ops = operations(&self.plans);
+        let retimes = self.retimes();
         let Some(engine) = self.engine.clone() else { return };
         self.moving = true;
         let owner = own_window().0 as isize;
         self.task = Some(context.spawn_background(move |_| {
-            Msg::Renamed(Arc::new(Mutex::new(Some(apply_ops(&ops, &engine.rules, owner)))))
+            let mut out = apply_ops(&ops, &engine.rules, owner);
+            // then the subtitles' fixed timing, in their new places (the old files to the Recycle Bin)
+            let mut retimed = Vec::new();
+            for (at, fixed) in retimes {
+                if !at.exists() {
+                    continue;
+                }
+                match episodist::sync::replace_with(&at, &fixed, owner) {
+                    Ok(bin) => retimed.push((at, bin)),
+                    Err(e) => out.errors.push(format!("{}: {e}", at.display())),
+                }
+            }
+            Msg::Renamed(Arc::new(Mutex::new(Some((out, retimed)))))
         }));
     }
 
-    fn after_rename(&mut self, out: Outcome, context: &ComponentContext<Self>) {
+    fn after_rename(&mut self, out: Outcome, retimed: Vec<(PathBuf, PathBuf)>, context: &ComponentContext<Self>) {
         let Outcome { moved: done, trashed, errors, in_bin } = out;
+        let fixed = retimed.len();
         let count = done.len();
         // Files given by name are known by their new names from now on; files moved into the
         // library are shown there (their folders), and what is gone (an emptied release folder) goes.
@@ -852,8 +1009,8 @@ impl RenameWindow {
         self.paths.retain(|p| p.exists() && !(p.is_dir() && moved_from.contains(&p.as_path()) && dir_has_no_media(p)));
         let mut problems: Vec<String> = errors;
         if let Some(h) = &self.history {
-            match episodist::history::record(h, done, in_bin) {
-                Ok(()) if count > 0 => self.last_renamed = count,
+            match episodist::history::record(h, done, in_bin, retimed) {
+                Ok(()) if count + fixed > 0 => self.last_renamed = count + fixed,
                 Ok(()) => {}
                 Err(e) => problems.push(format!("{}: {e:#}", tr("nejde uložit pro vrácení", "cannot keep for undo"))),
             }
@@ -880,8 +1037,13 @@ impl RenameWindow {
         if trashed > 0 {
             notice += &format!(" {} {trashed}.", tr("Kopií do Koše:", "Copies to the Recycle Bin:"));
         }
+        if fixed > 0 {
+            notice += &format!(" {} {fixed}.", tr("Srovnané časování titulků:", "Subtitle timings fixed:"));
+        }
         self.notice = Some(notice);
-        // what is left (failed, unchecked) shows in the new plan
+        // what is left (failed, unchecked) shows in the new plan; the timing is checked again
+        // (the videos are not read again)
+        self.timing.clear();
         self.load(context);
         if !problems.is_empty() {
             self.error = Some(problems.join("\n"));
@@ -924,6 +1086,7 @@ impl RenameWindow {
                         }
                     }
                 }
+                self.timing.clear();
                 // a library folder emptied by this is gone
                 self.paths.retain(|p| p.exists());
                 self.last_renamed = episodist::history::last(&h).map_or(0, |b| b.renames.len());
@@ -948,9 +1111,9 @@ impl RenameWindow {
             !self.plans.is_empty()
                 && (plan.error.is_some()
                     || plan.items.iter().any(|i| match &i.action {
-                        Action::Rename(dst) => *dst != i.src || i.companions.iter().any(|c| c.from != c.to),
+                        Action::Rename(dst) => *dst != i.src || i.companions.iter().any(|c| c.from != c.to || self.retime(c)),
                         Action::Skip(_) => true,
-                        Action::Unchanged => false,
+                        Action::Unchanged => i.companions.iter().any(|c| self.retime(c)),
                     }))
         })
     }
@@ -974,10 +1137,14 @@ impl RenameWindow {
                 Action::Rename(dst) => {
                     if *dst == i.src { fine += 1 } else { renames += 1 }
                     for c in &i.companions {
-                        if c.from == c.to { fine += 1 } else { renames += 1 }
+                        if c.from == c.to && !self.retime(c) { fine += 1 } else { renames += 1 }
                     }
                 }
-                Action::Unchanged => fine += 1 + i.companions.len(),
+                Action::Unchanged => {
+                    let retimed = i.companions.iter().filter(|c| self.retime(c)).count();
+                    fine += 1 + i.companions.len() - retimed;
+                    renames += retimed;
+                }
                 Action::Skip(_) => {}
             }
         }
@@ -1136,6 +1303,21 @@ impl RenameWindow {
                         .opacity(0.7),
                 )),
                 StackPanel::new().spacing(6.0).children((
+                    heading(tr("Časování titulků", "Subtitle timing")),
+                    Grid::new().columns([GridLength::Auto, GridLength::STAR]).column_spacing(12.0).children((
+                        TextBlock::new()
+                            .text(format!("{} {} ms", tr("Sedí, když žádná replika neuteče o víc než", "Fits when no line is off by more than"), self.config.timing.tolerance_ms))
+                            .vertical_alignment(VerticalAlignment::Center),
+                        Slider::new()
+                            .grid_column(1)
+                            .minimum(50.0)
+                            .maximum(500.0)
+                            .step_frequency(10.0)
+                            .value(self.config.timing.tolerance_ms as f64)
+                            .on_value_changed(context.callback(Msg::Tolerance)),
+                    )),
+                )),
+                StackPanel::new().spacing(6.0).children((
                     heading(tr("Názvy dílů", "Episode titles")),
                     CheckBox::new()
                         .is_checked(!self.config.naming.keep_generic_titles)
@@ -1252,6 +1434,10 @@ impl Component for RenameWindow {
             pending: Vec::new(),
             custom: None,
             task: None,
+            timing: HashMap::new(),
+            checked_with: 0,
+            timing_task: None,
+            references: Arc::default(),
             config,
         };
         me.last_renamed = me.history.as_deref().and_then(episodist::history::last).map_or(0, |b| b.renames.len());
@@ -1281,6 +1467,7 @@ impl Component for RenameWindow {
                         self.unchecked.clear();
                         self.plans = merge_by_target(planned.plans);
                         self.pending = planned.ambiguous;
+                        self.start_timing(context);
                     }
                     Some(Err(e)) => self.error = Some(e),
                     None => {}
@@ -1573,11 +1760,33 @@ impl Component for RenameWindow {
             }
             Msg::Structure(None) => {}
             Msg::Renamed(slot) => {
-                if let Some(out) = take(&slot) {
+                if let Some((out, retimed)) = take(&slot) {
                     self.moving = false;
-                    self.after_rename(out, context);
+                    self.after_rename(out, retimed, context);
                 }
             }
+            Msg::TimingCheck(on) => {
+                if on != self.config.timing.check {
+                    self.config.timing.check = on;
+                    let _ = self.config.save(&self.config_path);
+                    self.start_timing(context);
+                }
+            }
+            Msg::Timed(slot) => {
+                if let Some((sub, timing)) = take(&slot) {
+                    // not trusted: not fixed unless checked by hand
+                    if matches!(timing, Timing::Unsure { .. } | Timing::Missing(_)) {
+                        for c in self.plans.iter_mut().flat_map(|p| &mut p.items).flat_map(|i| &mut i.companions) {
+                            if c.from == sub && c.from == c.to {
+                                c.checked = false;
+                            }
+                        }
+                    }
+                    self.timing.insert(sub, timing);
+                }
+            }
+            // checked again when Settings close (not with every move of the slider)
+            Msg::Tolerance(ms) => self.config.timing.tolerance_ms = (ms / 10.0).round() as i64 * 10,
             Msg::Undone(slot) => {
                 if let Some(result) = take(&slot) {
                     self.moving = false;
@@ -1602,6 +1811,10 @@ impl Component for RenameWindow {
             Msg::SettingsClosed => {
                 self.settings = false;
                 let _ = self.config.save(&self.config_path);
+                if self.config.timing.tolerance_ms != self.checked_with {
+                    self.timing.clear();
+                    self.start_timing(context);
+                }
             }
             Msg::Language(Some(i)) => {
                 self.config.language = ["auto", "cs", "en"].get(i).unwrap_or(&"auto").to_string();
@@ -1870,6 +2083,42 @@ impl Component for RenameWindow {
                 .content(glyph_text(glyph, 16.0, color))
                 .tooltip(note)
         };
+        // the timing of subtitles before the new name: checking, fine, to be fixed, not sure
+        let timing_mark = |t: Option<&Timing>, r: i32| -> Option<View> {
+            let (glyph, color, tip): (&str, Brush, String) = match t? {
+                Timing::Checking => {
+                    return Some(
+                        ProgressRing::new()
+                            .is_active(true)
+                            .width(14.0)
+                            .height(14.0)
+                            .grid_row(r)
+                            .grid_column(3)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .tooltip(tr("Kontroluji časování…", "Checking the timing…"))
+                            .into(),
+                    );
+                }
+                Timing::Fine => ("\u{E916}", Color::rgb(0x2E, 0x9E, 0x44).into(), tr("Časování sedí.", "The timing fits.").into()),
+                Timing::Off { note, .. } => (
+                    "\u{E916}",
+                    ThemeBrush::AccentText.into(),
+                    format!("{}\n{note}", tr("Časování se srovná:", "The timing gets fixed:")),
+                ),
+                Timing::Unsure { note, .. } => ("\u{E7BA}", Color::rgb(0xD2, 0x92, 0x00).into(), note.clone()),
+                Timing::Missing(why) => ("\u{E946}", ThemeBrush::AccentText.into(), why.clone()),
+            };
+            Some(
+                Border::new()
+                    .grid_row(r)
+                    .grid_column(3)
+                    .background(Color::transparent())
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .content(glyph_text(glyph, 14.0, color))
+                    .tooltip(wrap(&tip, 44))
+                    .into(),
+            )
+        };
         let line = |r: i32| -> View {
             Border::new()
                 .grid_row(r)
@@ -1952,9 +2201,9 @@ impl Component for RenameWindow {
                 continue;
             }
             let todo = plan.items.iter().any(|i| match &i.action {
-                Action::Rename(dst) => *dst != i.src || i.companions.iter().any(|c| c.from != c.to),
+                Action::Rename(dst) => *dst != i.src || i.companions.iter().any(|c| c.from != c.to || self.retime(c)),
                 Action::Skip(_) => true,
-                Action::Unchanged => false,
+                Action::Unchanged => i.companions.iter().any(|c| self.retime(c)),
             });
             // a section shows its files when there is something to do, or when opened by hand
             let expanded = self.is_open(g);
@@ -2269,15 +2518,22 @@ impl Component for RenameWindow {
                     None => fine_row(&mut cells, &mut row, old),
                 }
                 for (c, sub) in item.companions.iter().enumerate() {
-                    if sub.from == sub.to {
+                    let timing = if self.config.timing.check { self.timing.get(&sub.from) } else { None };
+                    let retime = matches!(timing, Some(Timing::Off { .. } | Timing::Unsure { .. }));
+                    if sub.from == sub.to && !retime {
                         fine_row(&mut cells, &mut row, file_name(&sub.from));
+                        if let Some(v) = timing_mark(timing, row) {
+                            cells.push(v);
+                        }
                         continue;
                     }
                     row += 1;
                     cells.push(line(row));
                     cells.push(check(sub.checked, row, indent, Box::new(move |on| Msg::CheckSubtitle(g, i, c, on))));
-                    if let Some(t) = clash_text(&sub.clash) {
-                        cells.push(icon(t, row, sub.clash.is_conflict()));
+                    match (clash_text(&sub.clash), timing_mark(timing, row)) {
+                        (Some(t), _) => cells.push(icon(t, row, sub.clash.is_conflict())),
+                        (None, Some(v)) => cells.push(v),
+                        (None, None) => {}
                     }
                     cells.push(cell(file_name(&sub.from), row, 1, false, indent));
                     cells.push(target(&sub.from, &sub.to, row));
@@ -2520,6 +2776,26 @@ impl Component for RenameWindow {
             None
         };
         let mut left_parts: Vec<View> = Vec::new();
+        // subtitles next to the videos: their timing can be checked (and fixed)
+        let has_subtitles = self.plans.iter().flat_map(|p| &p.items).any(|i| is_video(&i.src) && !i.companions.is_empty());
+        let timing_box: Option<View> = has_subtitles.then(|| {
+            let checking = self.timing.values().filter(|t| matches!(t, Timing::Checking)).count();
+            let label = if checking > 0 {
+                format!("{} ({checking}…)", tr("Srovnat časování titulků", "Fix the subtitles' timing"))
+            } else {
+                tr("Srovnat časování titulků", "Fix the subtitles' timing").to_string()
+            };
+            CheckBox::new()
+                .is_checked(self.config.timing.check)
+                .content(label)
+                .is_enabled(!self.loading)
+                .on_is_checked_changed(context.callback(|v: Option<bool>| Msg::TimingCheck(v.unwrap_or(false))))
+                .tooltip(tr(
+                    "Porovná titulky s titulky uvnitř videa (MKV) a opraví posun, úseky s jiným posunem i jinou snímkovou frekvenci. Titulky, které sedí, zůstanou, jak jsou. Původní půjdou do Koše.",
+                    "Compares the subtitles with the video's own (MKV) and fixes a shift, parts with another shift and another frame rate. Subtitles that fit are left as they are. The old ones go to the Recycle Bin.",
+                ))
+                .into()
+        });
         if self.moving {
             // the system's own dialog shows the progress when it takes a while
             left_parts.push(ProgressRing::new().is_active(true).width(16.0).height(16.0).vertical_alignment(VerticalAlignment::Center).into());
@@ -2560,6 +2836,11 @@ impl Component for RenameWindow {
         {
             // first: the more important "Move into the library" stays next to the button
             left_parts.insert(0, l.into());
+        }
+        if let Some(t) = timing_box
+            && !self.moving
+        {
+            left_parts.insert(0, t);
         }
         let left = StackPanel::new()
             .orientation(Orientation::Horizontal)

@@ -20,6 +20,9 @@ pub struct Batch {
     /// Put in the Recycle Bin (replaced, or a copy of a file there): (where it was, where it is in the bin)
     #[serde(default)]
     pub trashed: Vec<(PathBuf, PathBuf)>,
+    /// Subtitles whose timing was fixed: (the file, where the old one is in the Recycle Bin)
+    #[serde(default)]
+    pub retimed: Vec<(PathBuf, PathBuf)>,
 }
 
 pub fn default_path() -> Option<PathBuf> {
@@ -46,13 +49,13 @@ fn save(path: &Path, batches: &[Batch]) -> Result<()> {
 }
 
 /// Keeps a renaming (nothing when nothing was done).
-pub fn record(path: &Path, renames: Vec<(PathBuf, PathBuf)>, trashed: Vec<(PathBuf, PathBuf)>) -> Result<()> {
-    if renames.is_empty() && trashed.is_empty() {
+pub fn record(path: &Path, renames: Vec<(PathBuf, PathBuf)>, trashed: Vec<(PathBuf, PathBuf)>, retimed: Vec<(PathBuf, PathBuf)>) -> Result<()> {
+    if renames.is_empty() && trashed.is_empty() && retimed.is_empty() {
         return Ok(());
     }
     let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let mut batches = load(path);
-    batches.push(Batch { time, renames, trashed });
+    batches.push(Batch { time, renames, trashed, retimed });
     let extra = batches.len().saturating_sub(KEEP);
     batches.drain(..extra);
     save(path, &batches)
@@ -72,6 +75,23 @@ pub fn undo_last(path: &Path, owner: isize, on_conflict: OnConflict) -> Result<(
     let mut batches = load(path);
     let Some(batch) = batches.pop() else { return Ok((0, Vec::new())) };
     let mut errors = Vec::new();
+    let mut done = 0;
+    // subtitles with fixed timing get their old timing back first (then the names)
+    let back: Vec<(PathBuf, PathBuf)> = batch.retimed.iter().filter(|(p, bin)| p.exists() && bin.exists()).cloned().collect();
+    for (p, bin) in &batch.retimed {
+        if !(p.exists() && bin.exists()) {
+            errors.push(format!("{}: the old timing is not in the Recycle Bin any more", p.display()));
+        }
+    }
+    let fixed: Vec<Op> = back.iter().map(|(p, _)| Op::Trash(p.clone())).collect();
+    let cleared = fsops::perform(&fixed, owner).results;
+    let back: Vec<(PathBuf, PathBuf)> = back.into_iter().zip(cleared).filter_map(|(b, r)| r.ok().map(|()| b)).collect();
+    for ((p, _), r) in back.iter().zip(fsops::restore(&back, owner)) {
+        match r {
+            Ok(_) => done += 1,
+            Err(e) => errors.push(format!("{}: {e}", p.display())),
+        }
+    }
     // backwards: a file renamed twice in one go (a → b, b → c) comes back in the right order
     let mut ops = Vec::new();
     for (from, to) in batch.renames.iter().rev() {
@@ -89,7 +109,6 @@ pub fn undo_last(path: &Path, owner: isize, on_conflict: OnConflict) -> Result<(
         }
     }
     // back into their folders (made again if they were removed), as the system moves files
-    let mut done = 0;
     let performed = fsops::perform(&ops, owner);
     for (op, result) in ops.iter().zip(performed.results) {
         let (Op::Move { from: at, .. } | Op::Trash(at)) = op;
@@ -139,7 +158,7 @@ mod tests {
         std::fs::write(&c, "").unwrap();
         // as if a.mkv had become b.mkv, and x.mkv had become c.mkv but was removed since
         std::fs::remove_file(&c).unwrap();
-        record(&history, vec![(a.clone(), b.clone()), (dir.join("x.mkv"), c.clone())], vec![]).unwrap();
+        record(&history, vec![(a.clone(), b.clone()), (dir.join("x.mkv"), c.clone())], vec![], vec![]).unwrap();
         assert_eq!(last(&history).unwrap().renames.len(), 2);
         let (done, errors) = undo_last(&history, 0, OnConflict::KeepBoth).unwrap();
         assert_eq!(done, 1);
@@ -157,7 +176,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let history = dir.join("history.json");
         for i in 0..KEEP + 5 {
-            record(&history, vec![(PathBuf::from(format!("{i}")), PathBuf::from("x"))], vec![]).unwrap();
+            record(&history, vec![(PathBuf::from(format!("{i}")), PathBuf::from("x"))], vec![], vec![]).unwrap();
         }
         let batches = load(&history);
         assert_eq!(batches.len(), KEEP);
@@ -180,7 +199,7 @@ mod tests {
         let done = fsops::perform(&ops, 0);
         assert!(done.results[0].is_ok());
         assert_eq!(std::fs::read_to_string(&at).unwrap(), "new");
-        record(&history, vec![(new.clone(), at.clone())], done.trashed).unwrap();
+        record(&history, vec![(new.clone(), at.clone())], done.trashed, vec![]).unwrap();
         // meanwhile another file took the old name
         std::fs::write(&new, "other").unwrap();
         let (n, errors) = undo_last(&history, 0, OnConflict::KeepBoth).unwrap();

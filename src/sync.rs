@@ -201,6 +201,7 @@ impl Reference {
 }
 
 /// What the subtitles are compared with.
+#[derive(Clone)]
 pub struct Reference {
     spans: Vec<TimeSpan>,
     /// "track 3 (en)"
@@ -233,6 +234,23 @@ impl Sync {
     /// The fixed file (bytes).
     pub fn fixed(&self, subs: &Subtitles) -> Vec<u8> {
         subs.retimed(&self.times)
+    }
+}
+
+/// Puts `bytes` in place of `path`; the old file goes to the Recycle Bin (where it went there is
+/// given back, for undo).
+pub fn replace_with(path: &Path, bytes: &[u8], owner: isize) -> std::result::Result<std::path::PathBuf, String> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = path.with_file_name(format!("{name}.episodist.tmp"));
+    std::fs::write(&tmp, bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let ops = [crate::fsops::Op::Move { from: tmp.clone(), to: path.to_path_buf(), replace: true }];
+    let mut done = crate::fsops::perform(&ops, owner);
+    match done.results.remove(0) {
+        Ok(()) => Ok(done.trashed.into_iter().find(|(p, _)| p == path).map(|(_, bin)| bin).unwrap_or_default()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
     }
 }
 

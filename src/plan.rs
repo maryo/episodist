@@ -640,17 +640,14 @@ fn plan_file(src: &Path, kind: MediaKind, ctx: &FileCtx, opts: &Options, taken: 
             let sub_tags: Vec<&str> = rest_stem.split('.').filter(|t| !t.is_empty()).collect();
             let (candidates, numbered) = subtitle_names(&new_stem, &sub_tags, sub_ext, opts.subtitle_language);
             match place_as(&sub, candidates, &numbered, taken) {
-                Ok((to, clash)) => {
-                    if to != sub {
-                        companions.push(Companion { from: sub, to, checked: true, clash });
-                    }
-                }
+                // also when named right already (its timing may still need fixing)
+                Ok((to, clash)) => companions.push(Companion { from: sub, to, checked: true, clash }),
                 Err(why) => return skip(why),
             }
         }
     }
 
-    if dst == src && companions.is_empty() {
+    if dst == src && companions.iter().all(|c| c.from == c.to) {
         return Item {
             src: src.to_path_buf(),
             action: Action::Unchanged,
