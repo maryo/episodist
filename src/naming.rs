@@ -30,16 +30,62 @@ pub struct Vars<'a> {
 
 const PLACEHOLDERS: &[&str] = &["show", "year", "season", "episode", "episode_last", "title", "airdate", "release"];
 
-/// Words that tell a release apart: resolution, source, codec, service.
+/// Words that tell a release apart: resolution, source, codec, audio, HDR, service, release
+/// kind. Only words that are not also ordinary words ("red", "it", "max", "complete" are left
+/// out: an episode title could have them). From what guessit and Sonarr know, and more.
 pub const RELEASE_WORDS: &[&str] = &[
-    "2160p", "1080p", "1080i", "720p", "576p", "480p", "4k", "uhd", "web", "webdl", "webrip", "bluray", "bdrip", "brrip", "remux",
-    "hdtv", "dvdrip", "x264", "x265", "h264", "h265", "hevc", "avc", "av1", "hdr", "hdr10", "dv", "atvp", "nf", "amzn", "dsnp",
-    "hmax", "max", "hulu", "pcok", "pmtp", "sky", "ddp5", "dd5", "aac", "dts", "atmos",
+    // resolution
+    "2160p", "1440p", "1080p", "1080i", "720p", "576p", "540p", "480p", "480i", "4k", "uhd", "fhd",
+    // source
+    "web", "webdl", "webrip", "webmux", "bluray", "bdrip", "brrip", "bdremux", "remux", "hdtv", "pdtv", "sdtv", "hdrip", "dvdrip", "dvd", "tvrip",
+    // video
+    "x264", "x265", "h264", "h265", "hevc", "avc", "av1", "vp9", "xvid", "10bit", "8bit", "hdr", "hdr10", "hdr10plus", "dv", "dovi", "hlg", "sdr",
+    // audio
+    "aac", "aac2", "ac3", "eac3", "dd", "ddp", "ddp2", "ddp5", "dd2", "dd5", "dts", "dtshd", "truehd", "atmos", "flac", "opus", "lpcm", "2ch", "6ch", "8ch",
+    // services
+    "atvp", "aptv", "amzn", "nf", "dsnp", "dsny", "hmax", "hbo", "hulu", "pcok", "pmtp", "crav", "itvx", "bbc", "nowtv", "skyshowtime", "sho",
+    "stz", "roku", "tubi", "cr", "funi", "vrv", "viki", "iqiyi", "rktn", "aubc", "cbc", "ctv", "bnge", "dscp", "vmeo",
+    // release kind
+    "repack", "proper", "rerip", "internal", "hybrid", "multi",
 ];
 
-/// The release part of a file name: from its first release word on
-/// ("Show.S01E06.Title.1080p.WEB.H264-CAKES" → "1080p.WEB.H264-CAKES"; none: "").
-pub fn release_part(stem: &str) -> &str {
+/// The release part of a file name ("Show.S01E06.Title.1080p.WEB.H264-CAKES" → "1080p.WEB.H264-CAKES";
+/// none: ""): what follows the episode's number and its `title` (known from TVmaze, so a release
+/// word not known here does not matter); without an episode number, from the first release word.
+pub fn release_part<'a>(stem: &'a str, title: &str) -> &'a str {
+    static EPISODE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let episode = EPISODE.get_or_init(|| regex::Regex::new(r"(?i)\bS\d{1,3}[ ._-]?E\d{1,4}(?:[-E]+\d{1,4})*\b|\b\d{1,2}x\d{1,3}\b").unwrap());
+    if let Some(m) = episode.find(stem) {
+        let mut rest = &stem[m.end()..];
+        // the episode's title right after it ("Only.Connect")
+        let title_words: Vec<String> = norm(title).split(' ').filter(|w| !w.is_empty()).map(str::to_string).collect();
+        let mut words = 0;
+        let mut at = 0;
+        for (i, w) in rest.split(|c: char| !c.is_alphanumeric()).enumerate() {
+            let pos = rest[at..].find(w).map_or(at, |p| at + p);
+            if i == 0 && w.is_empty() {
+                continue;
+            }
+            if w.is_empty() {
+                continue;
+            }
+            if words < title_words.len() && norm(w) == title_words[words] {
+                words += 1;
+                at = pos + w.len();
+                continue;
+            }
+            at = pos;
+            break;
+        }
+        if words == title_words.len() || words == 0 {
+            rest = &rest[at.min(rest.len())..];
+        }
+        let rest = rest.trim_start_matches(|c: char| !c.is_alphanumeric());
+        // what follows is the release only when it looks like one (else: from the first release word)
+        if !rest.is_empty() && rest.split(|c: char| !c.is_alphanumeric()).any(|w| RELEASE_WORDS.contains(&w.to_lowercase().as_str())) {
+            return rest;
+        }
+    }
     let mut start = None;
     let mut word_start = 0;
     let mut chars = stem.char_indices().peekable();
@@ -651,10 +697,13 @@ mod tests {
 
     #[test]
     fn release_part_of_names() {
-        assert_eq!(release_part("Nocturne.S01E06.Only.Connect.1080p.WEB.H264-CAKES"), "1080p.WEB.H264-CAKES");
-        assert_eq!(release_part("nocturne.2026.s01e06.1080p.web.h264-cakes"), "1080p.web.h264-cakes");
-        assert_eq!(release_part("Severance.S02E01.Hello.Ms.Cobel.2160p.ATVP.WEB-DL"), "2160p.ATVP.WEB-DL");
-        assert_eq!(release_part("06 - Only Connect"), "");
+        assert_eq!(release_part("Nocturne.S01E06.Only.Connect.1080p.WEB.H264-CAKES", "Only Connect"), "1080p.WEB.H264-CAKES");
+        assert_eq!(release_part("nocturne.2026.s01e06.1080p.web.h264-cakes", "Only Connect"), "1080p.web.h264-cakes");
+        assert_eq!(release_part("Severance.S02E01.Hello.Ms.Cobel.2160p.ATVP.WEB-DL", "Hello, Ms. Cobel"), "2160p.ATVP.WEB-DL");
+        // a title with words that are release words elsewhere ("It"), a word not in the list ("ZZZ")
+        assert_eq!(release_part("Show.S01E02.It.Follows.1080p.ZZZ.WEB.x265-GRP", "It Follows"), "1080p.ZZZ.WEB.x265-GRP");
+        assert_eq!(release_part("06 - Only Connect", "Only Connect"), "");
+        assert_eq!(release_part("Show.S01E02", "Pilot"), "");
         let v = Vars { show: "Nocturne", year: None, season: 1, episodes: &[6], title: "Only Connect", airdate: None, release: "1080p.WEB.H264-CAKES" };
         assert_eq!(render("{episode:2} - {title}[ [[{release}]]]", &v, true).unwrap(), "06 - Only Connect [1080p.WEB.H264-CAKES]");
         let v = Vars { release: "", ..v };

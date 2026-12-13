@@ -584,7 +584,8 @@ fn plan_file(src: &Path, kind: MediaKind, ctx: &FileCtx, opts: &Options, taken: 
         (Some(n), MediaKind::Video) => n.clone(),
         (None, _) => base.to_string(),
     };
-    let release = crate::naming::release_part(&named).to_string();
+    let full_title = ctx.by_number.get(&(season, first)).map_or("", |e| e.name.as_str());
+    let release = crate::naming::release_part(&named, full_title).to_string();
     let vars = Vars {
         show: &ctx.show.name,
         year: ctx.show.year(),

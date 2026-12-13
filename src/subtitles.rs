@@ -28,10 +28,9 @@ pub fn release_score(release: &str, video: &str) -> i32 {
     {
         score += 10;
     }
-    const KEY: &[&str] = &["2160p", "1080p", "720p", "480p", "web", "webdl", "webrip", "bluray", "bdrip", "hdtv", "dl", "x264", "x265", "h264", "h265", "hevc", "hdr", "dv", "atvp", "nf", "amzn", "dsnp", "hmax"];
     for w in &r {
         if v.contains(w) {
-            score += if KEY.contains(&w.as_str()) { 2 } else { 1 };
+            score += if crate::naming::RELEASE_WORDS.contains(&w.as_str()) { 2 } else { 1 };
         }
     }
     score
