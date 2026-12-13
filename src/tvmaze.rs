@@ -218,13 +218,13 @@ fn now_secs() -> u64 {
 }
 
 /// One file per request: {"url", "expires", "body"}.
-struct DiskCache {
+pub(crate) struct DiskCache {
     dir: PathBuf,
 }
 
 impl DiskCache {
     /// Where the cache lives: %LOCALAPPDATA%\episodist\cache, ~/.cache/episodist.
-    fn default_dir() -> Option<PathBuf> {
+    pub(crate) fn default_dir() -> Option<PathBuf> {
         let base = if cfg!(windows) {
             std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
         } else {

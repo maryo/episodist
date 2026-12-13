@@ -512,7 +512,7 @@ fn print_plan(plan: &GroupPlan, hint_source: &str) {
 
 /// `episodist sync`: how each subtitle file fits its video, fixed with --yes.
 fn sync(paths: &[PathBuf], tolerance: i64, yes: bool, video: Option<&Path>, reference: Option<&Path>) -> Result<ExitCode> {
-    use episodist::sync::{Fit, Subtitles, align, reference_from_mkv};
+    use episodist::sync::{Fit, Subtitles, align, reference_cached};
     let mut failed = false;
     let mut retimed = Vec::new();
     // a video is read once for all its subtitles
@@ -537,7 +537,7 @@ fn sync(paths: &[PathBuf], tolerance: i64, yes: bool, video: Option<&Path>, refe
                 continue;
             }
         };
-        let read = |v: &Path| if reference.is_some() { episodist::sync::Reference::from_subtitles(v).map(Some) } else { reference_from_mkv(v) };
+        let read = |v: &Path| if reference.is_some() { episodist::sync::Reference::from_subtitles(v).map(Some) } else { reference_cached(v) };
         let reference = match read_videos.remove(&video).map(|r| Ok(Some(r))).unwrap_or_else(|| read(&video)) {
             Ok(Some(r)) => r,
             Ok(None) => {

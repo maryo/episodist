@@ -203,6 +203,16 @@ fn wrap(text: &str, width: usize) -> String {
 }
 
 /// An icon as text in the icon font: unlike an icon element it shows its tooltip.
+/// An icon with a tooltip: in a see-through box (the icon alone does not catch the mouse).
+fn tip_icon(glyph: &str, size: f64, color: Brush, tip: String) -> View {
+    Border::new()
+        .background(Color::transparent())
+        .padding(Thickness::uniform(2.0))
+        .vertical_alignment(VerticalAlignment::Center)
+        .content(glyph_text(glyph, size, color))
+        .tooltip(tip)
+}
+
 fn glyph_text(glyph: &str, size: f64, color: Brush) -> TextBlock {
     TextBlock::new().text(glyph).font_family("Segoe Fluent Icons, Segoe MDL2 Assets").font_size(size).foreground(color)
 }
@@ -465,7 +475,7 @@ type References = Arc<Mutex<HashMap<(u64, Option<std::time::SystemTime>), Option
 
 /// Checks `subs` (subtitle, its video) against the videos; tells the window each result.
 fn check_timing(subs: Vec<(PathBuf, PathBuf)>, tolerance: i64, references: &References, tell: &dyn Fn(PathBuf, Timing)) {
-    use episodist::sync::{Fit, Subtitles, align, reference_from_mkv};
+    use episodist::sync::{Fit, Subtitles, align, reference_cached};
     let seconds = |ms: i64| {
         let s = format!("{:+.1} s", ms as f64 / 1000.0);
         if czech() { s.replace('.', ",") } else { s }
@@ -476,7 +486,7 @@ fn check_timing(subs: Vec<(PathBuf, PathBuf)>, tolerance: i64, references: &Refe
         let reference = match known {
             Some(r) => r,
             None => {
-                let r = reference_from_mkv(&video).ok().flatten();
+                let r = reference_cached(&video).ok().flatten();
                 references.lock().unwrap().insert(key, r.clone());
                 r
             }
@@ -501,7 +511,8 @@ fn check_timing(subs: Vec<(PathBuf, PathBuf)>, tolerance: i64, references: &Refe
                     note += &format!(", {parts} {}", tr("úseky s vlastním posunem", "parts with their own shift"));
                 }
                 if let Some(k) = speed {
-                    note += &format!(", {} × {k:.3}", tr("jiná snímková frekvence", "another frame rate"));
+                    let k = format!("{k:.3}");
+                    note += &format!(", {} × {}", tr("jiná snímková frekvence", "another frame rate"), if czech() { k.replace('.', ",") } else { k });
                 }
                 Timing::Off { note, fixed: Arc::new(result.fixed(&subs)) }
             }
@@ -2038,8 +2049,9 @@ impl Component for RenameWindow {
                 .padding(Thickness::new(2.0, 4.0, 2.0, 4.0))
                 .background(Color::transparent())
                 .vertical_alignment(VerticalAlignment::Center)
-                .content(glyph_text("\u{E7BA}", 14.0, Color::rgb(0xD2, 0x92, 0x00).into()))
-                .tooltip(why)
+                // the tooltip on the icon itself (on its box it never shows)
+                .content(glyph_text("\u{E7BA}", 14.0, Color::rgb(0xD2, 0x92, 0x00).into()).tooltip(why))
+                .into()
         };
         // a name in grey: needs no renaming, or cannot be renamed
         let dim = |text: String, r: i32, indent: f64| -> View {
@@ -2074,14 +2086,7 @@ impl Component for RenameWindow {
             } else {
                 ("\u{E946}", ThemeBrush::AccentText.into())
             };
-            // in a see-through box: the icon alone does not catch the mouse for its tooltip
-            Border::new()
-                .grid_row(r)
-                .grid_column(3)
-                .background(Color::transparent())
-                .vertical_alignment(VerticalAlignment::Center)
-                .content(glyph_text(glyph, 16.0, color))
-                .tooltip(note)
+            Border::new().grid_row(r).grid_column(3).vertical_alignment(VerticalAlignment::Center).content(tip_icon(glyph, 16.0, color, note)).into()
         };
         // the timing of subtitles before the new name: checking, fine, to be fixed, not sure
         let timing_mark = |t: Option<&Timing>, r: i32| -> Option<View> {
@@ -2108,16 +2113,7 @@ impl Component for RenameWindow {
                 Timing::Unsure { note, .. } => ("\u{E7BA}", Color::rgb(0xD2, 0x92, 0x00).into(), note.clone()),
                 Timing::Missing(why) => ("\u{E946}", ThemeBrush::AccentText.into(), why.clone()),
             };
-            Some(
-                Border::new()
-                    .grid_row(r)
-                    .grid_column(3)
-                    .background(Color::transparent())
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .content(glyph_text(glyph, 14.0, color))
-                    .tooltip(wrap(&tip, 44))
-                    .into(),
-            )
+            Some(Border::new().grid_row(r).grid_column(3).vertical_alignment(VerticalAlignment::Center).content(tip_icon(glyph, 14.0, color, wrap(&tip, 44))).into())
         };
         let line = |r: i32| -> View {
             Border::new()
@@ -2768,9 +2764,10 @@ impl Component for RenameWindow {
             Some(
                 CheckBox::new()
                     .is_checked(self.remove_language)
-                    .content(tr("Odstranit jazykový kód z titulků", "Remove the language code from subtitles"))
+                    .content(tr("Odstranit kód jazyka", "Remove the language code"))
                     .is_enabled(!self.loading)
-                    .on_is_checked_changed(context.callback(|v: Option<bool>| Msg::LanguageCode(v.unwrap_or(false)))),
+                    .on_is_checked_changed(context.callback(|v: Option<bool>| Msg::LanguageCode(v.unwrap_or(false))))
+                    .tooltip(tr("Z názvů titulků zmizí kód jazyka: „06 - Název.cs.srt“ → „06 - Název.srt“.", "The language code goes from the subtitles' names: “06 - Title.cs.srt” → “06 - Title.srt”.")),
             )
         } else {
             None
@@ -2781,9 +2778,9 @@ impl Component for RenameWindow {
         let timing_box: Option<View> = has_subtitles.then(|| {
             let checking = self.timing.values().filter(|t| matches!(t, Timing::Checking)).count();
             let label = if checking > 0 {
-                format!("{} ({checking}…)", tr("Srovnat časování titulků", "Fix the subtitles' timing"))
+                format!("{} ({checking}…)", tr("Srovnat časování", "Fix the timing"))
             } else {
-                tr("Srovnat časování titulků", "Fix the subtitles' timing").to_string()
+                tr("Srovnat časování", "Fix the timing").to_string()
             };
             CheckBox::new()
                 .is_checked(self.config.timing.check)
@@ -2835,7 +2832,7 @@ impl Component for RenameWindow {
             && !self.moving
         {
             // first: the more important "Move into the library" stays next to the button
-            left_parts.insert(0, l.into());
+            left_parts.insert(0, l);
         }
         if let Some(t) = timing_box
             && !self.moving

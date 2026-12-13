@@ -200,6 +200,67 @@ impl Reference {
     }
 }
 
+/// The video's own subtitle times, kept on disk: a video is read only once (it takes a while),
+/// until it changes. Kept for half a year since last used.
+pub fn reference_cached(video: &Path) -> Result<Option<Reference>> {
+    let meta = std::fs::metadata(video).with_context(|| format!("cannot read {}", video.display()))?;
+    let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+    let name = video.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    // the name, size and time tell the video (also after it was moved or renamed: then read again)
+    let key = format!("{}|{}|{modified}", name.to_lowercase(), meta.len());
+    let dir = crate::tvmaze::DiskCache::default_dir().map(|d| d.join("subtitle-times"));
+    let file = dir.as_ref().map(|d| {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in key.bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+        }
+        d.join(format!("{h:016x}.json"))
+    });
+    if let Some(f) = &file
+        && let Ok(text) = std::fs::read_to_string(f)
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
+        && v["key"] == key.as_str()
+    {
+        // used: kept longer
+        let _ = std::fs::File::options().write(true).open(f).and_then(|h| h.set_modified(std::time::SystemTime::now()));
+        if v["none"].as_bool() == Some(true) {
+            return Ok(None);
+        }
+        let spans = v["spans"].as_array().map(|a| {
+            a.iter().filter_map(|p| Some(span(p[0].as_i64()?, p[1].as_i64()?))).collect::<Vec<_>>()
+        });
+        if let Some(spans) = spans {
+            return Ok(Some(Reference { spans, label: v["label"].as_str().unwrap_or_default().to_string() }));
+        }
+    }
+    let found = reference_from_mkv(video)?;
+    if let (Some(dir), Some(f)) = (&dir, &file) {
+        let value = match &found {
+            Some(r) => serde_json::json!({
+                "key": key,
+                "label": r.label,
+                "spans": r.spans.iter().map(|s| [s.start().as_i64(), s.end().as_i64()]).collect::<Vec<_>>(),
+            }),
+            None => serde_json::json!({ "key": key, "none": true }),
+        };
+        // a cache that cannot be written is no cache, not an error
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(f, value.to_string());
+        forget_old(dir);
+    }
+    Ok(found)
+}
+
+/// Removes the kept times not used for half a year.
+fn forget_old(dir: &Path) {
+    let Some(limit) = std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(183 * 86_400)) else { return };
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if f.metadata().and_then(|m| m.modified()).is_ok_and(|t| t < limit) {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
+}
+
 /// What the subtitles are compared with.
 #[derive(Clone)]
 pub struct Reference {
