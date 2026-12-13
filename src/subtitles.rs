@@ -413,12 +413,51 @@ pub fn has_subtitles(video: &Path, language: &str) -> bool {
         let name = e.file_name().to_string_lossy().into_owned();
         crate::plan::media_kind(&e.path()) == Some(crate::plan::MediaKind::Subtitle)
             && name.starts_with(&format!("{stem}."))
-            && {
-                let tags = &name[stem.len() + 1..];
-                let tags: Vec<&str> = tags.split('.').collect();
-                tags.len() == 1 || tags.iter().any(|t| t.eq_ignore_ascii_case(language))
-            }
+            // in no language that can be told: taken for any
+            && subtitle_language(&e.path()).is_none_or(|l| l == language)
     })
+}
+
+/// "cz", "czech", "cze", "cs-CZ" → "cs": a language tag in a subtitle file's name, short.
+fn tag_language(tag: &str) -> Option<String> {
+    let t = tag.to_lowercase();
+    if !crate::naming::has_language_code(&format!("x.{t}")) {
+        return None;
+    }
+    match t.as_str() {
+        "cz" | "czech" => Some("cs".into()),
+        "slovak" => Some("sk".into()),
+        "english" => Some("en".into()),
+        _ => crate::sync::short_language(&t),
+    }
+}
+
+/// The language a subtitle file says in its name.
+pub fn named_language(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_string_lossy().into_owned();
+    let (_, tags) = crate::naming::split_subtitle_tags(&stem);
+    tags.iter().find_map(|t| tag_language(t))
+}
+
+/// The language of a subtitle file: by its name, else by what it says (read once per file
+/// version, then remembered for this run).
+pub fn subtitle_language(path: &Path) -> Option<String> {
+    if let Some(l) = named_language(path) {
+        return Some(l);
+    }
+    type Known = std::sync::Mutex<std::collections::HashMap<PathBuf, (u64, Option<std::time::SystemTime>, Option<String>)>>;
+    static KNOWN: std::sync::OnceLock<Known> = std::sync::OnceLock::new();
+    let known = KNOWN.get_or_init(Default::default);
+    let meta = std::fs::metadata(path).ok()?;
+    let version = (meta.len(), meta.modified().ok());
+    if let Some((len, time, l)) = known.lock().unwrap().get(path)
+        && (*len, *time) == version
+    {
+        return l.clone();
+    }
+    let l = crate::sync::file_language(path);
+    known.lock().unwrap().insert(path.to_path_buf(), (version.0, version.1, l.clone()));
+    l
 }
 
 /// The video has subtitles in `language` inside (forced ones, a few lines, do not count) that

@@ -278,6 +278,43 @@ fn kind_name(icon: Option<(&str, Brush, f64)>, text: TextBlock) -> Grid {
         .children((icon, text.grid_column(1)))
 }
 
+/// A subtitle's language after its name: its code ("CS") in a small grey box, the same
+/// width for every code.
+fn language_badge(code: &str) -> View {
+    Border::new()
+        .border_brush(Color::rgb(0x8a, 0x8a, 0x8a))
+        .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
+        .corner_radius(CornerRadius::new(3.0, 3.0, 3.0, 3.0))
+        // a square like the sites' icons; the letters in its middle
+        .width(15.0)
+        .height(15.0)
+        .margin(Thickness::new(8.0, 0.0, 0.0, 0.0))
+        .vertical_alignment(VerticalAlignment::Center)
+        .content(
+            TextBlock::new()
+                .text(code.to_uppercase())
+                .font_size(7.0)
+                .font_weight(FontWeight::SEMI_BOLD)
+                .foreground(Color::rgb(0x6e, 0x6e, 0x6e))
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .vertical_alignment(VerticalAlignment::Center)
+                // capitals sit low in their line: a pixel up, to the middle
+                .margin(Thickness::new(0.0, -1.0, 0.0, 0.0)),
+        )
+        .into()
+}
+
+/// A subtitle file's name with its language after it (when it is known).
+fn with_language(name: Grid, language: Option<&str>) -> Grid {
+    match language {
+        None => name,
+        Some(l) => Grid::new()
+            .columns([GridLength::Auto, GridLength::Auto])
+            .vertical_alignment(VerticalAlignment::Center)
+            .children((name, Border::new().grid_column(1).content(language_badge(l)))),
+    }
+}
+
 /// The site's own small icon, by its name: grey, drawn on a 16 px grid after the sites' own
 /// (titulky.com's favicon; OpenSubtitles' logo from opensubtitles/vlsub-opensubtitles-com, GPL-3.0).
 fn site_icon(site: &str) -> &'static [u8] {
@@ -764,24 +801,6 @@ enum Status {
     Missing(String),
 }
 
-/// The subtitle file `name` is in `language` (or says no language, which is taken for any).
-fn subtitle_in(name: &str, language: &str) -> bool {
-    let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
-    let (_, tags) = episodist::naming::split_subtitle_tags(stem);
-    let languages: Vec<String> = tags
-        .iter()
-        .map(|t| t.to_lowercase())
-        .filter(|t| episodist::naming::has_language_code(&format!("x.{t}")))
-        .map(|t| match t.as_str() {
-            "cz" | "czech" => "cs".to_string(),
-            "slovak" => "sk".to_string(),
-            "english" => "en".to_string(),
-            _ => episodist::sync::short_language(&t).unwrap_or(t),
-        })
-        .collect();
-    languages.is_empty() || languages.iter().any(|l| l == language)
-}
-
 /// The videos' own subtitles once read (reading a video takes a while), by size and time.
 type References = Arc<Mutex<HashMap<(u64, Option<std::time::SystemTime>), Option<episodist::sync::Reference>>>>;
 
@@ -1199,7 +1218,14 @@ impl RenameWindow {
                     let _ = report.clone().complete(Msg::Progress(done, total, name.to_string()));
                 }
             };
-            Msg::Planned(Arc::new(Mutex::new(Some(plan_all(&engine, &settings, &progress)))))
+            let plans = plan_all(&engine, &settings, &progress);
+            // the subtitles' languages, those not in their names read here (not in the window)
+            if let Ok(plans) = &plans {
+                for c in plans.plans.iter().flat_map(|p| &p.items).flat_map(|i| &i.companions) {
+                    let _ = episodist::subtitles::subtitle_language(&c.from);
+                }
+            }
+            Msg::Planned(Arc::new(Mutex::new(Some(plans))))
         }));
     }
 
@@ -1852,7 +1878,8 @@ impl RenameWindow {
         let mut missing = Vec::new();
         for language in self.subtitle_languages() {
             // next to the video
-            if item.companions.iter().any(|c| subtitle_in(&file_name(&c.from), &language)) {
+            // (in no language that can be told: taken for any)
+            if item.companions.iter().any(|c| episodist::subtitles::subtitle_language(&c.from).is_none_or(|l| l == language)) {
                 continue;
             }
             let code = SUBTITLE_LANGUAGES.iter().map(|(c, _, _)| *c).find(|c| *c == language).unwrap_or("");
@@ -3231,6 +3258,17 @@ impl Component for RenameWindow {
                 .into()
         };
         // a name in grey: needs no renaming, or cannot be renamed
+        // a new name that is the current one: light grey, not bold
+        let same = |text: String, r: i32| -> View {
+            TextBlock::new()
+                .text(text.clone())
+                .opacity(0.45)
+                .text_trimming(TextTrimming::CharacterEllipsis)
+                .vertical_alignment(VerticalAlignment::Center)
+                .grid_row(r)
+                .grid_column(4)
+                .tooltip(text)
+        };
         let dim = |text: String, r: i32, indent: f64| -> View {
             let t = TextBlock::new()
                 .text(text.clone())
@@ -3642,7 +3680,7 @@ impl Component for RenameWindow {
             });
             // the files already named right: in their place among the others, with a tick
             // the files already named right: a tick in front
-            let fine_row = |cells: &mut Vec<View>, row: &mut i32, name: String| {
+            let fine_row = |cells: &mut Vec<View>, row: &mut i32, name: String, language: Option<String>| {
                 *row += 1;
                 cells.push(line(*row));
                 cells.push(
@@ -3658,13 +3696,14 @@ impl Component for RenameWindow {
                     .text_trimming(TextTrimming::CharacterEllipsis)
                     .vertical_alignment(VerticalAlignment::Center);
                 cells.push(
-                    kind_name(None, t)
+                    with_language(kind_name(None, t), language.as_deref())
                         .grid_row(*row)
                         .grid_column(2)
-                        .grid_column_span(3)
                         .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
-                        .tooltip(name),
+                        .tooltip(name.clone()),
                 );
+                // the new name: the same, light grey
+                cells.push(same(name, *row));
             };
             for (i, item) in order {
                 let old = file_name(&item.src);
@@ -3721,7 +3760,7 @@ impl Component for RenameWindow {
                     None => {
                         // the name is right: a tick; its subtitles in the icons' column (still
                         // being found out: a ring; none to be had: ⚠; found: their own row)
-                        fine_row(&mut cells, &mut row, old);
+                        fine_row(&mut cells, &mut row, old, None);
                         match self.video_status(item) {
                             Status::Busy(why) => cells.push(
                                 ProgressRing::new()
@@ -3743,7 +3782,7 @@ impl Component for RenameWindow {
                     let timing = if self.config.timing.check { self.timing.get(&sub.from) } else { None };
                     let retime = matches!(timing, Some(Timing::Off { .. } | Timing::Unsure { .. }));
                     if sub.from == sub.to && !retime {
-                        fine_row(&mut cells, &mut row, file_name(&sub.from));
+                        fine_row(&mut cells, &mut row, file_name(&sub.from), episodist::subtitles::subtitle_language(&sub.from));
                         cells.extend(mark(row, timing_note(timing).into_iter().collect(), matches!(timing, Some(Timing::Checking))));
                         continue;
                     }
@@ -3752,7 +3791,15 @@ impl Component for RenameWindow {
                     cells.push(check(sub.checked, row, indent, Box::new(move |on| Msg::CheckSubtitle(g, i, c, on))));
                     let notes: Vec<(Level, String)> = clash_note(&sub.clash).into_iter().chain(timing_note(timing)).collect();
                     cells.extend(mark(row, notes, matches!(timing, Some(Timing::Checking))));
-                    cells.push(cell(file_name(&sub.from), row, 1, false, indent));
+                    let name = file_name(&sub.from);
+                    let t = TextBlock::new().text(name.clone()).text_trimming(TextTrimming::CharacterEllipsis).vertical_alignment(VerticalAlignment::Center);
+                    cells.push(
+                        with_language(kind_name(None, t), episodist::subtitles::subtitle_language(&sub.from).as_deref())
+                            .grid_row(row)
+                            .grid_column(2)
+                            .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
+                            .tooltip(name),
+                    );
                     cells.push(target(&sub.from, &sub.to, row));
                 }
                 // subtitles looked for on titulky.com: their own rows under the video
@@ -3789,7 +3836,8 @@ impl Component for RenameWindow {
                                     .margin(Thickness::new(8.0, 0.0, 0.0, 0.0))
                                     .vertical_alignment(VerticalAlignment::Center);
                                 let name = StackPanel::new().orientation(Orientation::Horizontal).children((
-                                    TextBlock::new().text(text).vertical_alignment(VerticalAlignment::Center),
+                                    TextBlock::new().text(text.clone()).vertical_alignment(VerticalAlignment::Center),
+                                    language_badge(code),
                                     source,
                                 ));
                                 cells.push(
@@ -3806,8 +3854,10 @@ impl Component for RenameWindow {
                                     .tooltip(tip)
                                     .into(),
                                 );
-                                if let Some(to) = self.fetch_shown(item, code, ext).filter(|to| Some(to) != now.as_ref()) {
-                                    cells.push(target(&item.src, &to, row));
+                                match self.fetch_shown(item, code, ext).filter(|to| Some(to) != now.as_ref()) {
+                                    Some(to) => cells.push(target(&item.src, &to, row)),
+                                    // kept as it is: the same name, light grey
+                                    None => cells.push(same(text.clone(), row)),
                                 }
                             }
                             _ => {}
@@ -4083,10 +4133,11 @@ impl Component for RenameWindow {
                             .into(),
                     ));
                 } else if others > 0 {
-                    // 1 titulky, 2–4 titulky, 5 titulků
+                    // counted as files: 1 soubor, 2–4 soubory, 5 souborů
                     let what = match others {
-                        1..=4 => tr("titulky beze změny se nekontrolují", "subtitles staying as they are are not checked"),
-                        _ => tr("titulků beze změny se nekontroluje", "subtitles staying as they are are not checked"),
+                        1 => tr("soubor titulků beze změny se nekontroluje", "subtitle file staying as it is is not checked"),
+                        2..=4 => tr("soubory titulků beze změny se nekontrolují", "subtitle files staying as they are are not checked"),
+                        _ => tr("souborů titulků beze změny se nekontroluje", "subtitle files staying as they are are not checked"),
                     };
                     bars.push(bar(
                         vec![TextBlock::new().text(format!("{others} {what}")).into()],
