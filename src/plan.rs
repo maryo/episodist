@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use crate::detect::{Detection, Sibling, detect};
-use crate::fsops;
+use crate::fsops::{self, Op};
 use crate::naming::{strip_numbering, SubtitleLanguage, Vars, is_placeholder, join_titles, norm, render, split_subtitle_tags, subtitle_name};
 use crate::parse::{EpisodeRef, Rules, ShowHint, parse_show_dir};
 use crate::tvmaze::{Client, Episode, Show};
@@ -53,6 +53,37 @@ pub enum Action {
     Skip(String),
 }
 
+/// A different file has the new name already.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OnConflict {
+    /// The new file gets a number: "06 - Title (2).mkv", subtitles "06 - Title.cs.2.srt"
+    #[default]
+    KeepBoth,
+    /// The file there goes to the Recycle Bin
+    Replace,
+}
+
+/// What the new name ran into.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Clash {
+    #[default]
+    None,
+    /// A different file has the name (given here); this one got a numbered name
+    KeptBoth(PathBuf),
+    /// A different file has the name; it goes to the Recycle Bin
+    Replaces(PathBuf),
+    /// The same file (same content) is there already: this one is a copy, to the Recycle Bin
+    Same(PathBuf),
+}
+
+impl Clash {
+    /// A different file was in the way (not a copy of this one)
+    pub fn is_conflict(&self) -> bool {
+        matches!(self, Clash::KeptBoth(_) | Clash::Replaces(_))
+    }
+}
+
 pub struct Item {
     pub src: PathBuf,
     pub action: Action,
@@ -69,6 +100,7 @@ pub struct Item {
     pub waiting: bool,
     /// The file is not in its folder of the library (moved there when moving is on)
     pub misplaced: bool,
+    pub clash: Clash,
 }
 
 /// A subtitle file named like the video ("X.mkv" + "X.cs.srt"), renamed together with it.
@@ -78,6 +110,7 @@ pub struct Companion {
     pub to: PathBuf,
     /// Selected for renaming; follows the video unless changed separately.
     pub checked: bool,
+    pub clash: Clash,
 }
 
 #[derive(Clone, Debug)]
@@ -167,6 +200,10 @@ pub struct Options<'a> {
     pub show_id: Option<u64>,
     /// Folders of the library, to move the files into
     pub library: Option<Library>,
+    /// When a different file has the new name
+    pub on_conflict: OnConflict,
+    /// New names given so far (also across folders: two downloads of one episode)
+    pub taken: HashSet<String>,
     /// TVmaze id remembered for a show name (config.json)
     pub remembered: &'a dyn Fn(&str) -> Option<u64>,
     pub choose: &'a mut ChooseShow<'a>,
@@ -375,7 +412,7 @@ pub fn plan_group(client: &Client, group: &Group, opts: &mut Options) -> Result<
 
     let paired = pair_lone_subtitle(group, &hint, opts.rules)?;
 
-    let mut taken = HashSet::new();
+    let mut taken = std::mem::take(&mut opts.taken);
     let ctx = FileCtx {
         show: &show,
         hint: &hint,
@@ -388,6 +425,7 @@ pub fn plan_group(client: &Client, group: &Group, opts: &mut Options) -> Result<
     for (src, kind) in &group.files {
         plan.items.push(plan_file(src, *kind, &ctx, opts, &mut taken));
     }
+    opts.taken = taken;
     plan.show = Some(show);
     plan.reason = reason;
     Ok(plan)
@@ -477,6 +515,7 @@ fn plan_file(src: &Path, kind: MediaKind, ctx: &FileCtx, opts: &Options, taken: 
         episode: None,
         waiting: false,
         misplaced: false,
+        clash: Clash::None,
     };
     let mut pending = None;
     let dir = src.parent().unwrap_or(Path::new("."));
@@ -568,20 +607,25 @@ fn plan_file(src: &Path, kind: MediaKind, ctx: &FileCtx, opts: &Options, taken: 
     };
 
     // The file itself
-    let new_name = match kind {
-        MediaKind::Video if ext.is_empty() => new_stem.clone(),
-        MediaKind::Video => format!("{new_stem}.{ext}"),
+    let place_as = |src: &Path, candidates: Vec<String>, numbered: &dyn Fn(u32) -> String, taken: &mut HashSet<String>| {
+        place(src, to_dir, candidates, numbered, opts.on_conflict, taken)
+    };
+    let (dst, clash) = match kind {
+        MediaKind::Video => {
+            let dot = if ext.is_empty() { String::new() } else { format!(".{ext}") };
+            match place_as(src, vec![format!("{new_stem}{dot}")], &|n| format!("{new_stem} ({n}){dot}"), taken) {
+                Ok(d) => d,
+                Err(why) => return skip(why),
+            }
+        }
         MediaKind::Subtitle => {
-            match pick_subtitle_name(src, to_dir, &new_stem, &tags, &ext, opts.subtitle_language, taken) {
-                Ok(n) => n,
+            let (candidates, numbered) = subtitle_names(&new_stem, &tags, &ext, opts.subtitle_language);
+            match place_as(src, candidates, &numbered, taken) {
+                Ok(d) => d,
                 Err(why) => return skip(why),
             }
         }
     };
-    let dst = to_dir.join(&new_name);
-    if let Err(why) = claim(src, &dst, taken) {
-        return skip(why);
-    }
 
     // Subtitles next to a video: "old.srt", "old.cs.srt", "old.en.forced.srt" …
     let mut companions = Vec::new();
@@ -594,14 +638,11 @@ fn plan_file(src: &Path, kind: MediaKind, ctx: &FileCtx, opts: &Options, taken: 
             let rest = file_name(&sub)[prefix.len()..].to_string();
             let (rest_stem, sub_ext) = rest.rsplit_once('.').unwrap_or(("", rest.as_str()));
             let sub_tags: Vec<&str> = rest_stem.split('.').filter(|t| !t.is_empty()).collect();
-            match pick_subtitle_name(&sub, to_dir, &new_stem, &sub_tags, sub_ext, opts.subtitle_language, taken) {
-                Ok(n) => {
-                    let to = to_dir.join(n);
-                    if let Err(why) = claim(&sub, &to, taken) {
-                        return skip(why);
-                    }
+            let (candidates, numbered) = subtitle_names(&new_stem, &sub_tags, sub_ext, opts.subtitle_language);
+            match place_as(&sub, candidates, &numbered, taken) {
+                Ok((to, clash)) => {
                     if to != sub {
-                        companions.push(Companion { from: sub, to, checked: true });
+                        companions.push(Companion { from: sub, to, checked: true, clash });
                     }
                 }
                 Err(why) => return skip(why),
@@ -619,15 +660,18 @@ fn plan_file(src: &Path, kind: MediaKind, ctx: &FileCtx, opts: &Options, taken: 
             episode: Some(info),
             waiting: false,
             misplaced,
+            clash,
         };
     }
     let checked = pending.is_none() || opts.allow_placeholder;
     for c in &mut companions {
-        c.checked = checked;
+        // a copy of what is there already goes to the Recycle Bin only when asked for
+        c.checked = checked && !matches!(c.clash, Clash::Same(_));
     }
     let waiting = pending.is_some();
     let note = pending.or(paired_note);
-    Item { src: src.to_path_buf(), action: Action::Rename(dst), companions, checked, note, episode: Some(info), waiting, misplaced }
+    let checked = checked && !matches!(clash, Clash::Same(_));
+    Item { src: src.to_path_buf(), action: Action::Rename(dst), companions, checked, note, episode: Some(info), waiting, misplaced, clash }
 }
 
 /// `title` appears in the (normalized) file name as whole words.
@@ -669,98 +713,121 @@ fn other_episode_titled<'a>(ctx: &FileCtx<'a>, season: u32, number: u32, stem_no
     others.first().map(|e| **e)
 }
 
-/// Subtitle name without the language code when asked to, but keep it when that would clash
-/// (e.g. both "cs" and "en" subtitles for one episode).
-fn pick_subtitle_name(
+/// Names for a subtitle, best first: without the language code when asked to, with it (when
+/// that clashes: "cs" and "en" subtitles of one episode, or older subtitles there), then numbered
+/// ("06 - Title.cs.2.srt").
+fn subtitle_names(new_stem: &str, tags: &[&str], ext: &str, lang: SubtitleLanguage) -> (Vec<String>, impl Fn(u32) -> String) {
+    let preferred = subtitle_name(new_stem, tags, ext, lang);
+    let kept = subtitle_name(new_stem, tags, ext, SubtitleLanguage::Keep);
+    let mut names = vec![preferred];
+    if !names.contains(&kept) {
+        names.push(kept.clone());
+    }
+    let numbered_base = kept.strip_suffix(&format!(".{ext}")).unwrap_or(&kept).to_string();
+    let ext = ext.to_string();
+    (names, move |n| format!("{numbered_base}.{n}.{ext}"))
+}
+
+/// Where `src` goes in `dir`: the first of `names` that no other planned file has. A different
+/// file there already: replaced (`Replace`), or the next name is tried (`KeepBoth`, after
+/// `names` the numbered ones). The same content there: this file is a copy.
+fn place(
     src: &Path,
     dir: &Path,
-    new_stem: &str,
-    tags: &[&str],
-    ext: &str,
-    lang: SubtitleLanguage,
-    taken: &HashSet<String>,
-) -> Result<String, String> {
-    let free = |name: &str| {
-        let p = dir.join(name);
-        !taken.contains(&key(&p)) && !exists_other(src, &p)
-    };
-    let preferred = subtitle_name(new_stem, tags, ext, lang);
-    if free(&preferred) {
-        return Ok(preferred);
+    names: Vec<String>,
+    numbered: &dyn Fn(u32) -> String,
+    on_conflict: OnConflict,
+    taken: &mut HashSet<String>,
+) -> Result<(PathBuf, Clash), String> {
+    let mut in_way: Option<PathBuf> = None;
+    let candidates = names.into_iter().chain((2..100).map(numbered));
+    for name in candidates {
+        let p = dir.join(&name);
+        // the file itself (also spelled in other letter case) is never in its own way; staying
+        // where it is, it is not "taken": another file coming there finds it on the disk
+        if key(&p) == key(src) {
+            return Ok((p, Clash::None));
+        }
+        if taken.contains(&key(&p)) {
+            continue;
+        }
+        let clash = if !p.exists() {
+            in_way.clone().map_or(Clash::None, Clash::KeptBoth)
+        } else if fsops::same_content(src, &p) {
+            Clash::Same(p.clone())
+        } else if on_conflict == OnConflict::Replace {
+            Clash::Replaces(p.clone())
+        } else {
+            in_way.get_or_insert(p);
+            continue;
+        };
+        taken.insert(key(&p));
+        return Ok((p, clash));
     }
-    let kept = subtitle_name(new_stem, tags, ext, SubtitleLanguage::Keep);
-    if lang == SubtitleLanguage::Remove && free(&kept) {
-        return Ok(kept);
-    }
-    Err(format!("\"{preferred}\" already exists"))
+    Err("no free name".into())
 }
 
 fn key(p: &Path) -> String {
     p.to_string_lossy().to_lowercase()
 }
 
-/// Reserve `dst` for `src`: no other planned file and no other existing file may have that name.
-fn claim(src: &Path, dst: &Path, taken: &mut HashSet<String>) -> Result<(), String> {
-    let name = file_name(dst);
-    if !taken.insert(key(dst)) {
-        return Err(format!("another file would also be named \"{name}\""));
-    }
-    if exists_other(src, dst) {
-        return Err(format!("\"{name}\" already exists"));
-    }
-    Ok(())
-}
-
-/// `dst` exists and is not just `src` spelled with different letter case.
-fn exists_other(src: &Path, dst: &Path) -> bool {
-    dst.exists() && key(dst) != key(src)
-}
-
-/// The checked renames and moves of the plans: (from, to).
-pub fn operations(plans: &[GroupPlan]) -> Vec<(PathBuf, PathBuf)> {
+/// What the checked files need: renames and moves (replacing a file there when chosen so), and
+/// copies of files already there to the Recycle Bin.
+pub fn operations(plans: &[GroupPlan]) -> Vec<Op> {
     let mut ops = Vec::new();
+    let mut add = |from: &PathBuf, to: &PathBuf, clash: &Clash| match clash {
+        Clash::Same(_) => ops.push(Op::Trash(from.clone())),
+        _ if from != to => ops.push(Op::Move { from: from.clone(), to: to.clone(), replace: matches!(clash, Clash::Replaces(_)) }),
+        _ => {}
+    };
     for item in plans.iter().flat_map(|p| &p.items) {
         let Action::Rename(dst) = &item.action else { continue };
-        let video = item.checked.then_some((&item.src, dst));
-        let subtitles = item.companions.iter().filter(|c| c.checked).map(|c| (&c.from, &c.to));
-        for (from, to) in video.into_iter().chain(subtitles) {
-            if from != to {
-                ops.push((from.clone(), to.clone()));
-            }
+        if item.checked {
+            add(&item.src, dst, &item.clash);
+        }
+        for c in item.companions.iter().filter(|c| c.checked) {
+            add(&c.from, &c.to, &c.clash);
         }
     }
     ops
 }
 
-/// Renames and moves the files; `progress` gets (bytes done, bytes in all). Then removes the
-/// folders left empty that were a release folder ("Show.S01.1080p…") or a season folder; no other
-/// folder, and nothing that is not empty. Gives back the ones done (from, to) and the errors.
-pub fn apply_ops(
-    ops: &[(PathBuf, PathBuf)],
-    rules: &Rules,
-    progress: &mut dyn FnMut(u64, u64),
-) -> (Vec<(PathBuf, PathBuf)>, Vec<String>) {
-    let total: u64 = ops.iter().map(|(from, _)| fsops::size(from)).sum();
-    let mut before = 0u64;
-    let mut done = Vec::new();
-    let mut errors = Vec::new();
-    let mut left = Vec::new();
-    for (from, to) in ops {
-        let file = fsops::size(from);
-        match fsops::move_file(from, to, &mut |n| progress(before + n, total)) {
+/// What `apply_ops` did.
+#[derive(Default, Debug)]
+pub struct Outcome {
+    /// Renamed or moved: (from, to)
+    pub moved: Vec<(PathBuf, PathBuf)>,
+    /// Copies put in the Recycle Bin
+    pub trashed: usize,
+    pub errors: Vec<String>,
+}
+
+/// Does `ops` (Windows: with the system's dialog when it takes a while, owned by `owner`). Then
+/// removes the folders left empty that were a release folder ("Show.S01.1080p…") or a season
+/// folder; no other folder, and nothing that is not empty.
+pub fn apply_ops(ops: &[Op], rules: &Rules, owner: isize) -> Outcome {
+    let mut out = Outcome::default();
+    let mut left: Vec<PathBuf> = Vec::new();
+    for (op, result) in ops.iter().zip(fsops::perform(ops, owner)) {
+        let from = match op {
+            Op::Move { from, .. } | Op::Trash(from) => from,
+        };
+        match result {
             Ok(()) => {
-                done.push((from.clone(), to.clone()));
-                if from.parent() != to.parent()
-                    && let Some(dir) = from.parent()
-                    && !left.contains(&dir.to_path_buf())
-                {
+                match op {
+                    Op::Move { from, to, .. } => out.moved.push((from.clone(), to.clone())),
+                    Op::Trash(_) => out.trashed += 1,
+                }
+                let moved_out = match op {
+                    Op::Move { from, to, .. } => from.parent() != to.parent(),
+                    Op::Trash(_) => true,
+                };
+                if moved_out && let Some(dir) = from.parent() && !left.iter().any(|d| d == dir) {
                     left.push(dir.to_path_buf());
                 }
             }
-            Err(e) => errors.push(format!("{}: {e}", from.display())),
+            Err(e) => out.errors.push(format!("{}: {e}", from.display())),
         }
-        before += file;
-        progress(before, total);
     }
     for dir in left {
         let name = file_name(&dir);
@@ -768,12 +835,12 @@ pub fn apply_ops(
             fsops::remove_if_empty(&dir);
         }
     }
-    (done, errors)
+    out
 }
 
 /// Renames (and moves) the checked files; gives back the ones done (from, to) and the errors.
-pub fn apply(plans: &[GroupPlan], rules: &Rules) -> (Vec<(PathBuf, PathBuf)>, Vec<String>) {
-    apply_ops(&operations(plans), rules, &mut |_, _| {})
+pub fn apply(plans: &[GroupPlan], rules: &Rules) -> Outcome {
+    apply_ops(&operations(plans), rules, 0)
 }
 
 #[cfg(test)]
@@ -826,6 +893,43 @@ mod tests {
             paired: None,
         };
         f(&ctx);
+    }
+
+    #[test]
+    fn clashes_keep_both_replace_or_same() {
+        let dir = std::env::temp_dir().join(format!("episodist-clash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |n: &str, t: &str| std::fs::write(dir.join(n), t).unwrap();
+        write("new.mkv", "new");
+        write("06 - Title.mkv", "old");
+        let video = |on: OnConflict| {
+            let names = vec!["06 - Title.mkv".to_string()];
+            place(&dir.join("new.mkv"), &dir, names, &|n| format!("06 - Title ({n}).mkv"), on, &mut HashSet::new()).unwrap()
+        };
+        assert_eq!(video(OnConflict::KeepBoth), (dir.join("06 - Title (2).mkv"), Clash::KeptBoth(dir.join("06 - Title.mkv"))));
+        assert_eq!(video(OnConflict::Replace), (dir.join("06 - Title.mkv"), Clash::Replaces(dir.join("06 - Title.mkv"))));
+        write("06 - Title.mkv", "new");
+        assert_eq!(video(OnConflict::KeepBoth), (dir.join("06 - Title.mkv"), Clash::Same(dir.join("06 - Title.mkv"))));
+
+        // subtitles: without the code, then with it, then numbered
+        write("x.cs.srt", "a");
+        write("06 - Title.srt", "b");
+        let sub = |on: OnConflict| {
+            let (names, numbered) = subtitle_names("06 - Title", &["cs"], "srt", SubtitleLanguage::Remove);
+            place(&dir.join("x.cs.srt"), &dir, names, &numbered, on, &mut HashSet::new()).unwrap()
+        };
+        assert_eq!(sub(OnConflict::KeepBoth), (dir.join("06 - Title.cs.srt"), Clash::KeptBoth(dir.join("06 - Title.srt"))));
+        assert_eq!(sub(OnConflict::Replace).1, Clash::Replaces(dir.join("06 - Title.srt")));
+        write("06 - Title.cs.srt", "c");
+        assert_eq!(sub(OnConflict::KeepBoth).0, dir.join("06 - Title.cs.2.srt"));
+        // a file planned under a name is not replaced by another planned file
+        let mut taken = HashSet::new();
+        taken.insert(key(&dir.join("06 - Title.mkv")));
+        let names = vec!["06 - Title.mkv".to_string()];
+        let (p, _) = place(&dir.join("new.mkv"), &dir, names, &|n| format!("06 - Title ({n}).mkv"), OnConflict::Replace, &mut taken).unwrap();
+        assert_eq!(p, dir.join("06 - Title (2).mkv"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

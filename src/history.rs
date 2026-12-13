@@ -60,33 +60,38 @@ pub fn last(path: &Path) -> Option<Batch> {
 
 /// Gives the files of the last renaming their names back and forgets it. A file renamed or
 /// removed since, or whose old name is taken by now, is left as it is (and reported).
-pub fn undo_last(path: &Path) -> Result<(usize, Vec<String>)> {
+pub fn undo_last(path: &Path, owner: isize) -> Result<(usize, Vec<String>)> {
     let mut batches = load(path);
     let Some(batch) = batches.pop() else { return Ok((0, Vec::new())) };
-    let mut done = 0;
     let mut errors = Vec::new();
     // backwards: a file renamed twice in one go (a → b, b → c) comes back in the right order
+    let mut ops = Vec::new();
     for (from, to) in batch.renames.iter().rev() {
         if !to.exists() {
             errors.push(format!("{}: not there any more", to.display()));
         } else if from.exists() {
             errors.push(format!("{}: the old name is taken", from.display()));
         } else {
-            // back into its folder (made again if it was removed); a folder of the library left
-            // empty by this (season, then show) goes away
-            match crate::fsops::move_file(to, from, &mut |_| {}) {
-                Ok(()) => {
-                    done += 1;
-                    if to.parent() != from.parent()
-                        && let Some(season) = to.parent()
-                        && crate::fsops::remove_if_empty(season)
-                        && let Some(show) = season.parent()
-                    {
-                        crate::fsops::remove_if_empty(show);
-                    }
+            ops.push(crate::fsops::Op::Move { from: to.clone(), to: from.clone(), replace: false });
+        }
+    }
+    // back into their folders (made again if they were removed), as the system moves files
+    let mut done = 0;
+    for (op, result) in ops.iter().zip(crate::fsops::perform(&ops, owner)) {
+        let crate::fsops::Op::Move { from: to, to: from, .. } = op else { continue };
+        match result {
+            Ok(()) => {
+                done += 1;
+                // a folder of the library left empty by this (season, then show) goes away
+                if to.parent() != from.parent()
+                    && let Some(season) = to.parent()
+                    && crate::fsops::remove_if_empty(season)
+                    && let Some(show) = season.parent()
+                {
+                    crate::fsops::remove_if_empty(show);
                 }
-                Err(e) => errors.push(format!("{}: {e}", to.display())),
             }
+            Err(e) => errors.push(format!("{}: {e}", to.display())),
         }
     }
     save(path, &batches)?;
@@ -110,13 +115,13 @@ mod tests {
         std::fs::remove_file(&c).unwrap();
         record(&history, vec![(a.clone(), b.clone()), (dir.join("x.mkv"), c.clone())]).unwrap();
         assert_eq!(last(&history).unwrap().renames.len(), 2);
-        let (done, errors) = undo_last(&history).unwrap();
+        let (done, errors) = undo_last(&history, 0).unwrap();
         assert_eq!(done, 1);
         assert_eq!(errors.len(), 1);
         assert!(a.exists() && !b.exists());
         assert!(last(&history).is_none());
         // nothing more to undo
-        assert_eq!(undo_last(&history).unwrap().0, 0);
+        assert_eq!(undo_last(&history, 0).unwrap().0, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

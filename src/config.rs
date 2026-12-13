@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use crate::naming::{DEFAULT_TEMPLATE, SubtitleLanguage, norm};
+use crate::plan::OnConflict;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -52,6 +53,8 @@ pub struct Naming {
     pub ignore_minor_differences: bool,
     /// Use generic titles like "Episode 3" / "Odcinek 3" as titles (otherwise the title is left out)
     pub keep_generic_titles: bool,
+    /// A different file has the new name: keep both (number the new one) or replace it
+    pub on_conflict: OnConflict,
 }
 
 impl Default for Naming {
@@ -63,6 +66,7 @@ impl Default for Naming {
             subtitle_language: SubtitleLanguage::Keep,
             ignore_minor_differences: true,
             keep_generic_titles: false,
+            on_conflict: OnConflict::KeepBoth,
         }
     }
 }

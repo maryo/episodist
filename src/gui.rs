@@ -8,7 +8,7 @@ use std::time::Duration;
 use episodist::config::Config;
 use episodist::naming::{PRESETS, SubtitleLanguage, Vars, has_language_code, norm, render, validate};
 use episodist::parse::{Rules, ShowHint};
-use episodist::plan::{Action, Group, GroupPlan, MediaKind, Options, apply_ops, collect, operations, plan_group};
+use episodist::plan::{Action, Clash, Group, GroupPlan, MediaKind, OnConflict, Options, Outcome, apply_ops, collect, operations, plan_group};
 use episodist::tvmaze::{Client, Show};
 use windows_reactor::*;
 
@@ -128,6 +128,59 @@ fn target_dir(plan: &GroupPlan) -> PathBuf {
             _ => None,
         })
         .unwrap_or_else(|| plan.dir.clone())
+}
+
+/// Files of one show that end up in one folder share one section, wherever they come from (a
+/// release folder in Downloads and the season folder in the library both go to "Season 1"). The
+/// files go to the section of that folder itself, or to the first; the other sections are left
+/// empty (not shown), so the sections keep their numbers.
+fn merge_by_target(mut plans: Vec<GroupPlan>) -> Vec<GroupPlan> {
+    let mut by_target: Vec<(u64, PathBuf, Vec<usize>)> = Vec::new();
+    for (g, p) in plans.iter().enumerate() {
+        let (Some(show), None) = (&p.show, &p.error) else { continue };
+        let target = target_dir(p);
+        match by_target.iter_mut().find(|(id, t, _)| *id == show.id && *t == target) {
+            Some((_, _, gs)) => gs.push(g),
+            None => by_target.push((show.id, target, vec![g])),
+        }
+    }
+    for (_, target, gs) in by_target.into_iter().filter(|(_, _, gs)| gs.len() > 1) {
+        let into = gs.iter().copied().find(|&g| plans[g].dir == target).unwrap_or(gs[0]);
+        for g in gs.into_iter().filter(|&g| g != into) {
+            let items = std::mem::take(&mut plans[g].items);
+            plans[into].items.extend(items);
+        }
+    }
+    plans
+}
+
+/// A section whose files went to another one (`merge_by_target`).
+fn merged_away(p: &GroupPlan) -> bool {
+    p.items.is_empty() && p.error.is_none() && p.show.is_some()
+}
+
+/// Why a file's new name is as it is, when it ran into another file.
+fn clash_text(clash: &Clash) -> Option<String> {
+    Some(match clash {
+        Clash::None => return None,
+        Clash::KeptBoth(p) => format!(
+            "„{}“ {}",
+            file_name(p),
+            tr("už existuje. Ponechají se oba, tento soubor dostane číslo.", "is there already. Both are kept; this file gets a number.")
+        ),
+        Clash::Replaces(p) => format!(
+            "{} „{}“, {}",
+            tr("Nahradí", "Replaces"),
+            file_name(p),
+            tr("ten půjde do Koše.", "which goes to the Recycle Bin.")
+        ),
+        Clash::Same(p) => format!(
+            "{} („{}“). {}",
+            tr("Stejný soubor už tu je", "The same file is there already"),
+            file_name(p),
+            tr("Po zaškrtnutí půjde tahle kopie do Koše.", "Checked, this copy goes to the Recycle Bin.")
+        ),
+    })
 }
 
 /// Breaks a text into lines of at most about `width` characters (a tooltip cuts a long line off).
@@ -321,6 +374,7 @@ struct Settings {
     ids: HashMap<String, u64>,
     /// The library's folders (files moved there when moving is on)
     library: Option<episodist::plan::Library>,
+    on_conflict: OnConflict,
 }
 
 struct Ambiguous {
@@ -353,6 +407,8 @@ fn plan_all(engine: &Engine, s: &Settings, progress: &dyn Fn(usize, usize, &str)
         show_name: None,
         show_id: None,
         library: s.library.clone(),
+        on_conflict: s.on_conflict,
+        taken: Default::default(),
         remembered: &remembered,
         choose: &mut choose,
     };
@@ -428,9 +484,12 @@ enum Msg {
     // the library's folder: pick it; its folders (index of a preset)
     LibraryPick,
     Structure(Option<usize>),
-    // moving files: bytes done, bytes in all; then what was done
-    Moving(u64, u64),
-    Renamed(Slot<(Vec<(PathBuf, PathBuf)>, Vec<String>)>),
+    // renamed and moved (the system shows its dialog when it takes a while): what was done
+    Renamed(Slot<Outcome>),
+    // undone: how many, the problems (or why not at all)
+    Undone(Slot<Result<(usize, Vec<String>), String>>),
+    // a different file has the new name: keep both (0) or replace it (1); remembered
+    OnConflict(Option<usize>),
     // settings: open, closed, the language (0 as Windows, 1 Czech, 2 English), generic titles left out
     SettingsOpen,
     SettingsClosed,
@@ -498,8 +557,10 @@ struct RenameWindow {
     menu_busy: bool,
     /// The settings dialog is open
     settings: bool,
-    /// Renaming / moving in the background: (bytes done, bytes in all)
-    moving: Option<(u64, u64)>,
+    /// Renaming / moving (or undoing) in the background
+    moving: bool,
+    /// The renaming being undone (its files are shown where they come back)
+    undoing: Option<episodist::history::Batch>,
     /// Asking Windows whether the menu entry is there, or adding / taking it out
     menu_task: Option<ComponentTask>,
     /// Planning: folders done, of all, the show now
@@ -543,6 +604,7 @@ impl RenameWindow {
                 structure: self.config.library.structure.clone(),
                 move_files: self.config.library.move_files,
             }),
+            on_conflict: self.config.naming.on_conflict,
         }
     }
 
@@ -753,30 +815,23 @@ impl RenameWindow {
         (rename, ok, skipped)
     }
 
-    /// Renames and moves the checked files in the background (moving to another drive copies,
-    /// which takes a while: a bar shows how far it is).
+    /// Renames and moves the checked files in the background, with the system's own file
+    /// operations: its dialog (progress, time left) shows when it takes a while, as in Explorer.
     fn do_rename(&mut self, context: &ComponentContext<Self>) {
-        if self.moving.is_some() {
+        if self.moving {
             return;
         }
         let ops = operations(&self.plans);
         let Some(engine) = self.engine.clone() else { return };
-        self.moving = Some((0, 0));
-        let report = context.completion();
+        self.moving = true;
+        let owner = own_window().0 as isize;
         self.task = Some(context.spawn_background(move |_| {
-            let mut last = std::time::Instant::now();
-            let mut progress = |done: u64, total: u64| {
-                if last.elapsed().as_millis() > 150 {
-                    last = std::time::Instant::now();
-                    let _ = report.clone().complete(Msg::Moving(done, total));
-                }
-            };
-            let result = apply_ops(&ops, &engine.rules, &mut progress);
-            Msg::Renamed(Arc::new(Mutex::new(Some(result))))
+            Msg::Renamed(Arc::new(Mutex::new(Some(apply_ops(&ops, &engine.rules, owner)))))
         }));
     }
 
-    fn after_rename(&mut self, done: Vec<(PathBuf, PathBuf)>, errors: Vec<String>, context: &ComponentContext<Self>) {
+    fn after_rename(&mut self, out: Outcome, context: &ComponentContext<Self>) {
+        let Outcome { moved: done, trashed, errors } = out;
         let count = done.len();
         // Files given by name are known by their new names from now on; files moved into the
         // library are shown there (their folders), and what is gone (an emptied release folder) goes.
@@ -819,7 +874,11 @@ impl RenameWindow {
         if let Err(e) = self.config.save(&self.config_path) {
             problems.push(format!("config.json: {e:#}"));
         }
-        self.notice = Some(format!("{} {count}.", tr("Přejmenováno souborů:", "Files renamed:")));
+        let mut notice = format!("{} {count}.", tr("Přejmenováno souborů:", "Files renamed:"));
+        if trashed > 0 {
+            notice += &format!(" {} {trashed}.", tr("Kopií do Koše:", "Copies to the Recycle Bin:"));
+        }
+        self.notice = Some(notice);
         // what is left (failed, unchecked) shows in the new plan
         self.load(context);
         if !problems.is_empty() {
@@ -827,10 +886,26 @@ impl RenameWindow {
         }
     }
 
+    /// Gives the last renamed files their names back, in the background (moving back from the
+    /// library may copy across drives: the system's dialog shows then).
     fn do_undo(&mut self, context: &ComponentContext<Self>) {
         let Some(h) = self.history.clone() else { return };
-        let batch = episodist::history::last(&h);
-        match episodist::history::undo_last(&h) {
+        if self.moving {
+            return;
+        }
+        self.moving = true;
+        self.undoing = episodist::history::last(&h);
+        let owner = own_window().0 as isize;
+        self.task = Some(context.spawn_background(move |_| {
+            let result = episodist::history::undo_last(&h, owner).map_err(|e| format!("{e:#}"));
+            Msg::Undone(Arc::new(Mutex::new(Some(result))))
+        }));
+    }
+
+    fn after_undo(&mut self, result: Result<(usize, Vec<String>), String>, context: &ComponentContext<Self>) {
+        let Some(h) = self.history.clone() else { return };
+        let batch = self.undoing.take();
+        match result {
             Ok((done, problems)) => {
                 if let Some(batch) = batch {
                     for (from, to) in &batch.renames {
@@ -855,7 +930,7 @@ impl RenameWindow {
                     self.error = Some(problems.join("\n"));
                 }
             }
-            Err(e) => self.error = Some(format!("{e:#}")),
+            Err(e) => self.error = Some(e),
         }
     }
 
@@ -960,7 +1035,7 @@ impl RenameWindow {
         const F5: u32 = 0x74;
         const O: u32 = 0x4f;
         match (key, control) {
-            (ENTER, true) if !self.loading && self.moving.is_none() && self.counts().0 > 0 => self.do_rename(context),
+            (ENTER, true) if !self.loading && !self.moving && self.counts().0 > 0 => self.do_rename(context),
             (O, true) if !self.loading => self.update(Msg::Browse, context),
             (F5, _) if !self.paths.is_empty() => self.update(Msg::Refresh, context),
             (ENTER, false) if self.custom.is_some() => self.update(Msg::CustomDone, context),
@@ -1123,7 +1198,8 @@ impl Component for RenameWindow {
             menu: None,
             menu_busy: false,
             settings: false,
-            moving: None,
+            moving: false,
+            undoing: None,
             menu_task: None,
             history: episodist::history::default_path(),
             last_renamed: 0,
@@ -1174,7 +1250,7 @@ impl Component for RenameWindow {
                             }
                         }
                         self.unchecked.clear();
-                        self.plans = planned.plans;
+                        self.plans = merge_by_target(planned.plans);
                         self.pending = planned.ambiguous;
                     }
                     Some(Err(e)) => self.error = Some(e),
@@ -1457,13 +1533,28 @@ impl Component for RenameWindow {
                 }
             }
             Msg::Structure(None) => {}
-            Msg::Moving(done, total) => self.moving = Some((done, total)),
             Msg::Renamed(slot) => {
-                if let Some((done, errors)) = take(&slot) {
-                    self.moving = None;
-                    self.after_rename(done, errors, context);
+                if let Some(out) = take(&slot) {
+                    self.moving = false;
+                    self.after_rename(out, context);
                 }
             }
+            Msg::Undone(slot) => {
+                if let Some(result) = take(&slot) {
+                    self.moving = false;
+                    self.after_undo(result, context);
+                }
+            }
+            Msg::OnConflict(Some(n)) => {
+                let on = if n == 1 { OnConflict::Replace } else { OnConflict::KeepBoth };
+                if on != self.config.naming.on_conflict {
+                    self.config.naming.on_conflict = on;
+                    let _ = self.config.save(&self.config_path);
+                    self.unchecked = self.unchecked_now();
+                    self.replan(context);
+                }
+            }
+            Msg::OnConflict(None) => {}
             Msg::MenuOfferNo => {
                 self.config.menu_offer_dismissed = true;
                 let _ = self.config.save(&self.config_path);
@@ -1603,20 +1694,21 @@ impl Component for RenameWindow {
                     need_old = need_old.max(file_name(&item.src).chars().count());
                     need_new = need_new.max(self.new_label(&item.src, dst).0.chars().count() + file_name(dst).chars().count());
                 }
-                Action::Skip(_) => need_old = need_old.max(file_name(&item.src).chars().count()),
-                Action::Unchanged => {}
+                // named right (shown under a folded show too): its name needs the room as well
+                Action::Skip(_) | Action::Unchanged => need_old = need_old.max(file_name(&item.src).chars().count()),
             }
             for c in &item.companions {
                 need_old = need_old.max(file_name(&c.from).chars().count());
                 need_new = need_new.max(self.new_label(&c.from, &c.to).0.chars().count() + file_name(&c.to).chars().count());
             }
         }
-        let (need_old, need_new) = (need_old as f64 * 7.4, need_new as f64 * 7.8);
+        // never narrower than the column titles (all named right: nothing new to show)
+        let (need_old, need_new) = (need_old.max(16) as f64 * 7.4, need_new.max(12) as f64 * 7.8);
         // first column: ▾ / ▸ to fold a show's section (none with one show)
         // shows with several seasons: one line for the show, its seasons under it (one more fold)
         let mut per_show: HashMap<String, Vec<usize>> = HashMap::new();
         for (g, p) in self.plans.iter().enumerate() {
-            if !self.is_pending(g) {
+            if !self.is_pending(g) && !merged_away(p) {
                 per_show.entry(show_key(p)).or_default().push(g);
             }
         }
@@ -1815,8 +1907,9 @@ impl Component for RenameWindow {
             let plan = &self.plans[g];
             // the files sit a step right of their show's line (the same under a season)
             let indent = 16.0;
-            // the shows still to be picked are in their own list above the table
-            if self.is_pending(g) {
+            // the shows still to be picked are in their own list above the table; a section whose
+            // files went to another one has no line
+            if self.is_pending(g) || merged_away(plan) {
                 continue;
             }
             let todo = plan.items.iter().any(|i| match &i.action {
@@ -2114,8 +2207,10 @@ impl Component for RenameWindow {
                         cells.push(line(row));
                         if checkable {
                             cells.push(check(item.checked, row, indent, Box::new(move |on| Msg::Check(g, i, on))));
-                            if let Some(n) = &note {
-                                cells.push(icon(note_text(n), row, false));
+                            // ran into another file: amber; just so you know: blue
+                            let texts: Vec<String> = note.iter().map(|n| note_text(n)).chain(clash_text(&item.clash)).collect();
+                            if !texts.is_empty() {
+                                cells.push(icon(texts.join("\n\n"), row, item.clash.is_conflict()));
                             }
                         } else {
                             cells.push(warn(row, indent, note.as_deref().map(note_text).unwrap_or_default()));
@@ -2142,6 +2237,9 @@ impl Component for RenameWindow {
                     row += 1;
                     cells.push(line(row));
                     cells.push(check(sub.checked, row, indent, Box::new(move |on| Msg::CheckSubtitle(g, i, c, on))));
+                    if let Some(t) = clash_text(&sub.clash) {
+                        cells.push(icon(t, row, sub.clash.is_conflict()));
+                    }
                     cells.push(cell(file_name(&sub.from), row, 1, false, indent));
                     cells.push(target(&sub.from, &sub.to, row));
                 }
@@ -2304,8 +2402,60 @@ impl Component for RenameWindow {
                 ScrollViewer::new().horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled).content(table),
             );
             let mut parts: Vec<View> = Vec::new();
+            // above the table: shows to pick, then what to do with files already there
+            let mut bars: Vec<View> = Vec::new();
             if let Some(p) = pick_bar {
-                parts.push(card().content(p).into());
+                bars.push(card().content(p).into());
+            }
+            let conflicts = self
+                .plans
+                .iter()
+                .flat_map(|p| &p.items)
+                .map(|i| usize::from(i.clash.is_conflict()) + i.companions.iter().filter(|c| c.clash.is_conflict()).count())
+                .sum::<usize>();
+            if conflicts > 0 {
+                // 1 soubor už v cíli existuje, 2 soubory … existují, 5 souborů … existuje
+                let text = match conflicts {
+                    1 => tr("1 soubor už v cíli existuje", "1 file is there already").to_string(),
+                    2..=4 => format!("{conflicts} {}", tr("soubory už v cíli existují", "files are there already")),
+                    _ => format!("{conflicts} {}", tr("souborů už v cíli existuje", "files are there already")),
+                };
+                // (its own box: a second background on the card's box breaks the checkboxes' drawing)
+                bars.push(
+                    Border::new()
+                        .background(Color::argb(0x26, 0xD2, 0x92, 0x00))
+                        .border_brush(ThemeBrush::CardStroke)
+                        .border_thickness(Thickness::uniform(1.0))
+                        .corner_radius(CornerRadius::uniform(6.0))
+                        .padding(Thickness::new(10.0, 6.0, 8.0, 6.0))
+                        .content(
+                            Grid::new()
+                                .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+                                .column_spacing(10.0)
+                                .children((
+                                    glyph_text("\u{E7BA}", 16.0, Color::rgb(0xD2, 0x92, 0x00).into())
+                                        .vertical_alignment(VerticalAlignment::Center),
+                                    TextBlock::new().grid_column(1).text(text).vertical_alignment(VerticalAlignment::Center),
+                                    ComboBox::new()
+                                        .grid_column(2)
+                                        .min_width(220.0)
+                                        .items_source(vec![
+                                            tr("Ponechat oba", "Keep both").to_string(),
+                                            tr("Nahradit (staré do Koše)", "Replace (old to the Recycle Bin)").to_string(),
+                                        ])
+                                        .selected_index(Some(match self.config.naming.on_conflict {
+                                            OnConflict::KeepBoth => 0,
+                                            OnConflict::Replace => 1,
+                                        }))
+                                        .is_enabled(!self.loading && !self.moving)
+                                        .on_selection_changed(context.callback(Msg::OnConflict)),
+                                )),
+                        )
+                        .into(),
+                );
+            }
+            if !bars.is_empty() {
+                parts.push(StackPanel::new().spacing(6.0).children(bars).into());
             }
             parts.push(table_header.grid_row(1).margin(Thickness::new(1.0, 2.0, 1.0, -4.0)).into());
             parts.push(table_card.into());
@@ -2331,18 +2481,10 @@ impl Component for RenameWindow {
             None
         };
         let mut left_parts: Vec<View> = Vec::new();
-        if let Some((done, total)) = self.moving {
-            let gb = |b: u64| format!("{:.1}", b as f64 / 1e9).replace('.', if czech() { "," } else { "." });
-            let (bar, text) = if total == 0 {
-                (ProgressBar::new().is_indeterminate(true), tr("Přejmenovávám…", "Renaming…").to_string())
-            } else {
-                (
-                    ProgressBar::new().maximum(total as f64).value(done as f64),
-                    format!("{} {} / {} GB", tr("Přesouvám", "Moving"), gb(done), gb(total)),
-                )
-            };
-            left_parts.push(bar.width(200.0).vertical_alignment(VerticalAlignment::Center).into());
-            left_parts.push(TextBlock::new().text(text).vertical_alignment(VerticalAlignment::Center).into());
+        if self.moving {
+            // the system's own dialog shows the progress when it takes a while
+            left_parts.push(ProgressRing::new().is_active(true).width(16.0).height(16.0).vertical_alignment(VerticalAlignment::Center).into());
+            left_parts.push(TextBlock::new().text(tr("Přejmenovávám…", "Renaming…")).vertical_alignment(VerticalAlignment::Center).into());
         } else if let Some(root) = &self.config.library.root
             && self.plans.iter().flat_map(|p| &p.items).any(|i| i.misplaced)
         {
@@ -2357,7 +2499,7 @@ impl Component for RenameWindow {
             );
         }
         if let Some(l) = language
-            && self.moving.is_none()
+            && !self.moving
         {
             left_parts.push(l.into());
         }
@@ -2381,7 +2523,7 @@ impl Component for RenameWindow {
                     .min_width(120.0)
                     .style(ButtonStyle::Accent)
                     .content(if rename > 0 { format!("{} ({rename})", tr("Přejmenovat", "Rename")) } else { tr("Přejmenovat", "Rename").to_string() })
-                    .is_enabled(!self.loading && self.moving.is_none() && rename > 0)
+                    .is_enabled(!self.loading && !self.moving && rename > 0)
                     .on_click(context.callback(|()| Msg::Rename))
                     .tooltip("Ctrl+Enter"),
                 Button::new()

@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use episodist::config::Config;
 use episodist::naming::{PRESETS, SubtitleLanguage, Vars, render, validate};
 use episodist::parse::{Rules, ShowHint};
-use episodist::plan::{Action, GroupPlan, Item, Options, apply, collect, plan_group};
+use episodist::plan::{Action, Clash, GroupPlan, Item, OnConflict, Options, apply, collect, plan_group};
 use episodist::tvmaze::Show;
 
 #[derive(Parser)]
@@ -20,6 +20,14 @@ struct Cli {
     config: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ConflictArg {
+    /// The new file gets a number: "06 - Title (2).mkv"
+    KeepBoth,
+    /// The file there goes to the Recycle Bin
+    Replace,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -77,6 +85,9 @@ enum Command {
         /// Leave the files in their folders
         #[arg(long)]
         no_move: bool,
+        /// A different file has the new name already: keep both or replace it (remembered)
+        #[arg(long, value_enum)]
+        on_conflict: Option<ConflictArg>,
         /// The library folder, e.g. "E:\\TV Shows" (remembered)
         #[arg(long)]
         library: Option<PathBuf>,
@@ -187,7 +198,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 println!("Nothing changed.");
                 return Ok(ExitCode::SUCCESS);
             }
-            let (done, errors) = episodist::history::undo_last(&history)?;
+            let (done, errors) = episodist::history::undo_last(&history, 0)?;
             for e in &errors {
                 eprintln!("skipped: {e}");
             }
@@ -208,6 +219,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             refresh,
             r#move,
             no_move,
+            on_conflict,
             library,
         } => {
             if let Some(root) = library {
@@ -228,6 +240,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 None => config.naming.subtitle_language,
             };
             let ignore_minor_differences = config.naming.ignore_minor_differences && !exact;
+            let on_conflict = match on_conflict {
+                Some(ConflictArg::KeepBoth) => OnConflict::KeepBoth,
+                Some(ConflictArg::Replace) => OnConflict::Replace,
+                None => config.naming.on_conflict,
+            };
             let req = Request {
                 paths,
                 yes,
@@ -241,6 +258,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 ignore_minor_differences,
                 refresh,
                 move_files,
+                on_conflict,
             };
             rename(req, &rules, &mut config, &config_path)
         }
@@ -260,6 +278,7 @@ struct Request {
     ignore_minor_differences: bool,
     refresh: bool,
     move_files: bool,
+    on_conflict: OnConflict,
 }
 
 /// `--format 2` = second preset, `--format "{show} …"` = own template, nothing = last used.
@@ -344,6 +363,8 @@ fn rename(req: Request, rules: &Rules, config: &mut Config, config_path: &Path) 
             structure: config.library.structure.clone(),
             move_files: req.move_files,
         }),
+        on_conflict: req.on_conflict,
+        taken: Default::default(),
         remembered: &remembered,
         choose: &mut choose,
     };
@@ -357,13 +378,17 @@ fn rename(req: Request, rules: &Rules, config: &mut Config, config_path: &Path) 
 
     let count = |f: &dyn Fn(&Item) -> bool| plans.iter().flat_map(|p| &p.items).filter(|i| f(i)).count();
     let to_rename = count(&|i| i.checked && matches!(i.action, Action::Rename(_)));
-    let waiting = count(&|i| !i.checked && matches!(i.action, Action::Rename(_)));
+    let copies = count(&|i| matches!(i.clash, Clash::Same(_)));
+    let waiting = count(&|i| !i.checked && matches!(i.action, Action::Rename(_))) - copies;
     let unchanged = count(&|i| matches!(i.action, Action::Unchanged));
     let skipped = count(&|i| matches!(i.action, Action::Skip(_)));
     let failed_groups = plans.iter().filter(|p| p.error.is_some()).count();
     let mut summary = format!("\n{to_rename} to rename, {unchanged} already named correctly, {skipped} skipped");
     if waiting > 0 {
         summary += &format!(", {waiting} waiting for a title (rename anyway with --allow-placeholder)");
+    }
+    if copies > 0 {
+        summary += &format!(", {copies} already there (the same file; left as it is)");
     }
     println!("{summary}");
 
@@ -384,13 +409,17 @@ fn rename(req: Request, rules: &Rules, config: &mut Config, config_path: &Path) 
         }
     }
 
-    let (done, errors) = apply(&plans, rules);
+    let out = apply(&plans, rules);
+    let errors = out.errors;
     for e in &errors {
         eprintln!("error: {e}");
     }
-    println!("Renamed {} file(s). To undo: episodist undo", done.len());
+    println!("Renamed {} file(s). To undo: episodist undo", out.moved.len());
+    if out.trashed > 0 {
+        println!("Copies of files already there put in the Recycle Bin: {}", out.trashed);
+    }
     if let Some(history) = episodist::history::default_path()
-        && let Err(e) = episodist::history::record(&history, done)
+        && let Err(e) = episodist::history::record(&history, out.moved)
     {
         eprintln!("warning: cannot keep the names for undo: {e:#}");
     }
@@ -400,6 +429,7 @@ fn rename(req: Request, rules: &Rules, config: &mut Config, config_path: &Path) 
     config.naming.subtitle_language = req.subtitle_language;
     config.naming.keep_generic_titles = req.keep_generic_titles;
     config.library.move_files = req.move_files;
+    config.naming.on_conflict = req.on_conflict;
     for p in plans.iter().filter(|p| p.chosen_by_user) {
         if let Some(show) = &p.show {
             config.remember_show(&p.hint.name, show.id, &show.label());
@@ -448,14 +478,25 @@ fn print_plan(plan: &GroupPlan, hint_source: &str) {
                 if let Some(note) = &item.note {
                     println!("    ({note})");
                 }
+                print_clash(&item.clash);
                 for c in &item.companions {
                     let (from, to) = (&c.from, &c.to);
                     println!("    {}\n      → {}", file_name(from), shown(from, to));
+                    print_clash(&c.clash);
                 }
             }
             Action::Unchanged => println!("  = {old}"),
             Action::Skip(why) => println!("  ! {old}: {why}"),
         }
+    }
+}
+
+fn print_clash(clash: &Clash) {
+    match clash {
+        Clash::None => {}
+        Clash::KeptBoth(p) => println!("      (\"{}\" is there already: both kept)", file_name(p)),
+        Clash::Replaces(p) => println!("      (replaces \"{}\", which goes to the Recycle Bin)", file_name(p)),
+        Clash::Same(_) => println!("      (the same file is there already: this copy goes to the Recycle Bin)"),
     }
 }
 
