@@ -159,6 +159,31 @@ fn merged_away(p: &GroupPlan) -> bool {
     p.items.is_empty() && p.error.is_none() && p.show.is_some()
 }
 
+/// How important a note about a file is (the icon shows the first).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Level {
+    Warning,
+    Retime,
+    Info,
+    Fine,
+}
+
+/// A file in the way: a warning; the same file there: just so you know.
+fn clash_note(clash: &Clash) -> Option<(Level, String)> {
+    clash_text(clash).map(|t| (if clash.is_conflict() { Level::Warning } else { Level::Info }, t))
+}
+
+/// What the subtitles' timing check found.
+fn timing_note(t: Option<&Timing>) -> Option<(Level, String)> {
+    Some(match t? {
+        Timing::Checking => return None,
+        Timing::Fine => (Level::Fine, tr("Časování sedí.", "The timing fits.").into()),
+        Timing::Off { note, .. } => (Level::Retime, format!("{} {note}", tr("Časování se srovná:", "The timing gets fixed:"))),
+        Timing::Unsure { note, .. } => (Level::Warning, note.clone()),
+        Timing::Missing(why) => (Level::Info, why.clone()),
+    })
+}
+
 /// Why a file's new name is as it is, when it ran into another file.
 fn clash_text(clash: &Clash) -> Option<String> {
     Some(match clash {
@@ -2076,40 +2101,32 @@ impl Component for RenameWindow {
         };
         // (i) before the new name, its tooltip says why. Blue: just so you know (no title yet,
         // paired by guess). Amber (!): cannot be renamed.
-        let icon = |note: String, r: i32, warning: bool| -> View {
-            let (glyph, color): (&str, Brush) = if warning {
-                ("\u{E7BA}", Color::rgb(0xD2, 0x92, 0x00).into())
-            } else {
-                ("\u{E946}", ThemeBrush::AccentText.into())
+        // One icon before the new name: the most important of what there is to say about the file,
+        // everything in its tooltip. Amber ⚠ (a file in the way, timing not sure), blue ⏱ (timing
+        // gets fixed), blue ⓘ (just so you know), green ⏱ (timing fits); a ring while the timing
+        // is checked and there is nothing else.
+        let mark = |r: i32, mut notes: Vec<(Level, String)>, checking: bool| -> Option<View> {
+            notes.sort_by_key(|(level, _)| *level);
+            let Some((top, _)) = notes.first() else {
+                return checking.then(|| {
+                    ProgressRing::new()
+                        .is_active(true)
+                        .width(14.0)
+                        .height(14.0)
+                        .grid_row(r)
+                        .grid_column(3)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .tooltip(tr("Kontroluji časování…", "Checking the timing…"))
+                });
             };
-            Border::new().grid_row(r).grid_column(3).vertical_alignment(VerticalAlignment::Center).content(tip_icon(glyph, 16.0, color, note)).into()
-        };
-        // the timing of subtitles before the new name: checking, fine, to be fixed, not sure
-        let timing_mark = |t: Option<&Timing>, r: i32| -> Option<View> {
-            let (glyph, color, tip): (&str, Brush, String) = match t? {
-                Timing::Checking => {
-                    return Some(
-                        ProgressRing::new()
-                            .is_active(true)
-                            .width(14.0)
-                            .height(14.0)
-                            .grid_row(r)
-                            .grid_column(3)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .tooltip(tr("Kontroluji časování…", "Checking the timing…"))
-                            .into(),
-                    );
-                }
-                Timing::Fine => ("\u{E916}", Color::rgb(0x2E, 0x9E, 0x44).into(), tr("Časování sedí.", "The timing fits.").into()),
-                Timing::Off { note, .. } => (
-                    "\u{E916}",
-                    ThemeBrush::AccentText.into(),
-                    format!("{}\n{note}", tr("Časování se srovná:", "The timing gets fixed:")),
-                ),
-                Timing::Unsure { note, .. } => ("\u{E7BA}", Color::rgb(0xD2, 0x92, 0x00).into(), note.clone()),
-                Timing::Missing(why) => ("\u{E946}", ThemeBrush::AccentText.into(), why.clone()),
+            let (glyph, size, color): (&str, f64, Brush) = match top {
+                Level::Warning => ("\u{E7BA}", 16.0, Color::rgb(0xD2, 0x92, 0x00).into()),
+                Level::Retime => ("\u{E916}", 14.0, ThemeBrush::AccentText.into()),
+                Level::Info => ("\u{E946}", 16.0, ThemeBrush::AccentText.into()),
+                Level::Fine => ("\u{E916}", 14.0, Color::rgb(0x2E, 0x9E, 0x44).into()),
             };
-            Some(Border::new().grid_row(r).grid_column(3).vertical_alignment(VerticalAlignment::Center).content(tip_icon(glyph, 14.0, color, wrap(&tip, 44))).into())
+            let tip = notes.iter().map(|(_, t)| wrap(t, 44)).collect::<Vec<_>>().join("\n\n");
+            Some(Border::new().grid_row(r).grid_column(3).vertical_alignment(VerticalAlignment::Center).content(tip_icon(glyph, size, color, tip)).into())
         };
         let line = |r: i32| -> View {
             Border::new()
@@ -2488,10 +2505,9 @@ impl Component for RenameWindow {
                         if checkable {
                             cells.push(check(item.checked, row, indent, Box::new(move |on| Msg::Check(g, i, on))));
                             // ran into another file: amber; just so you know: blue
-                            let texts: Vec<String> = note.iter().map(|n| note_text(n)).chain(clash_text(&item.clash)).collect();
-                            if !texts.is_empty() {
-                                cells.push(icon(texts.join("\n\n"), row, item.clash.is_conflict()));
-                            }
+                            let mut notes: Vec<(Level, String)> = note.iter().map(|n| (Level::Info, note_text(n))).collect();
+                            notes.extend(clash_note(&item.clash));
+                            cells.extend(mark(row, notes, false));
                         } else {
                             cells.push(warn(row, indent, note.as_deref().map(note_text).unwrap_or_default()));
                         }
@@ -2514,19 +2530,14 @@ impl Component for RenameWindow {
                     let retime = matches!(timing, Some(Timing::Off { .. } | Timing::Unsure { .. }));
                     if sub.from == sub.to && !retime {
                         fine_row(&mut cells, &mut row, file_name(&sub.from));
-                        if let Some(v) = timing_mark(timing, row) {
-                            cells.push(v);
-                        }
+                        cells.extend(mark(row, timing_note(timing).into_iter().collect(), matches!(timing, Some(Timing::Checking))));
                         continue;
                     }
                     row += 1;
                     cells.push(line(row));
                     cells.push(check(sub.checked, row, indent, Box::new(move |on| Msg::CheckSubtitle(g, i, c, on))));
-                    match (clash_text(&sub.clash), timing_mark(timing, row)) {
-                        (Some(t), _) => cells.push(icon(t, row, sub.clash.is_conflict())),
-                        (None, Some(v)) => cells.push(v),
-                        (None, None) => {}
-                    }
+                    let notes: Vec<(Level, String)> = clash_note(&sub.clash).into_iter().chain(timing_note(timing)).collect();
+                    cells.extend(mark(row, notes, matches!(timing, Some(Timing::Checking))));
                     cells.push(cell(file_name(&sub.from), row, 1, false, indent));
                     cells.push(target(&sub.from, &sub.to, row));
                 }
