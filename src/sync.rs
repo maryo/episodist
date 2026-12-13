@@ -491,6 +491,8 @@ pub struct Sync {
     /// How much of the subtitles' time overlaps the reference, before and after (0..1)
     pub before: f64,
     pub after: f64,
+    /// The shift most lines get (ms; after a frame rate change)
+    pub shift: i64,
     /// Each line's new times (ms)
     times: Vec<(i64, i64)>,
 }
@@ -567,7 +569,7 @@ pub fn align(subs: &Subtitles, reference: &Reference, tolerance: i64) -> Sync {
         }
         if parts > 6 { Fit::Unsure } else { Fit::Off { shift, parts, speed } }
     };
-    Sync { fit, before, after, times }
+    Sync { fit, before, after, times, shift: most_common(&shifts) }
 }
 
 /// The share of the subtitles' time that lies within the reference's lines.

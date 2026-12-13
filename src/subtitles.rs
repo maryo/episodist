@@ -45,6 +45,10 @@ pub struct Tried {
     pub fit: Option<Fit>,
     /// Share of its time over the video's own subtitles after aligning (0..1)
     pub overlap: f64,
+    /// The shift most of its lines need (ms)
+    pub shift: i64,
+    /// With its timing fixed (when it needs fixing)
+    pub fixed: Option<Vec<u8>>,
 }
 
 /// What came of looking for subtitles for a video.
@@ -77,18 +81,19 @@ pub fn pick(
         let files = site.download(&entry.id)?;
         // an archive of several: the first one (the site has one per entry, mostly)
         let Some(file) = files.into_iter().next() else { continue };
-        let (fit, overlap) = match reference {
+        let (fit, overlap, shift, fixed) = match reference {
             Some(r) => match subtitles_of(&file) {
                 Some(subs) => {
                     let s = align(&subs, r, tolerance);
-                    (Some(s.fit), s.after)
+                    let fixed = matches!(s.fit, Fit::Off { .. }).then(|| s.fixed(&subs));
+                    (Some(s.fit.clone()), s.after, s.shift, fixed)
                 }
-                None => (None, 0.0),
+                None => (None, 0.0, 0, None),
             },
-            None => (None, 0.0),
+            None => (None, 0.0, 0, None),
         };
         let fine = matches!(fit, Some(Fit::Fine));
-        tried.push(Tried { entry: entry.clone(), file, fit, overlap });
+        tried.push(Tried { entry: entry.clone(), file, fit, overlap, shift, fixed });
         // fits as it is: no need to download more
         if fine || reference.is_none() {
             break;

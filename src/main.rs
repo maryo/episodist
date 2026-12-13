@@ -712,9 +712,10 @@ fn download_subtitles(paths: &[PathBuf], dry_run: bool, language: episodist::tit
             let reference = episodist::sync::reference_cached(video).ok().flatten();
             match pick(&site, &list, reference.as_ref(), config.timing.tolerance_ms, 3)? {
                 Some(t) => {
+                    let shift = format!("{:+.1} s", t.shift as f64 / 1000.0);
                     let how = match &t.fit {
-                        Some(episodist::sync::Fit::Fine) => format!("fit ({:.0} %)", t.overlap * 100.0),
-                        Some(episodist::sync::Fit::Off { .. }) => format!("timing to fix ({:.0} % once aligned)", t.overlap * 100.0),
+                        Some(episodist::sync::Fit::Fine) => format!("fit (shift {shift})"),
+                        Some(episodist::sync::Fit::Off { .. }) => format!("timing to fix (shift {shift})"),
                         _ => "not checked (nothing to compare with)".to_string(),
                     };
                     let release = if t.entry.release.is_empty() { "?".to_string() } else { t.entry.release.clone() };
