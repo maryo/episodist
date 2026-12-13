@@ -95,6 +95,8 @@ pub struct SubtitleDownload {
     pub download: bool,
     /// The languages wanted ("cs", "sk", "en"); none set yet: the language of Windows
     pub languages: Vec<String>,
+    /// OpenSubtitles' key for this app, when it is not built in
+    pub opensubtitles_key: String,
 }
 
 /// Subtitle timing.

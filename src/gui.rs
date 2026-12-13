@@ -228,6 +228,16 @@ fn wrap(text: &str, width: usize) -> String {
 }
 
 /// An icon as text in the icon font: unlike an icon element it shows its tooltip.
+/// A site's login in Settings: as typed, logging in, who is logged in, why not.
+#[derive(Default)]
+struct Login {
+    user: String,
+    password: String,
+    busy: bool,
+    logged_in: Option<String>,
+    error: Option<String>,
+}
+
 /// Subtitle languages offered: code, Czech and English name.
 const SUBTITLE_LANGUAGES: &[(&str, &str, &str)] = &[("cs", "Čeština", "Czech"), ("sk", "Slovenština", "Slovak"), ("en", "Angličtina", "English")];
 
@@ -490,13 +500,13 @@ fn plan_all(engine: &Engine, s: &Settings, progress: &dyn Fn(usize, usize, &str)
 /// Values that cross from the background thread to the UI thread.
 type Slot<T> = Arc<Mutex<Option<T>>>;
 
-/// Subtitles looked for on titulky.com for a video, in one language.
+/// Subtitles looked for on the sites for a video, in one language.
 #[derive(Clone)]
 enum Fetch {
     Searching,
     /// Found: what for (release), how it fits (a note, and its importance), the file, the file
     /// with fixed timing (when it needs fixing), its type ("srt")
-    Found { release: String, level: Level, note: String, bytes: Arc<Vec<u8>>, fixed: Option<Arc<Vec<u8>>>, ext: String },
+    Found { site: &'static str, release: String, level: Level, note: String, bytes: Arc<Vec<u8>>, fixed: Option<Arc<Vec<u8>>>, ext: String },
     /// None to be had (why)
     Missing(String),
 }
@@ -510,25 +520,23 @@ struct Wanted {
     language: &'static str,
 }
 
-/// Looks for subtitles on titulky.com (logged in with what is kept), one result at a time.
-fn fetch_subtitles(wanted: Vec<Wanted>, tolerance: i64, stop: &std::sync::atomic::AtomicBool, tell: &dyn Fn(PathBuf, &'static str, Fetch)) {
-    use episodist::subtitles::{candidates, pick};
+/// Looks for subtitles on the sites set up (titulky.com, OpenSubtitles), one result at a time.
+fn fetch_subtitles(
+    wanted: Vec<Wanted>,
+    opensubtitles_key: &str,
+    tolerance: i64,
+    stop: &std::sync::atomic::AtomicBool,
+    tell: &dyn Fn(PathBuf, &'static str, Fetch),
+) {
     use episodist::sync::Fit;
-    use episodist::titulky::{Language, Titulky};
-    let fail_all = |why: String| {
-        for w in &wanted {
-            tell(w.video.clone(), w.language, Fetch::Missing(why.clone()));
-        }
+    let sites = episodist::subtitles::set_up(opensubtitles_key);
+    let mut memo = episodist::subtitles::Memo::default();
+    let languages: Vec<&str> = {
+        let mut l: Vec<&str> = wanted.iter().map(|w| w.language).collect();
+        l.sort();
+        l.dedup();
+        l
     };
-    let Some((user, password)) = episodist::secrets::load("titulky.com").ok().flatten() else {
-        return fail_all(tr("Pro stahování se přihlas k titulky.com v nastavení.", "To download, log in to titulky.com in Settings.").into());
-    };
-    let site = Titulky::new();
-    // what is kept from before needs no login
-    site.login_when_needed(&user, &password);
-    let mut seasons: HashMap<(String, u32), Result<Vec<episodist::titulky::Entry>, String>> = HashMap::new();
-    // the release that fitted an episode: the season's others try it first
-    let mut fitted: HashMap<(String, u32), String> = HashMap::new();
     let seconds = |ms: i64| {
         let s = format!("{:+.1} s", ms as f64 / 1000.0);
         if czech() { s.replace('.', ",") } else { s }
@@ -537,45 +545,45 @@ fn fetch_subtitles(wanted: Vec<Wanted>, tolerance: i64, stop: &std::sync::atomic
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        let list = seasons
-            .entry((w.imdb.clone(), w.season))
-            .or_insert_with(|| site.season(&w.imdb, w.season).map_err(|e| format!("{e:#}")))
-            .clone();
-        let language = if w.language == "sk" { Language::Slovak } else { Language::Czech };
-        let entries = match list {
-            Ok(l) => l,
-            Err(e) => {
-                tell(w.video.clone(), w.language, Fetch::Missing(e));
-                continue;
-            }
-        };
-        let name = episodist::subtitles::released_as(&w.video);
-        let mut list = candidates(&entries, w.episode, language, &name);
-        if let Some(r) = fitted.get(&(w.imdb.clone(), w.season)) {
-            episodist::subtitles::prefer(&mut list, r);
-        }
-        if list.is_empty() {
-            tell(w.video.clone(), w.language, Fetch::Missing(tr("Na titulky.com k tomuhle dílu nejsou.", "titulky.com has none for this episode.").into()));
+        // a language no site set up has
+        let titulky = sites.titulky.is_some() && matches!(w.language, "cs" | "sk");
+        if !titulky && sites.opensubtitles.is_none() {
+            let why = if matches!(w.language, "cs" | "sk") {
+                tr("Pro stahování se přihlas k titulky.com v nastavení.", "To download, log in to titulky.com in Settings.")
+            } else {
+                tr("Tenhle jazyk mají jen OpenSubtitles, a ty nejsou nastavené.", "Only OpenSubtitles have this language, and they are not set up.")
+            };
+            tell(w.video.clone(), w.language, Fetch::Missing(why.into()));
             continue;
         }
         let reference = episodist::sync::reference_cached(&w.video).ok().flatten();
-        let fetch = match pick(&site, &list, reference.as_ref(), tolerance, 3) {
-            Ok(Some(t)) => {
-                if matches!(t.fit, Some(Fit::Fine)) {
-                    fitted.insert((w.imdb.clone(), w.season), t.entry.release.clone());
-                }
+        let found = sites.find(&mut memo, &w.video, &w.imdb, w.season, w.episode, w.language, &languages, reference.as_ref(), tolerance);
+        let fetch = match found.best {
+            Some(t) => {
                 let release = if t.entry.release.is_empty() { "?".to_string() } else { t.entry.release.clone() };
-                let from = format!("{} „{release}“.", tr("Z titulky.com, pro", "From titulky.com, for"));
+                let made = if t.entry.hash_match { tr(", nahrané přesně k tomuhle souboru", ", made for exactly this file") } else { "" };
+                let from = format!("{} {}, {} „{release}“{made}.", tr("Z", "From"), t.entry.source.site(), tr("pro", "for"));
                 let (level, note) = match &t.fit {
                     Some(Fit::Fine) => (Level::Fine, format!("{from} {}", tr("Časování sedí.", "The timing fits."))),
                     Some(Fit::Off { .. }) => (Level::Retime, format!("{from} {} {} {}", tr("Časování se srovná:", "The timing gets fixed:"), tr("posun", "shift"), seconds(t.shift))),
                     _ => (Level::Info, format!("{from} {}", tr("Časování nejde ověřit (video nemá vlastní titulky).", "The timing cannot be checked (the video has no subtitles of its own)."))),
                 };
                 let ext = t.file.name.rsplit_once('.').map_or("srt", |(_, e)| e).to_lowercase();
-                Fetch::Found { release, level, note, bytes: Arc::new(t.file.bytes), fixed: t.fixed.map(Arc::new), ext }
+                Fetch::Found {
+                    site: t.entry.source.site(),
+                    release,
+                    level,
+                    note,
+                    bytes: Arc::new(t.file.bytes),
+                    fixed: t.fixed.map(Arc::new),
+                    ext,
+                }
             }
-            Ok(None) => Fetch::Missing(format!("{} {} {}", tr("Na titulky.com jsou", "titulky.com has"), list.len(), tr("verze, žádná na video nesedí.", "versions, none fits the video."))),
-            Err(e) => Fetch::Missing(format!("{e:#}")),
+            None => Fetch::Missing(match (found.problem, found.offered) {
+                (Some(p), _) => p,
+                (None, 0) => tr("K tomuhle dílu žádné nejsou.", "There are none for this episode.").into(),
+                (None, n) => format!("{n} {}", tr("nabízených verzí, žádná na video nesedí.", "offered, none fits the video.")),
+            }),
         };
         tell(w.video.clone(), w.language, fetch);
     }
@@ -756,11 +764,14 @@ enum Msg {
     // Settings: a subtitle language on or off; the titulky.com login: name, password, log in,
     // logged in (as whom, or why not), log out
     SubtitleLanguage(&'static str, bool),
-    LoginUser(String),
-    LoginPassword(String),
-    Login,
-    LoggedIn(Slot<Result<String, String>>),
-    Logout,
+    // a site's login ("titulky.com", "opensubtitles.com")
+    LoginUser(&'static str, String),
+    LoginPassword(&'static str, String),
+    Login(&'static str),
+    LoggedIn(&'static str, Slot<Result<String, String>>),
+    Logout(&'static str),
+    // OpenSubtitles' key for this app (when not built in)
+    OpenSubtitlesKey(String),
     SettingsClosed,
     Language(Option<usize>),
     GenericTitles(bool),
@@ -829,11 +840,8 @@ struct RenameWindow {
     /// Bytes in the cache folder (counted when Settings open)
     cache_size: u64,
     /// The titulky.com login: as typed; logging in; who is logged in (kept), why not
-    login_user: String,
-    login_password: String,
-    login_busy: bool,
-    logged_in: Option<String>,
-    login_error: Option<String>,
+    /// The sites' logins in Settings, by site
+    logins: HashMap<&'static str, Login>,
     /// Subtitles looked for on titulky.com, by video and language; those unchecked by hand
     fetched: HashMap<(PathBuf, &'static str), Fetch>,
     fetch_unchecked: std::collections::HashSet<(PathBuf, &'static str)>,
@@ -1189,13 +1197,8 @@ impl RenameWindow {
         if self.fetch_task.is_some() {
             return;
         }
-        // titulky.com has Czech and Slovak (English comes with OpenSubtitles)
-        let languages: Vec<&'static str> = self
-            .subtitle_languages()
-            .iter()
-            .filter_map(|l| SUBTITLE_LANGUAGES.iter().map(|(c, _, _)| *c).find(|c| c == l))
-            .filter(|c| *c != "en")
-            .collect();
+        let languages: Vec<&'static str> =
+            self.subtitle_languages().iter().filter_map(|l| SUBTITLE_LANGUAGES.iter().map(|(c, _, _)| *c).find(|c| c == l)).collect();
         let mut wanted = Vec::new();
         let mut others = 0;
         for plan in &self.plans {
@@ -1206,9 +1209,8 @@ impl RenameWindow {
                 }
                 let Some(ep) = &item.episode else { continue };
                 for &language in &languages {
-                    let lang = if language == "sk" { episodist::titulky::Language::Slovak } else { episodist::titulky::Language::Czech };
                     let key = (item.src.clone(), language);
-                    if self.fetched.contains_key(&key) || episodist::subtitles::has_subtitles(&item.src, lang) {
+                    if self.fetched.contains_key(&key) || episodist::subtitles::has_subtitles(&item.src, language) {
                         continue;
                     }
                     // the episodes being renamed or moved; the others only when asked for
@@ -1232,12 +1234,13 @@ impl RenameWindow {
         self.fetch_stop = Arc::default();
         let stop = self.fetch_stop.clone();
         let tolerance = self.config.timing.tolerance_ms;
+        let opensubtitles_key = self.config.subtitles.opensubtitles_key.clone();
         let report = context.completion();
         self.fetch_task = Some(context.spawn_background(move |_| {
             let tell = |video: PathBuf, language: &'static str, f: Fetch| {
                 let _ = report.clone().complete(Msg::Fetched(Arc::new(Mutex::new(Some((video, language, f))))));
             };
-            fetch_subtitles(wanted, tolerance, &stop, &tell);
+            fetch_subtitles(wanted, &opensubtitles_key, tolerance, &stop, &tell);
             Msg::FetchDone
         }));
     }
@@ -1297,42 +1300,44 @@ impl RenameWindow {
         }
     }
 
-    /// Settings: who is logged in to titulky.com (and Log out), or the name and password to log in.
-    fn titulky_login(&self, context: &ViewContext<Self>) -> Grid {
+    /// Settings: who is logged in to `site` (and Log out), or the name and password to log in.
+    fn site_login(&self, site: &'static str, name_hint: &'static str, context: &ViewContext<Self>) -> Grid {
+        let empty = Login::default();
+        let l = self.logins.get(site).unwrap_or(&empty);
         let grid = Grid::new().columns([GridLength::STAR, GridLength::Auto]).column_spacing(12.0).row_spacing(6.0);
-        if let Some(user) = &self.logged_in {
+        if let Some(user) = &l.logged_in {
             return grid.children((
                 TextBlock::new().text(user.clone()).vertical_alignment(VerticalAlignment::Center),
                 Button::new()
                     .grid_column(1)
                     .min_width(SETTINGS_BUTTON)
                     .content(tr("Odhlásit", "Log out"))
-                    .on_click(context.callback(|()| Msg::Logout)),
+                    .on_click(context.callback(move |()| Msg::Logout(site))),
             ));
         }
         let mut parts: Vec<View> = vec![
             TextBox::new()
-                .placeholder_text(tr("Jméno (VIP účet)", "Name (VIP account)"))
-                .text(self.login_user.clone())
-                .on_text_changed(context.callback(|t: std::rc::Rc<str>| Msg::LoginUser(t.to_string())))
+                .placeholder_text(name_hint)
+                .text(l.user.clone())
+                .on_text_changed(context.callback(move |t: std::rc::Rc<str>| Msg::LoginUser(site, t.to_string())))
                 .into(),
             PasswordBox::new()
                 .grid_row(1)
                 .placeholder_text(tr("Heslo", "Password"))
-                .on_password_changed(context.callback(|t: std::rc::Rc<str>| Msg::LoginPassword(t.to_string())))
+                .on_password_changed(context.callback(move |t: std::rc::Rc<str>| Msg::LoginPassword(site, t.to_string())))
                 .into(),
-            if self.login_busy {
+            if l.busy {
                 ProgressRing::new().grid_column(1).is_active(true).width(20.0).height(20.0).into()
             } else {
                 Button::new()
                     .grid_column(1)
                     .min_width(SETTINGS_BUTTON)
                     .content(tr("Přihlásit", "Log in"))
-                    .on_click(context.callback(|()| Msg::Login))
+                    .on_click(context.callback(move |()| Msg::Login(site)))
                     .into()
             },
         ];
-        if let Some(e) = &self.login_error {
+        if let Some(e) = &l.error {
             parts.push(
                 TextBlock::new()
                     .grid_row(2)
@@ -1686,7 +1691,7 @@ impl RenameWindow {
                 // one line each, its name on the left
                 Grid::new()
                     .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
-                    .rows([GridLength::Auto; 9])
+                    .rows([GridLength::Auto; 10])
                     .column_spacing(12.0)
                     .row_spacing(10.0)
                     .children(vec![
@@ -1775,10 +1780,27 @@ impl RenameWindow {
                             )
                             .into(),
                         heading("titulky.com").grid_row(5).vertical_alignment(VerticalAlignment::Top).margin(Thickness::new(0.0, 6.0, 0.0, 0.0)).into(),
-                        self.titulky_login(context).grid_row(5).grid_column(1).grid_column_span(2).into(),
-                        heading(tr("Tolerance časování", "Timing tolerance")).grid_row(6).vertical_alignment(VerticalAlignment::Center).into(),
+                        self.site_login("titulky.com", tr("Jméno (VIP účet)", "Name (VIP account)"), context).grid_row(5).grid_column(1).grid_column_span(2).into(),
+                        heading("OpenSubtitles").grid_row(6).vertical_alignment(VerticalAlignment::Top).margin(Thickness::new(0.0, 6.0, 0.0, 0.0)).into(),
+                        {
+                            // the app's key (until one is built in), then the login (more downloads a day)
+                            let built_in = !option_env!("EPISODIST_OPENSUBTITLES_KEY").unwrap_or_default().is_empty();
+                            let mut v: Vec<View> = Vec::new();
+                            if !built_in {
+                                v.push(
+                                    TextBox::new()
+                                        .placeholder_text(tr("Klíč aplikace (API key)", "The app's key (API key)"))
+                                        .text(self.config.subtitles.opensubtitles_key.clone())
+                                        .on_text_changed(context.callback(|t: std::rc::Rc<str>| Msg::OpenSubtitlesKey(t.to_string())))
+                                        .into(),
+                                );
+                            }
+                            v.push(self.site_login("opensubtitles.com", tr("Jméno (nepovinné)", "Name (optional)"), context).into());
+                            StackPanel::new().grid_row(6).grid_column(1).grid_column_span(2).spacing(6.0).children(v).into()
+                        },
+                        heading(tr("Tolerance časování", "Timing tolerance")).grid_row(7).vertical_alignment(VerticalAlignment::Center).into(),
                         Slider::new()
-                            .grid_row(6)
+                            .grid_row(7)
                             .grid_column(1)
                             .minimum(50.0)
                             .maximum(500.0)
@@ -1787,7 +1809,7 @@ impl RenameWindow {
                             .vertical_alignment(VerticalAlignment::Center)
                             .on_value_changed(context.callback(Msg::Tolerance)).into(),
                         TextBlock::new()
-                            .grid_row(6)
+                            .grid_row(7)
                             .grid_column(2)
                             .text(format!("{} ms", self.config.timing.tolerance_ms))
                             .min_width(SETTINGS_BUTTON)
@@ -1796,9 +1818,9 @@ impl RenameWindow {
                                 "Tolerance: titulky sedí, když se žádná replika neliší o víc. Takové zůstanou, jak jsou.",
                                 "Tolerance: subtitles fit when no line is off by more. Those are left as they are.",
                             ), 50)).into(),
-                        heading(tr("Názvy dílů", "Episode titles")).grid_row(7).vertical_alignment(VerticalAlignment::Center).into(),
+                        heading(tr("Názvy dílů", "Episode titles")).grid_row(8).vertical_alignment(VerticalAlignment::Center).into(),
                         CheckBox::new()
-                            .grid_row(7)
+                            .grid_row(8)
                             .grid_column(1)
                             .grid_column_span(2)
                             .is_checked(!self.config.naming.keep_generic_titles)
@@ -1808,9 +1830,9 @@ impl RenameWindow {
                                 "Díl s názvem jako „Díl 3“ nebo „Odcinek 3“ dostane jen číslo; z „Kapitola 1: Kostky“ zbude „Kostky“.",
                                 "An episode called “Episode 3” or “Odcinek 3” gets only its number; “Chapter 1: Cubes” becomes “Cubes”.",
                             ), 50)).into(),
-                        heading(tr("Mezipaměť", "Cache")).grid_row(8).vertical_alignment(VerticalAlignment::Center).into(),
+                        heading(tr("Mezipaměť", "Cache")).grid_row(9).vertical_alignment(VerticalAlignment::Center).into(),
                         TextBlock::new()
-                            .grid_row(8)
+                            .grid_row(9)
                             .grid_column(1)
                             .text(format!("{} {}", tr("zabírá", "takes"), {
                                 let mb = self.cache_size as f64 / 1_048_576.0;
@@ -1823,7 +1845,7 @@ impl RenameWindow {
                                 "TVmaze answers, the videos' subtitle times and timing checks, so they need not be found again.",
                             ), 50)).into(),
                         Button::new()
-                            .grid_row(8)
+                            .grid_row(9)
                             .grid_column(2)
                             .min_width(SETTINGS_BUTTON)
                             .content(tr("Vymazat", "Empty"))
@@ -1915,11 +1937,7 @@ impl Component for RenameWindow {
             menu_busy: false,
             settings: false,
             cache_size: 0,
-            login_user: String::new(),
-            login_password: String::new(),
-            login_busy: false,
-            logged_in: None,
-            login_error: None,
+            logins: HashMap::new(),
             fetched: HashMap::new(),
             fetch_unchecked: Default::default(),
             fetch_task: None,
@@ -2353,8 +2371,11 @@ impl Component for RenameWindow {
             }
             Msg::SettingsOpen => {
                 self.cache_size = episodist::tvmaze::cache_size();
-                self.logged_in = episodist::secrets::load("titulky.com").ok().flatten().map(|(user, _)| user);
-                self.login_error = None;
+                for site in ["titulky.com", "opensubtitles.com"] {
+                    let l = self.logins.entry(site).or_default();
+                    l.logged_in = episodist::secrets::load(site).ok().flatten().map(|(user, _)| user);
+                    l.error = None;
+                }
                 self.settings = true;
             }
             Msg::FetchToggle(on) => {
@@ -2403,37 +2424,50 @@ impl Component for RenameWindow {
                 let _ = self.config.save(&self.config_path);
                 self.start_fetch(context);
             }
-            Msg::LoginUser(t) => self.login_user = t,
-            Msg::LoginPassword(t) => self.login_password = t,
-            Msg::Login => {
-                if self.login_busy || self.login_user.is_empty() || self.login_password.is_empty() {
+            Msg::LoginUser(site, t) => self.logins.entry(site).or_default().user = t,
+            Msg::LoginPassword(site, t) => self.logins.entry(site).or_default().password = t,
+            Msg::Login(site) => {
+                let key = episodist::opensubtitles::app_key(&self.config.subtitles.opensubtitles_key);
+                let l = self.logins.entry(site).or_default();
+                if l.busy || l.user.is_empty() || l.password.is_empty() {
                     return;
                 }
-                self.login_busy = true;
-                self.login_error = None;
-                let (user, password) = (self.login_user.clone(), std::mem::take(&mut self.login_password));
+                l.busy = true;
+                l.error = None;
+                let (user, password) = (l.user.clone(), std::mem::take(&mut l.password));
                 self.menu_task = Some(context.spawn_background(move |_| {
                     // tried first, kept only when it works
-                    let done = episodist::titulky::Titulky::new()
-                        .login(&user, &password)
-                        .and_then(|()| episodist::secrets::save("titulky.com", &user, &password))
+                    let tried = match site {
+                        "opensubtitles.com" => match key {
+                            Some(k) => episodist::opensubtitles::OpenSubtitles::new(&k).login(&user, &password),
+                            None => Err(anyhow::anyhow!(tr("Nejdřív je potřeba klíč aplikace.", "The app's key is needed first."))),
+                        },
+                        _ => episodist::titulky::Titulky::new().login(&user, &password),
+                    };
+                    let done = tried
+                        .and_then(|()| episodist::secrets::save(site, &user, &password))
                         .map(|()| user)
                         .map_err(|e| format!("{e:#}"));
-                    Msg::LoggedIn(Arc::new(Mutex::new(Some(done))))
+                    Msg::LoggedIn(site, Arc::new(Mutex::new(Some(done))))
                 }));
             }
-            Msg::LoggedIn(slot) => {
+            Msg::LoggedIn(site, slot) => {
                 if let Some(done) = take(&slot) {
-                    self.login_busy = false;
+                    let l = self.logins.entry(site).or_default();
+                    l.busy = false;
                     match done {
-                        Ok(user) => self.logged_in = Some(user),
-                        Err(e) => self.login_error = Some(e.trim_start_matches("titulky.com: ").to_string()),
+                        Ok(user) => l.logged_in = Some(user),
+                        Err(e) => l.error = Some(e.trim_start_matches("titulky.com: ").trim_start_matches("OpenSubtitles: ").to_string()),
                     }
                 }
             }
-            Msg::Logout => {
-                let _ = episodist::secrets::delete("titulky.com");
-                self.logged_in = None;
+            Msg::Logout(site) => {
+                let _ = episodist::secrets::delete(site);
+                self.logins.entry(site).or_default().logged_in = None;
+            }
+            Msg::OpenSubtitlesKey(k) => {
+                self.config.subtitles.opensubtitles_key = k.trim().to_string();
+                let _ = self.config.save(&self.config_path);
             }
             Msg::CacheClear => {
                 if let Err(e) = episodist::tvmaze::clear_cache() {
@@ -3158,21 +3192,21 @@ impl Component for RenameWindow {
                         match f {
                             Fetch::Searching => {
                                 cells.extend(mark(row, Vec::new(), true));
-                                cells.push(dim(format!("titulky.com ({code})"), row, indent));
+                                cells.push(dim(format!("{} ({code})", tr("hledám", "looking")), row, indent));
                             }
-                            Fetch::Found { release, level, note, ext, .. } => {
+                            Fetch::Found { site, release, level, note, ext, .. } => {
                                 let (video, language) = (item.src.clone(), *code);
                                 let on = !self.fetch_unchecked.contains(&key);
                                 cells.push(check(on, row, indent, Box::new(move |v| Msg::CheckFetch(video.clone(), language, v))));
                                 cells.extend(mark(row, vec![(*level, note.clone())], false));
-                                cells.push(cell(format!("titulky.com: {release}"), row, 1, false, indent));
+                                cells.push(cell(format!("{site}: {release}"), row, 1, false, indent));
                                 if let Some(to) = self.fetch_target(item, code, ext) {
                                     cells.push(target(&item.src, &to, row));
                                 }
                             }
                             Fetch::Missing(why) => {
                                 cells.push(warn(row, indent, why.clone()));
-                                cells.push(dim(format!("titulky.com ({code})"), row, indent));
+                                cells.push(dim(format!("{} ({code})", tr("titulky nenalezeny", "no subtitles")), row, indent));
                             }
                         }
                     }
@@ -3505,7 +3539,7 @@ impl Component for RenameWindow {
                                 .children((
                                     glyph_text("\u{E896}", 16.0, ThemeBrush::AccentText.into()).vertical_alignment(VerticalAlignment::Center),
                                     StackPanel::new().grid_column(1).spacing(4.0).vertical_alignment(VerticalAlignment::Center).children((
-                                        TextBlock::new().text(format!("{} {done} / {total}", tr("Hledám titulky na titulky.com", "Looking for subtitles on titulky.com"))),
+                                        TextBlock::new().text(format!("{} {done} / {total}", tr("Hledám titulky", "Looking for subtitles"))),
                                         ProgressBar::new().maximum(total as f64).value(done as f64),
                                     )),
                                     Button::new().grid_column(2).content(tr("Zastavit", "Stop")).on_click(context.callback(|()| Msg::FetchStop)),
@@ -3546,8 +3580,8 @@ impl Component for RenameWindow {
                     self.config.subtitles.download,
                     "Stáhnout chybějící",
                     "Download the missing ones",
-                    "Dílům bez titulků v jazycích z nastavení se najdou titulky na titulky.com; z několika verzí ty, které na video sedí nejlíp.",
-                    "Episodes without subtitles in the languages set in Settings get them from titulky.com; of several versions the one that fits the video best.",
+                    "Dílům bez titulků v jazycích z nastavení se najdou titulky na titulky.com a OpenSubtitles; z několika verzí ty, které na video sedí nejlíp.",
+                    "Episodes without subtitles in the languages set in Settings get them from titulky.com and OpenSubtitles; of several versions the one that fits the video best.",
                     Msg::FetchToggle,
                 ),
                 option(

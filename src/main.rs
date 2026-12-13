@@ -40,6 +40,7 @@ enum LangArg {
 enum SubLangArg {
     Cs,
     Sk,
+    En,
 }
 
 #[derive(Subcommand)]
@@ -110,8 +111,8 @@ enum Command {
     Formats,
     /// Give the files of the last renaming their names back
     Undo,
-    /// Download subtitles from titulky.com (VIP) for episodes that have none; with the video's
-    /// own subtitles to compare with, the ones that fit best
+    /// Download subtitles (titulky.com, OpenSubtitles) for episodes that have none; with the
+    /// video's own subtitles to compare with, the ones that fit best
     Subtitles {
         /// Episode files or folders
         #[arg(required = true)]
@@ -252,8 +253,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Subtitles { paths, dry_run, language } => {
             let rules = Rules::new(&config.advanced.episode_patterns, &config.folders.season_patterns).map_err(anyhow::Error::msg)?;
             let language = match language {
-                SubLangArg::Cs => episodist::titulky::Language::Czech,
-                SubLangArg::Sk => episodist::titulky::Language::Slovak,
+                SubLangArg::Cs => "cs",
+                SubLangArg::Sk => "sk",
+                SubLangArg::En => "en",
             };
             download_subtitles(&paths, dry_run, language, &rules, &config)
         }
@@ -647,11 +649,15 @@ fn sync(paths: &[PathBuf], tolerance: i64, yes: bool, video: Option<&Path>, refe
 
 /// `episodist subtitles`: for each episode without subtitles in `language`, the best ones from
 /// titulky.com, saved next to it ("05 - Title.cs.srt").
-fn download_subtitles(paths: &[PathBuf], dry_run: bool, language: episodist::titulky::Language, rules: &Rules, config: &Config) -> Result<ExitCode> {
-    use episodist::subtitles::{candidates, has_subtitles, pick, save};
-    let Some((user, password)) = episodist::secrets::load("titulky.com")? else {
-        bail!("no titulky.com login kept: run `episodist titulky login` first");
-    };
+fn download_subtitles(paths: &[PathBuf], dry_run: bool, language: &str, rules: &Rules, config: &Config) -> Result<ExitCode> {
+    use episodist::subtitles::{Memo, has_subtitles, save, set_up};
+    let sites = set_up(&config.subtitles.opensubtitles_key);
+    if sites.titulky.is_none() && sites.opensubtitles.is_none() {
+        bail!("no subtitles site set up: `episodist titulky login`, or OpenSubtitles' key in config.json");
+    }
+    if sites.titulky.is_none() && language != "en" {
+        eprintln!("note: titulky.com is not set up (`episodist titulky login`), only OpenSubtitles is asked");
+    }
     let (groups, _) = collect(paths, rules)?;
     let client = episodist::tvmaze::new_client(false);
     let shows = config.shows.clone();
@@ -673,11 +679,7 @@ fn download_subtitles(paths: &[PathBuf], dry_run: bool, language: episodist::tit
         remembered: &remembered,
         choose: &mut choose,
     };
-    let site = episodist::titulky::Titulky::new();
-    site.login_when_needed(&user, &password);
-    let mut seasons: std::collections::HashMap<(String, u32), Vec<episodist::titulky::Entry>> = Default::default();
-    // the release that fitted an episode: the season's others try it first
-    let mut fitted: std::collections::HashMap<(String, u32), String> = Default::default();
+    let mut memo = Memo::default();
     let mut failed = false;
     for g in &groups {
         let plan = plan_group(&client, g, &mut opts)?;
@@ -702,25 +704,10 @@ fn download_subtitles(paths: &[PathBuf], dry_run: bool, language: episodist::tit
                 println!("= {name}: has subtitles");
                 continue;
             }
-            let key = (imdb.clone(), ep.season);
-            if !seasons.contains_key(&key) {
-                let list = site.season(&imdb, ep.season)?;
-                seasons.insert(key.clone(), list);
-            }
-            let mut list = candidates(&seasons[&key], ep.episodes[0], language, &episodist::subtitles::released_as(video));
-            if let Some(r) = fitted.get(&key) {
-                episodist::subtitles::prefer(&mut list, r);
-            }
-            if list.is_empty() {
-                println!("  {name}: none on titulky.com");
-                continue;
-            }
             let reference = episodist::sync::reference_cached(video).ok().flatten();
-            match pick(&site, &list, reference.as_ref(), config.timing.tolerance_ms, 3)? {
+            let found = sites.find(&mut memo, video, &imdb, ep.season, ep.episodes[0], language, &[language], reference.as_ref(), config.timing.tolerance_ms);
+            match found.best {
                 Some(t) => {
-                    if matches!(t.fit, Some(episodist::sync::Fit::Fine)) {
-                        fitted.insert(key.clone(), t.entry.release.clone());
-                    }
                     let shift = format!("{:+.1} s", t.shift as f64 / 1000.0);
                     let how = match &t.fit {
                         Some(episodist::sync::Fit::Fine) => format!("fit (shift {shift})"),
@@ -728,15 +715,20 @@ fn download_subtitles(paths: &[PathBuf], dry_run: bool, language: episodist::tit
                         _ => "not checked (nothing to compare with)".to_string(),
                     };
                     let release = if t.entry.release.is_empty() { "?".to_string() } else { t.entry.release.clone() };
+                    let from = format!("{}{}", t.entry.source.site(), if t.entry.hash_match { ", made for this file" } else { "" });
                     if dry_run {
-                        println!("  {name}: would take \"{release}\" – {how} ({} offered)", list.len());
+                        println!("  {name}: would take \"{release}\" from {from} – {how} ({} offered)", found.offered);
                     } else {
                         let at = save(video, language, &t)?;
-                        println!("+ {name}: \"{release}\" – {how} → {}", file_name(&at));
+                        println!("+ {name}: \"{release}\" from {from} – {how} → {}", file_name(&at));
                     }
                 }
                 None => {
-                    println!("  {name}: {} offered, none fits the video", list.len());
+                    match (&found.problem, found.offered) {
+                        (Some(p), _) => println!("  {name}: {p}"),
+                        (None, 0) => println!("  {name}: none found"),
+                        (None, n) => println!("  {name}: {n} offered, none fits the video"),
+                    }
                     failed = true;
                 }
             }

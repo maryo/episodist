@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use crate::sync::{Fit, Reference, Subtitles, align};
-use crate::titulky::{Entry, File, Language, Titulky};
+use crate::titulky::{Entry, File, Language};
 use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
 
@@ -38,7 +38,7 @@ pub fn release_score(release: &str, video: &str) -> i32 {
 
 /// One downloaded candidate and how it fits.
 pub struct Tried {
-    pub entry: Entry,
+    pub entry: Candidate,
     pub file: File,
     /// How it fits the video (None: nothing to compare with)
     pub fit: Option<Fit>,
@@ -58,18 +58,80 @@ pub struct Found {
     pub offered: usize,
 }
 
-/// The episode's subtitles in `language` on the site, best first (by release, approved first).
-pub fn candidates(entries: &[Entry], episode: u32, language: Language, video_name: &str) -> Vec<Entry> {
-    let mut list: Vec<Entry> = entries.iter().filter(|e| e.episode == episode && e.language == language).cloned().collect();
-    list.sort_by_key(|e| std::cmp::Reverse((release_score(&e.release, video_name), e.approved)));
+/// Where subtitles come from.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Source {
+    /// titulky.com: its id
+    Titulky(String),
+    /// OpenSubtitles.com: its file id
+    OpenSubtitles(u64),
+}
+
+impl Source {
+    pub fn site(&self) -> &'static str {
+        match self {
+            Source::Titulky(_) => "titulky.com",
+            Source::OpenSubtitles(_) => "OpenSubtitles",
+        }
+    }
+}
+
+/// Subtitles offered for an episode, from either site.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Candidate {
+    pub source: Source,
+    /// What they were made for (may be empty)
+    pub release: String,
+    /// Checked by the site's people (titulky.com)
+    pub approved: bool,
+    /// Uploaded for exactly this video file (OpenSubtitles knows by the file's hash)
+    pub hash_match: bool,
+    /// Downloaded by others (OpenSubtitles)
+    pub downloads: u64,
+}
+
+/// titulky.com's subtitles of the episode in `language`.
+pub fn from_titulky(entries: &[Entry], episode: u32, language: Language) -> Vec<Candidate> {
+    entries
+        .iter()
+        .filter(|e| e.episode == episode && e.language == language)
+        .map(|e| Candidate { source: Source::Titulky(e.id.clone()), release: e.release.clone(), approved: e.approved, hash_match: false, downloads: 0 })
+        .collect()
+}
+
+/// OpenSubtitles' subtitles in `language` ("cs", "en"); those for the hard of hearing after the rest.
+pub fn from_opensubtitles(offers: &[crate::opensubtitles::Offer], language: &str) -> Vec<Candidate> {
+    offers
+        .iter()
+        .filter(|o| o.language.eq_ignore_ascii_case(language))
+        .map(|o| Candidate {
+            source: Source::OpenSubtitles(o.file_id),
+            release: o.release.clone(),
+            approved: !o.hearing_impaired,
+            hash_match: o.hash_match,
+            downloads: o.downloads,
+        })
+        .collect()
+}
+
+/// Best first: made for exactly this file, then the release most like the video's, then
+/// approved, then downloaded most.
+pub fn rank(list: &mut [Candidate], video_name: &str) {
+    list.sort_by_key(|c| std::cmp::Reverse((c.hash_match, release_score(&c.release, video_name), c.approved, c.downloads)));
+}
+
+/// The episode's titulky.com subtitles in `language`, best first (kept for the command line).
+pub fn candidates(entries: &[Entry], episode: u32, language: Language, video_name: &str) -> Vec<Candidate> {
+    let mut list = from_titulky(entries, episode, language);
+    rank(&mut list, video_name);
     list
 }
 
 /// Subtitles made for `release` first (the one that fitted another episode of the season: a
-/// season is mostly one release).
-pub fn prefer(list: &mut [Entry], release: &str) {
+/// season is mostly one release); made for exactly this file stays first.
+pub fn prefer(list: &mut [Candidate], release: &str) {
     if !release.is_empty() {
-        list.sort_by_key(|e| !e.release.eq_ignore_ascii_case(release));
+        list.sort_by_key(|c| (!c.hash_match, !c.release.eq_ignore_ascii_case(release)));
     }
 }
 
@@ -82,17 +144,23 @@ pub fn released_as(video: &Path) -> String {
 /// compare with, the best fitting (fitting as it is before needing a fix, then the overlap after
 /// aligning; "not sure" never wins); without, the first (best by release).
 pub fn pick(
-    site: &Titulky,
-    list: &[Entry],
+    download: &dyn Fn(&Candidate) -> Result<File>,
+    list: &[Candidate],
     reference: Option<&Reference>,
     tolerance: i64,
     tries: usize,
 ) -> Result<Option<Tried>> {
     let mut tried: Vec<Tried> = Vec::new();
+    let mut failed = None;
     for entry in list.iter().take(tries) {
-        let files = site.download(&entry.id)?;
-        // an archive of several: the first one (the site has one per entry, mostly)
-        let Some(file) = files.into_iter().next() else { continue };
+        let file = match download(entry) {
+            Ok(f) => f,
+            // one site failing (its daily limit) need not stop the others
+            Err(e) => {
+                failed.get_or_insert(e);
+                continue;
+            }
+        };
         let (fit, overlap, shift, fixed) = match reference {
             Some(r) => match subtitles_of(&file) {
                 Some(subs) => {
@@ -111,6 +179,11 @@ pub fn pick(
             break;
         }
     }
+    if tried.is_empty()
+        && let Some(e) = failed
+    {
+        return Err(e);
+    }
     let rank = |t: &Tried| match &t.fit {
         Some(Fit::Fine) => (2, (t.overlap * 1000.0) as i64),
         Some(Fit::Off { .. }) => (1, (t.overlap * 1000.0) as i64),
@@ -119,6 +192,126 @@ pub fn pick(
     };
     tried.sort_by_key(|t| std::cmp::Reverse(rank(t)));
     Ok(tried.into_iter().find(|t| !matches!(t.fit, Some(Fit::Unsure))))
+}
+
+/// The sites set up: titulky.com with its login kept, OpenSubtitles with the app's key (and its
+/// login, if kept). Logging in waits for the first request that needs it.
+pub fn set_up(opensubtitles_key: &str) -> Sites {
+    let titulky = crate::secrets::load("titulky.com").ok().flatten().map(|(user, password)| {
+        let site = crate::titulky::Titulky::new();
+        site.login_when_needed(&user, &password);
+        site
+    });
+    let opensubtitles = crate::opensubtitles::app_key(opensubtitles_key).map(|key| {
+        let site = crate::opensubtitles::OpenSubtitles::new(&key);
+        if let Some((user, password)) = crate::secrets::load("opensubtitles.com").ok().flatten() {
+            site.login_when_needed(&user, &password);
+        }
+        site
+    });
+    Sites { titulky, opensubtitles }
+}
+
+/// The sites to look on (those set up: logged in to titulky.com, OpenSubtitles' key).
+#[derive(Default)]
+pub struct Sites {
+    pub titulky: Option<crate::titulky::Titulky>,
+    pub opensubtitles: Option<crate::opensubtitles::OpenSubtitles>,
+}
+
+/// What a search found for an episode in one language.
+pub struct Search {
+    pub best: Option<Tried>,
+    /// How many were offered, on all sites
+    pub offered: usize,
+    /// Problems with a site (it was down, its daily limit…), when nothing was found
+    pub problem: Option<String>,
+}
+
+/// What is kept between the episodes of one search: seasons' lists, OpenSubtitles' answers per
+/// episode, the release that fitted per season.
+#[derive(Default)]
+pub struct Memo {
+    seasons: std::collections::HashMap<(String, u32), std::result::Result<Vec<Entry>, String>>,
+    offers: std::collections::HashMap<PathBuf, std::result::Result<Vec<crate::opensubtitles::Offer>, String>>,
+    fitted: std::collections::HashMap<(String, u32), String>,
+}
+
+impl Sites {
+    pub fn download(&self, c: &Candidate) -> Result<File> {
+        match &c.source {
+            Source::Titulky(id) => {
+                let site = self.titulky.as_ref().ok_or_else(|| anyhow::anyhow!("titulky.com is not set up"))?;
+                site.download(id)?.into_iter().next().ok_or_else(|| anyhow::anyhow!("titulky.com: no subtitles in the download"))
+            }
+            Source::OpenSubtitles(id) => {
+                let site = self.opensubtitles.as_ref().ok_or_else(|| anyhow::anyhow!("OpenSubtitles is not set up"))?;
+                Ok(File { name: format!("{id}.srt"), bytes: site.download(*id)? })
+            }
+        }
+    }
+
+    /// Subtitles in `language` ("cs", "sk", "en") for a video's episode: on every site set up
+    /// (titulky.com has Czech and Slovak), the best of them by `pick`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn find(
+        &self,
+        memo: &mut Memo,
+        video: &Path,
+        imdb: &str,
+        season: u32,
+        episode: u32,
+        language: &str,
+        languages: &[&str],
+        reference: Option<&Reference>,
+        tolerance: i64,
+    ) -> Search {
+        let mut list: Vec<Candidate> = Vec::new();
+        let mut problems: Vec<String> = Vec::new();
+        if let Some(site) = &self.titulky
+            && let Some(lang) = match language {
+                "cs" => Some(Language::Czech),
+                "sk" => Some(Language::Slovak),
+                _ => None,
+            }
+        {
+            let entries = memo.seasons.entry((imdb.to_string(), season)).or_insert_with(|| site.season(imdb, season).map_err(|e| format!("{e:#}")));
+            match entries {
+                Ok(e) => list.extend(from_titulky(e, episode, lang)),
+                Err(e) => problems.push(e.clone()),
+            }
+        }
+        if let Some(site) = &self.opensubtitles {
+            let offers = memo.offers.entry(video.to_path_buf()).or_insert_with(|| {
+                let hash = crate::opensubtitles::hash(video).ok();
+                site.search(imdb, season, episode, languages, hash.as_deref()).map_err(|e| format!("{e:#}"))
+            });
+            match offers {
+                Ok(o) => list.extend(from_opensubtitles(o, language)),
+                Err(e) => problems.push(e.clone()),
+            }
+        }
+        let offered = list.len();
+        rank(&mut list, &released_as(video));
+        if let Some(r) = memo.fitted.get(&(imdb.to_string(), season)) {
+            prefer(&mut list, r);
+        }
+        let download = |c: &Candidate| self.download(c);
+        let best = match pick(&download, &list, reference, tolerance, 3) {
+            Ok(b) => b,
+            Err(e) => {
+                problems.push(format!("{e:#}"));
+                None
+            }
+        };
+        if let Some(t) = &best
+            && matches!(t.fit, Some(Fit::Fine))
+        {
+            memo.fitted.insert((imdb.to_string(), season), t.entry.release.clone());
+        }
+        let problem = if best.is_none() && !problems.is_empty() { Some(problems.join("; ")) } else { None };
+        Search { best, offered, problem }
+    }
 }
 
 /// A downloaded file read as subtitles (to check its timing).
@@ -141,15 +334,15 @@ fn rand_name(b: &[u8]) -> u64 {
 
 /// Where downloaded subtitles go: next to the video, named like it with the language code
 /// ("05 - Solitude.cs.srt"). None when such a file is there already.
-pub fn target(video: &Path, language: Language, file: &File) -> Option<PathBuf> {
+pub fn target(video: &Path, language: &str, file: &File) -> Option<PathBuf> {
     let ext = file.name.rsplit_once('.').map_or("srt", |(_, e)| e).to_lowercase();
     let stem = video.file_stem()?.to_string_lossy().into_owned();
-    let p = video.with_file_name(format!("{stem}.{}.{ext}", language.code()));
+    let p = video.with_file_name(format!("{stem}.{language}.{ext}"));
     (!p.exists()).then_some(p)
 }
 
 /// Does the video have subtitles in `language` next to it already ("X.cs.srt", or "X.srt")?
-pub fn has_subtitles(video: &Path, language: Language) -> bool {
+pub fn has_subtitles(video: &Path, language: &str) -> bool {
     let Some(stem) = video.file_stem().map(|s| s.to_string_lossy().into_owned()) else { return false };
     let Some(dir) = video.parent() else { return false };
     std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
@@ -159,13 +352,13 @@ pub fn has_subtitles(video: &Path, language: Language) -> bool {
             && {
                 let tags = &name[stem.len() + 1..];
                 let tags: Vec<&str> = tags.split('.').collect();
-                tags.len() == 1 || tags.iter().any(|t| t.eq_ignore_ascii_case(language.code()))
+                tags.len() == 1 || tags.iter().any(|t| t.eq_ignore_ascii_case(language))
             }
     })
 }
 
 /// Saves the picked subtitles next to the video.
-pub fn save(video: &Path, language: Language, t: &Tried) -> Result<PathBuf> {
+pub fn save(video: &Path, language: &str, t: &Tried) -> Result<PathBuf> {
     let Some(p) = target(video, language, &t.file) else { bail!("subtitles in that language are there already") };
     std::fs::write(&p, &t.file.bytes)?;
     Ok(p)
@@ -185,6 +378,11 @@ mod tests {
         assert_eq!(release_score("", v), 0);
         let e = |id: &str, release: &str, approved: bool| Entry { id: id.into(), episode: 6, release: release.into(), approved, language: Language::Czech };
         let list = candidates(&[e("1", "Nocturne.S01E06.2160p-FLUX", true), e("2", "Nocturne.S01E06.1080p.WEB.H264-CAKES", false)], 6, Language::Czech, v);
-        assert_eq!(list[0].id, "2");
+        assert_eq!(list[0].source, Source::Titulky("2".into()));
+        // made for exactly this file wins over a release name
+        let mut both = list.clone();
+        both.push(Candidate { source: Source::OpenSubtitles(9), release: String::new(), approved: true, hash_match: true, downloads: 0 });
+        rank(&mut both, v);
+        assert_eq!(both[0].source, Source::OpenSubtitles(9));
     }
 }
