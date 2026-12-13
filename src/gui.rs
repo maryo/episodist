@@ -3012,7 +3012,7 @@ impl Component for RenameWindow {
                 if let Some(Fetch::Found { site, release, ext, .. }) = self.fetched.get(&(item.src.clone(), *code))
                     && let Some(to) = self.fetch_shown(item, code, ext)
                 {
-                    need_old = need_old.max(site.chars().count() + 16 + release.chars().count());
+                    need_old = need_old.max(site.chars().count() + 6 + release.chars().count());
                     need_new = need_new.max(self.new_label(&item.src, &to).0.chars().count() + file_name(&to).chars().count());
                 }
             }
@@ -3645,8 +3645,9 @@ impl Component for RenameWindow {
                                 let on = !self.fetch_unchecked.contains(&key);
                                 cells.push(check(on, row, indent, Box::new(move |v| Msg::CheckFetch(video.clone(), language, v))));
                                 cells.extend(mark(row, vec![(*level, note.clone())], false));
-                                // not a file yet: ⤓ "Download from titulky.com · release"
-                                let text = format!("{} {site} · {release}", tr("Stáhnout z", "Download from"));
+                                // not a file yet: "titulky.com (release) ⤓", the name in line with the files'
+                                let text = format!("{site} ({release})");
+                                let tip = format!("{} {site}, {} {release}", tr("Stáhnout z", "Download from"), tr("verze", "release"));
                                 cells.push(
                                     StackPanel::new()
                                         .orientation(Orientation::Horizontal)
@@ -3656,13 +3657,13 @@ impl Component for RenameWindow {
                                         .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
                                         .vertical_alignment(VerticalAlignment::Center)
                                         .children((
-                                            glyph_text("\u{E896}", 13.0, ThemeBrush::AccentText.into()).vertical_alignment(VerticalAlignment::Center),
                                             TextBlock::new()
-                                                .text(text.clone())
+                                                .text(text)
                                                 .text_trimming(TextTrimming::CharacterEllipsis)
                                                 .vertical_alignment(VerticalAlignment::Center),
+                                            glyph_text("\u{E896}", 13.0, ThemeBrush::AccentText.into()).vertical_alignment(VerticalAlignment::Center),
                                         ))
-                                        .tooltip(text)
+                                        .tooltip(tip)
                                         .into(),
                                 );
                                 if let Some(to) = self.fetch_shown(item, code, ext) {
