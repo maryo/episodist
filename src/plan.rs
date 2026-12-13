@@ -187,6 +187,8 @@ pub type ChooseShow<'a> = dyn FnMut(&Path, &ShowHint, &[Show]) -> Option<Show> +
 
 pub struct Options<'a> {
     pub rules: &'a Rules,
+    /// Names stay as they are (only the episodes are found: for subtitles)
+    pub keep_names: bool,
     pub template: String,
     pub windows_compatible: bool,
     pub subtitle_language: SubtitleLanguage,
@@ -601,6 +603,27 @@ fn plan_file(src: &Path, kind: MediaKind, ctx: &FileCtx, opts: &Options, taken: 
         title: vars.title.to_string(),
         airdate: airdate.map(str::to_string),
     };
+    // names kept: the file and the subtitles named like it as they are
+    if opts.keep_names {
+        let mut companions = Vec::new();
+        if kind == MediaKind::Video {
+            let prefix = format!("{old_stem}.");
+            for sub in list_dir(dir).unwrap_or_default().into_iter().filter(|p| media_kind(p) == Some(MediaKind::Subtitle) && file_name(p).starts_with(&prefix)) {
+                companions.push(Companion { from: sub.clone(), to: sub, checked: true, clash: Clash::None });
+            }
+        }
+        return Item {
+            src: src.to_path_buf(),
+            action: Action::Unchanged,
+            companions,
+            checked: false,
+            note: None,
+            episode: Some(info),
+            waiting: false,
+            misplaced: false,
+            clash: Clash::None,
+        };
+    }
     let new_stem = match render(&opts.template, &vars, opts.windows_compatible) {
         // "Mr Razzles" vs "Mr. Razzles", "Measure Of" vs "Measure of": keep the current name.
         Ok(s) if opts.ignore_minor_differences && norm(&s) == norm(base) => base.to_string(),

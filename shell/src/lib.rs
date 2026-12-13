@@ -1,7 +1,7 @@
 //! Episodist's entry in the Explorer context menu (Windows 11, the menu's first level).
 //!
 //! Explorer loads this DLL (registered by the app's package, see `package/AppxManifest.xml`)
-//! and asks it, for the files and folders selected, whether to show "Rename episodes"; clicked,
+//! and asks it, for the files and folders selected, whether to show "Episodist"; clicked,
 //! it starts `episodist.exe` (next to this DLL) with them.
 //!
 //! The DLL runs inside Explorer: it must never panic (the release build aborts on a panic) and
@@ -49,11 +49,6 @@ fn exe_path() -> Option<PathBuf> {
     }
     let dll = PathBuf::from(String::from_utf16_lossy(&buf[..n]));
     Some(dll.parent()?.join("episodist.exe"))
-}
-
-fn czech() -> bool {
-    // LANG_CZECH = 0x05
-    (unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() } & 0x3ff) == 0x05
 }
 
 fn has_ext(p: &Path, list: &[&str]) -> bool {
@@ -113,7 +108,8 @@ struct RenameEpisodes;
 
 impl IExplorerCommand_Impl for RenameEpisodes_Impl {
     fn GetTitle(&self, _: Ref<IShellItemArray>) -> windows_core::Result<PWSTR> {
-        dup(if czech() { "Přejmenovat epizody" } else { "Rename episodes" })
+        // one entry: what to do (rename, subtitles) is chosen in the window
+        dup("Episodist")
     }
 
     fn GetIcon(&self, _: Ref<IShellItemArray>) -> windows_core::Result<PWSTR> {

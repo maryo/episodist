@@ -75,6 +75,17 @@ pub fn last(path: &Path) -> Option<Batch> {
     load(path).pop()
 }
 
+impl Batch {
+    /// How many files it changed (renamed, subtitles fixed or made)
+    pub fn len(&self) -> usize {
+        self.renames.len() + self.retimed.len() + self.created.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// Gives the files of the last renaming their names back, takes what it put in the Recycle Bin
 /// back out, and forgets it. A file renamed or removed since is left as it is (and reported).
 /// A different file now at an old name: `on_conflict` (keep both: the file coming back gets a

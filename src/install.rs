@@ -96,7 +96,7 @@ pub fn install() -> Result<()> {
         quote(&dir.display().to_string())
     ))
     .context("registering the package")?;
-    println!("Done: right-click videos, subtitles or folders with them: \"Rename episodes\".");
+    println!("Done: right-click videos, subtitles or folders with them: \"Episodist\".");
     println!("The program is {}", dir.join("episodist.exe").display());
     Ok(())
 }

@@ -493,6 +493,8 @@ struct Settings {
     /// The library's folders (files moved there when moving is on)
     library: Option<episodist::plan::Library>,
     on_conflict: OnConflict,
+    /// Rename the episodes (off: only their subtitles)
+    rename: bool,
 }
 
 struct Ambiguous {
@@ -516,6 +518,7 @@ fn plan_all(engine: &Engine, s: &Settings, progress: &dyn Fn(usize, usize, &str)
     };
     let mut opts = Options {
         rules: &engine.rules,
+        keep_names: !s.rename,
         template: s.template.clone(),
         windows_compatible: s.windows_compatible,
         subtitle_language: s.subtitle_language,
@@ -829,6 +832,8 @@ enum Msg {
     SettingsOpen,
     // empty the cache (Settings)
     CacheClear,
+    // rename the episodes, or only see to their subtitles (remembered)
+    RenameEpisodes(bool),
     // Settings: a tab picked (by its name); whether subtitles inside the video are enough
     SettingsTab(String),
     Inside(Option<usize>),
@@ -996,6 +1001,7 @@ impl RenameWindow {
                 move_files: self.config.library.move_files,
             }),
             on_conflict: self.config.naming.on_conflict,
+            rename: self.config.naming.rename,
         }
     }
 
@@ -1232,7 +1238,8 @@ impl RenameWindow {
                 if self.timing.contains_key(&c.from) {
                     continue;
                 }
-                if self.timing_all || c.from != c.to {
+                // (nothing renamed: all of them are seen to)
+                if self.timing_all || c.from != c.to || !self.config.naming.rename {
                     todo.push((c.from.clone(), item.src.clone()));
                 } else if episodist::sync::known_to_fit(&c.from, &item.src, self.config.timing.tolerance_ms) {
                     self.timing.insert(c.from.clone(), Timing::Fine);
@@ -1300,7 +1307,7 @@ impl RenameWindow {
                     }
                     // the episodes being renamed or moved; the others only when asked for
                     let changes = matches!(&item.action, Action::Rename(d) if *d != item.src);
-                    if !changes && !self.fetch_all {
+                    if !changes && !self.fetch_all && self.config.naming.rename {
                         // inside the video? (read before: known; else read in the background, then
                         // counted)
                         match episodist::sync::embedded_known(&item.src) {
@@ -1580,7 +1587,12 @@ impl RenameWindow {
         if let Err(e) = self.config.save(&self.config_path) {
             problems.push(format!("config.json: {e:#}"));
         }
-        let mut notice = format!("{} {count}.", tr("Přejmenováno souborů:", "Files renamed:"));
+        // only what happened (nothing renamed: only the subtitles)
+        let mut notice = if count > 0 || (fixed == 0 && downloaded == 0) {
+            format!("{} {count}.", tr("Přejmenováno souborů:", "Files renamed:"))
+        } else {
+            String::new()
+        };
         if trashed > 0 {
             notice += &format!(" {} {trashed}.", tr("Kopií do Koše:", "Copies to the Recycle Bin:"));
         }
@@ -1590,7 +1602,7 @@ impl RenameWindow {
         if downloaded > 0 {
             notice += &format!(" {} {downloaded}.", tr("Stažené titulky:", "Subtitles downloaded:"));
         }
-        self.notice = Some(notice);
+        self.notice = Some(notice.trim_start().to_string());
         // what is left (failed, unchecked) shows in the new plan; the timing is checked again
         // (the videos are not read again)
         self.timing.clear();
@@ -1642,7 +1654,7 @@ impl RenameWindow {
                 self.fetched.clear();
                 // a library folder emptied by this is gone
                 self.paths.retain(|p| p.exists());
-                self.last_renamed = episodist::history::last(&h).map_or(0, |b| b.renames.len());
+                self.last_renamed = episodist::history::last(&h).map_or(0, |b| b.len());
                 self.notice = Some(format!("{} {done}.", tr("Vráceno zpět souborů:", "Files given back:")));
                 self.load(context);
                 if !problems.is_empty() {
@@ -1833,8 +1845,8 @@ impl RenameWindow {
                             .text(menu_text)
                             .vertical_alignment(VerticalAlignment::Center)
                             .tooltip(wrap(tr(
-                                "Položka „Přejmenovat epizody“ v nabídce, která se ukáže po kliknutí pravým tlačítkem na videa, titulky nebo složky s nimi.",
-                                "“Rename episodes” in the menu shown on right-clicking videos, subtitles or folders with them.",
+                                "Položka „Episodist“ v nabídce, která se ukáže po kliknutí pravým tlačítkem na videa, titulky nebo složky s nimi.",
+                                "“Episodist” in the menu shown on right-clicking videos, subtitles or folders with them.",
                             ), 50))),
                         (0, Border::new().grid_row(at(0)).grid_column(2).content(menu_button).into()),
                         (1, heading(tr("Knihovna", "Library")).grid_row(at(1)).vertical_alignment(VerticalAlignment::Center).into()),
@@ -2139,7 +2151,7 @@ impl Component for RenameWindow {
             timing_all: false,
             config,
         };
-        me.last_renamed = me.history.as_deref().and_then(episodist::history::last).map_or(0, |b| b.renames.len());
+        me.last_renamed = me.history.as_deref().and_then(episodist::history::last).map_or(0, |b| b.len());
         // is the context menu entry there? (asked in the background: PowerShell takes a moment)
         me.menu_task = Some(context.spawn_background(|_| Msg::MenuState(crate::install::is_installed())));
         me.load(context);
@@ -2410,8 +2422,8 @@ impl Component for RenameWindow {
                         self.notice = Some(
                             if there {
                                 tr(
-                                    "Hotovo: klikni pravým tlačítkem na složku se seriálem → Přejmenovat epizody.",
-                                    "Done: right-click a folder with a show → Rename episodes.",
+                                    "Hotovo: klikni pravým tlačítkem na složku se seriálem → Episodist.",
+                                    "Done: right-click a folder with a show → Episodist.",
                                 )
                             } else {
                                 tr("Položka z nabídky odebrána.", "The menu entry is gone.")
@@ -2631,6 +2643,15 @@ impl Component for RenameWindow {
                 self.config.subtitles.opensubtitles_key = k.trim().to_string();
                 let _ = self.config.save(&self.config_path);
             }
+            Msg::RenameEpisodes(on) => {
+                if on != self.config.naming.rename {
+                    self.config.naming.rename = on;
+                    let _ = self.config.save(&self.config_path);
+                    self.fetched.clear();
+                    self.timing.clear();
+                    self.replan(context);
+                }
+            }
             Msg::Inside(Some(i)) => {
                 let inside = match i {
                     1 => episodist::config::Inside::TextOnly,
@@ -2702,13 +2723,13 @@ impl Component for RenameWindow {
                     .grid_column(2)
                     .content(StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
                         FontIcon::new().glyph("\u{E7A7}").font_size(14.0),
-                        TextBlock::new().text(tr("Vrátit přejmenování", "Undo renaming")),
+                        TextBlock::new().text(tr("Vrátit změny", "Undo changes")),
                     )))
                     .is_enabled(!self.loading)
                     .on_click(context.callback(|()| Msg::Undo))
                     .tooltip(format!(
                         "{} ({} {})",
-                        tr("Vrátit poslední přejmenování", "Undo the last renaming"),
+                        tr("Vrátit poslední změny (přejmenování, titulky)", "Undo the last changes (renames, subtitles)"),
                         self.last_renamed,
                         tr("souborů", "files")
                     )),
@@ -2778,7 +2799,8 @@ impl Component for RenameWindow {
             .selected_index(self.formats.iter().position(|t| *t == self.template))
             // as wide as there is room for, up to a limit (no need for more in a wide window)
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .is_enabled(!self.loading)
+            // (nothing renamed: the format does not matter)
+            .is_enabled(!self.loading && self.config.naming.rename)
             .on_selection_changed(context.callback(Msg::Format));
         // the format on the left, the buttons on its right, in one line
         let format: View = match &self.custom {
@@ -3799,6 +3821,8 @@ impl Component for RenameWindow {
             // the system's own dialog shows the progress when it takes a while
             left_parts.push(ProgressRing::new().is_active(true).width(16.0).height(16.0).vertical_alignment(VerticalAlignment::Center).into());
             left_parts.push(TextBlock::new().text(tr("Přejmenovávám…", "Renaming…")).vertical_alignment(VerticalAlignment::Center).into());
+        } else if !self.config.naming.rename {
+            // nothing moves when nothing is renamed
         } else if let Some(root) = &self.config.library.root
             && self.plans.iter().flat_map(|p| &p.items).any(|i| i.misplaced)
         {
@@ -3830,6 +3854,22 @@ impl Component for RenameWindow {
                     .into(),
             );
         }
+        // "Rename the episodes" (off: only their subtitles), in front of "Move into the library"
+        if !self.moving && self.plans.iter().flat_map(|p| &p.items).any(|i| is_video(&i.src)) {
+            left_parts.insert(
+                0,
+                CheckBox::new()
+                    .is_checked(self.config.naming.rename)
+                    .content(tr("Přejmenovat díly", "Rename episodes"))
+                    .is_enabled(!self.loading)
+                    .on_is_checked_changed(context.callback(|v: Option<bool>| Msg::RenameEpisodes(v.unwrap_or(false))))
+                    .tooltip(wrap(tr(
+                        "Odškrtnuté: díly zůstanou, jak jsou, a uloží se jen titulky (stažené, s opraveným časováním) pod jejich současnými názvy.",
+                        "Unchecked: the episodes stay as they are; only subtitles are saved (downloaded, with fixed timing) under their names now.",
+                    ), 50))
+                    .into(),
+            );
+        }
         // in front of "Move into the library": the subtitles' menu
         if let Some(m) = subtitles_menu
             && !self.moving
@@ -3855,7 +3895,17 @@ impl Component for RenameWindow {
                     .grid_column(1)
                     .min_width(120.0)
                     .style(ButtonStyle::Accent)
-                    .content(if rename > 0 { format!("{} ({rename})", tr("Přejmenovat", "Rename")) } else { tr("Přejmenovat", "Rename").to_string() })
+                    .content({
+                        // named by what it does: renames, subtitles, or both
+                        let subtitles = self.fetch_writes().len() + self.retimes().len();
+                        let renames = rename.saturating_sub(subtitles);
+                        let what = match (renames > 0 || self.config.naming.rename && subtitles == 0, subtitles > 0 || !self.config.naming.rename) {
+                            (true, true) => tr("Provést", "Do it"),
+                            (false, true) => tr("Uložit titulky", "Save subtitles"),
+                            _ => tr("Přejmenovat", "Rename"),
+                        };
+                        if rename > 0 { format!("{what} ({rename})") } else { what.to_string() }
+                    })
                     .is_enabled(!self.loading && !self.moving && rename > 0)
                     .on_click(context.callback(|()| Msg::Rename))
                     .tooltip("Ctrl+Enter"),
@@ -3895,8 +3945,8 @@ impl Component for RenameWindow {
                         TextBlock::new()
                             .grid_column(1)
                             .text(tr(
-                                "Přidat „Přejmenovat epizody“ do nabídky po kliknutí pravým tlačítkem?",
-                                "Add “Rename episodes” to the right-click menu?",
+                                "Přidat „Episodist“ do nabídky po kliknutí pravým tlačítkem?",
+                                "Add “Episodist” to the right-click menu?",
                             ))
                             .text_wrapping(TextWrapping::Wrap)
                             .vertical_alignment(VerticalAlignment::Center),

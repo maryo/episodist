@@ -146,7 +146,7 @@ enum Command {
         #[arg(long, conflicts_with = "video")]
         reference: Option<PathBuf>,
     },
-    /// Add "Rename episodes" to the Explorer context menu (Windows 11; asks for admin once)
+    /// Add "Episodist" to the Explorer context menu (Windows 11; asks for admin once)
     Install,
     /// Take it out of the context menu again
     Uninstall,
@@ -427,6 +427,7 @@ fn rename(req: Request, rules: &Rules, config: &mut Config, config_path: &Path) 
     };
     let mut opts = Options {
         rules,
+        keep_names: false,
         template: req.template.clone(),
         windows_compatible: config.naming.windows_compatible,
         subtitle_language: req.subtitle_language,
@@ -665,6 +666,7 @@ fn download_subtitles(paths: &[PathBuf], dry_run: bool, language: &str, rules: &
     let mut choose = |_: &Path, _: &ShowHint, _: &[Show]| None;
     let mut opts = Options {
         rules,
+        keep_names: false,
         template: config.naming.template.clone(),
         windows_compatible: config.naming.windows_compatible,
         subtitle_language: config.naming.subtitle_language,
