@@ -277,25 +277,28 @@ fn show_tip(plan: &GroupPlan) -> String {
 
 
 
-/// The language from config.json ("cs", "en"; anything else: as Windows is set).
-static LANGUAGE: OnceLock<String> = OnceLock::new();
+/// The window's language: Czech or not (English); changed in Settings right away.
+static CZECH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// "cs", "en", anything else: as Windows is set (Czech or English).
+fn set_language(language: &str) {
+    let czech = match language {
+        "cs" => true,
+        "en" => false,
+        _ => {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetUserDefaultUILanguage() -> u16;
+            }
+            // LANG_CZECH = 0x05; everything else gets English
+            (unsafe { GetUserDefaultUILanguage() } & 0x3ff) == 0x05
+        }
+    };
+    CZECH.store(czech, std::sync::atomic::Ordering::Relaxed);
+}
 
 fn czech() -> bool {
-    static CZECH: OnceLock<bool> = OnceLock::new();
-    *CZECH.get_or_init(|| {
-        match LANGUAGE.get().map(String::as_str) {
-            Some("cs") => return true,
-            Some("en") => return false,
-            _ => {}
-        }
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetUserDefaultUILanguage() -> u16;
-        }
-        // LANG_CZECH = 0x05; everything else gets English
-        let lang = unsafe { GetUserDefaultUILanguage() } & 0x3ff;
-        lang == 0x05
-    })
+    CZECH.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The core's notes and errors (English) in the window's language.
@@ -372,7 +375,7 @@ impl PartialEq for Input {
 
 pub fn run(paths: Vec<PathBuf>, config_path: PathBuf) -> anyhow::Result<()> {
     hide_console();
-    let _ = LANGUAGE.set(Config::load(&config_path).map(|c| c.language).unwrap_or_default());
+    set_language(&Config::load(&config_path).map(|c| c.language).unwrap_or_default());
     let policy = WindowPolicy::new().client_size(780.0, 480.0).minimum_client_size(560.0, 380.0);
     App::run_component_with_policy::<RenameWindow>(Input { paths, config_path }, policy)
         .map_err(|e| anyhow::anyhow!("cannot open the window: {e}"))
@@ -1324,11 +1327,11 @@ impl RenameWindow {
         let (menu_text, menu_button): (&str, View) = match (self.menu, self.menu_busy) {
             (_, true) => (tr("Pracuji…", "Working…"), ProgressRing::new().is_active(true).width(20.0).height(20.0).into()),
             (Some(true), _) => (
-                tr("Položka „Přejmenovat epizody“ je v nabídce.", "“Rename episodes” is in the menu."),
+                tr("„Přejmenovat epizody“ v ní je", "“Rename episodes” is in it"),
                 Button::new().min_width(SETTINGS_BUTTON).content(tr("Odebrat", "Take out")).on_click(context.callback(|()| Msg::MenuRemove)).into(),
             ),
             (Some(false), _) => (
-                tr("Položka „Přejmenovat epizody“ v nabídce není.", "“Rename episodes” is not in the menu."),
+                tr("„Přejmenovat epizody“ v ní není", "“Rename episodes” is not in it"),
                 Button::new()
                     .min_width(SETTINGS_BUTTON)
                     .style(ButtonStyle::Accent)
@@ -1347,18 +1350,19 @@ impl RenameWindow {
                 ScrollViewer::new()
                     .max_height((self.height - 200.0).max(160.0))
                     .content(StackPanel::new().spacing(14.0).margin(Thickness::new(0.0, 0.0, 16.0, 0.0)).children((
-                StackPanel::new().spacing(6.0).children((
-                    heading(tr("Nabídka po kliknutí pravým tlačítkem", "Right-click menu")),
-                    Grid::new().columns([GridLength::STAR, GridLength::Auto]).column_spacing(12.0).children((
-                        TextBlock::new().text(menu_text).text_wrapping(TextWrapping::Wrap).vertical_alignment(VerticalAlignment::Center),
-                        Border::new().grid_column(1).content(menu_button),
-                    )),
-                )),
-                StackPanel::new().spacing(6.0).children((
-                    heading(tr("Knihovna seriálů", "Library of shows")),
-                    // the path in a box with ✕ inside at its right end (as the own format's ✓), "Choose…" next to it
-                    Grid::new().columns([GridLength::STAR, GridLength::Auto]).column_spacing(8.0).children((
-                        Grid::new().children({
+                // one line each, its name on the left
+                Grid::new()
+                    .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+                    .rows([GridLength::Auto; 7])
+                    .column_spacing(12.0)
+                    .row_spacing(10.0)
+                    .children(vec![
+                        heading(tr("Místní nabídka", "Context menu")).grid_row(0).vertical_alignment(VerticalAlignment::Center).into(),
+                        TextBlock::new().grid_row(0).grid_column(1).text(menu_text).text_wrapping(TextWrapping::Wrap).vertical_alignment(VerticalAlignment::Center).into(),
+                        Border::new().grid_row(0).grid_column(2).content(menu_button).into(),
+                        heading(tr("Knihovna", "Library")).grid_row(1).vertical_alignment(VerticalAlignment::Center).into(),
+                        // the path in a box with ✕ inside at its right end (as the own format's ✓)
+                        Grid::new().grid_row(1).grid_column(1).children({
                             let set = self.config.library.root.is_some();
                             let mut v: Vec<View> = vec![TextBox::new()
                                 .is_read_only(true)
@@ -1383,86 +1387,83 @@ impl RenameWindow {
                                 );
                             }
                             v
-                        }),
+                        }).into(),
                         Button::new()
-                            .grid_column(1)
+                            .grid_row(1)
+                            .grid_column(2)
                             .min_width(SETTINGS_BUTTON)
                             .content(tr("Vybrat…", "Choose…"))
-                            .on_click(context.callback(|()| Msg::LibraryPick)),
-                    )),
-                    ComboBox::new()
-                        .items_source(STRUCTURES.iter().map(|(label, _)| format!("{label}\\")).collect::<Vec<_>>())
-                        .selected_index(STRUCTURES.iter().position(|(_, t)| *t == self.config.library.structure))
-                        .is_enabled(self.config.library.root.is_some())
-                        .on_selection_changed(context.callback(Msg::Structure)),
-                )),
-                StackPanel::new().spacing(6.0).children((
-                    heading(tr("Jazyk", "Language")),
-                    ComboBox::new()
-                        .items_source(vec![
-                            tr("Podle Windows", "As Windows is set").to_string(),
-                            "Čeština".to_string(),
-                            "English".to_string(),
-                        ])
-                        .selected_index(Some(language))
-                        .on_selection_changed(context.callback(Msg::Language)),
-                    TextBlock::new()
-                        .text(tr("Projeví se po novém spuštění.", "Takes effect when Episodist starts again."))
-                        .font_size(12.0)
-                        .opacity(0.7),
-                )),
-                StackPanel::new().spacing(6.0).children((
-                    heading(tr("Časování titulků", "Subtitle timing")),
-                    Grid::new().columns([GridLength::Auto, GridLength::STAR]).column_spacing(12.0).children((
-                        TextBlock::new()
-                            .text(format!("{} {} ms", tr("Sedí, když žádná replika neuteče o víc než", "Fits when no line is off by more than"), self.config.timing.tolerance_ms))
-                            .vertical_alignment(VerticalAlignment::Center),
+                            .on_click(context.callback(|()| Msg::LibraryPick)).into(),
+                        ComboBox::new()
+                            .grid_row(2)
+                            .grid_column(1)
+                            .items_source(STRUCTURES.iter().map(|(label, _)| format!("{label}\\")).collect::<Vec<_>>())
+                            .selected_index(STRUCTURES.iter().position(|(_, t)| *t == self.config.library.structure))
+                            .is_enabled(self.config.library.root.is_some())
+                            .on_selection_changed(context.callback(Msg::Structure)).into(),
+                        heading(tr("Jazyk", "Language")).grid_row(3).vertical_alignment(VerticalAlignment::Center).into(),
+                        ComboBox::new()
+                            .items_source(vec![
+                                tr("Podle Windows", "As Windows is set").to_string(),
+                                "Čeština".to_string(),
+                                "English".to_string(),
+                            ])
+                            .selected_index(Some(language))
+                            .on_selection_changed(context.callback(Msg::Language)).grid_row(3).grid_column(1).grid_column_span(2).into(),
+                        heading(tr("Časování titulků", "Subtitle timing")).grid_row(4).vertical_alignment(VerticalAlignment::Center).into(),
                         Slider::new()
+                            .grid_row(4)
                             .grid_column(1)
                             .minimum(50.0)
                             .maximum(500.0)
                             .step_frequency(10.0)
                             .value(self.config.timing.tolerance_ms as f64)
-                            .on_value_changed(context.callback(Msg::Tolerance)),
-                    )),
-                )),
-                StackPanel::new().spacing(6.0).children((
-                    heading(tr("Názvy dílů", "Episode titles")),
-                    CheckBox::new()
-                        .is_checked(!self.config.naming.keep_generic_titles)
-                        .content(tr(
-                            "Vynechat obecné názvy a číslování („Díl 3“, „Kapitola 1: …“)",
-                            "Leave out generic titles and numbering (“Episode 3”, “Chapter 1: …”)",
-                        ))
-                        .on_is_checked_changed(context.callback(|v: Option<bool>| Msg::GenericTitles(v.unwrap_or(false)))),
-                )),
-                StackPanel::new().spacing(6.0).children((
-                    heading(tr("Mezipaměť", "Cache")),
-                    Grid::new().columns([GridLength::STAR, GridLength::Auto]).column_spacing(12.0).children((
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .on_value_changed(context.callback(Msg::Tolerance)).into(),
                         TextBlock::new()
-                            .text(format!(
-                                "{} {}. {}",
-                                tr("Zabírá", "It takes"),
-                                {
-                                    let mb = self.cache_size as f64 / 1_048_576.0;
-                                    let s = if mb < 0.1 && self.cache_size > 0 { "< 0.1 MB".to_string() } else { format!("{mb:.1} MB") };
-                                    if czech() { s.replace('.', ",") } else { s }
-                                },
-                                tr(
-                                    "Odpovědi z TVmaze, časy titulků z videí a výsledky kontrol časování, aby se nemusely zjišťovat znovu.",
-                                    "TVmaze answers, the videos' subtitle times and timing checks, so they need not be found again.",
-                                ),
-                            ))
-                            .text_wrapping(TextWrapping::Wrap)
-                            .vertical_alignment(VerticalAlignment::Center),
-                        Button::new()
+                            .grid_row(4)
+                            .grid_column(2)
+                            .text(format!("{} ms", self.config.timing.tolerance_ms))
+                            .min_width(SETTINGS_BUTTON)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .tooltip(wrap(tr(
+                                "Tolerance: titulky sedí, když se žádná replika neliší o víc. Takové zůstanou, jak jsou.",
+                                "Tolerance: subtitles fit when no line is off by more. Those are left as they are.",
+                            ), 50)).into(),
+                        heading(tr("Názvy dílů", "Episode titles")).grid_row(5).vertical_alignment(VerticalAlignment::Center).into(),
+                        CheckBox::new()
+                            .grid_row(5)
                             .grid_column(1)
+                            .grid_column_span(2)
+                            .is_checked(!self.config.naming.keep_generic_titles)
+                            .content(tr("Vynechat obecné názvy („Díl 3“)", "Leave out generic titles (“Episode 3”)"))
+                            .on_is_checked_changed(context.callback(|v: Option<bool>| Msg::GenericTitles(v.unwrap_or(false))))
+                            .tooltip(wrap(tr(
+                                "Díl s názvem jako „Díl 3“ nebo „Odcinek 3“ dostane jen číslo; z „Kapitola 1: Kostky“ zbude „Kostky“.",
+                                "An episode called “Episode 3” or “Odcinek 3” gets only its number; “Chapter 1: Cubes” becomes “Cubes”.",
+                            ), 50)).into(),
+                        heading(tr("Mezipaměť", "Cache")).grid_row(6).vertical_alignment(VerticalAlignment::Center).into(),
+                        TextBlock::new()
+                            .grid_row(6)
+                            .grid_column(1)
+                            .text(format!("{} {}", tr("zabírá", "takes"), {
+                                let mb = self.cache_size as f64 / 1_048_576.0;
+                                let s = if mb < 0.1 && self.cache_size > 0 { "< 0.1 MB".to_string() } else { format!("{mb:.1} MB") };
+                                if czech() { s.replace('.', ",") } else { s }
+                            }))
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .tooltip(wrap(tr(
+                                "Odpovědi z TVmaze, časy titulků z videí a výsledky kontrol časování, aby se nemusely zjišťovat znovu.",
+                                "TVmaze answers, the videos' subtitle times and timing checks, so they need not be found again.",
+                            ), 50)).into(),
+                        Button::new()
+                            .grid_row(6)
+                            .grid_column(2)
                             .min_width(SETTINGS_BUTTON)
                             .content(tr("Vymazat", "Empty"))
                             .is_enabled(self.cache_size > 0)
-                            .on_click(context.callback(|()| Msg::CacheClear)),
-                    )),
-                )),
+                            .on_click(context.callback(|()| Msg::CacheClear)).into(),
+                    ] as Vec<View>),
                 ))),
                 // its own Close, as wide as the window's Cancel (the dialog's would take half its width)
                 Button::new()
@@ -1991,7 +1992,14 @@ impl Component for RenameWindow {
                 }
             }
             Msg::Language(Some(i)) => {
-                self.config.language = ["auto", "cs", "en"].get(i).unwrap_or(&"auto").to_string();
+                let language = ["auto", "cs", "en"].get(i).unwrap_or(&"auto").to_string();
+                if language != self.config.language {
+                    set_language(&language);
+                    self.config.language = language;
+                    // the timing notes are written in the language: written again (quick, kept)
+                    self.timing.clear();
+                    self.start_timing(context);
+                }
             }
             Msg::Language(None) => {}
             Msg::GenericTitles(leave_out) => {
@@ -3041,16 +3049,17 @@ impl Component for RenameWindow {
                     .into(),
             );
         }
-        if let Some(l) = language
-            && !self.moving
-        {
-            // first: the more important "Move into the library" stays next to the button
-            left_parts.insert(0, l);
-        }
+        // in front of "Move into the library": the timing, then (first) the language code; the
+        // more important ones stay next to the button
         if let Some(t) = timing_box
             && !self.moving
         {
             left_parts.insert(0, t);
+        }
+        if let Some(l) = language
+            && !self.moving
+        {
+            left_parts.insert(0, l);
         }
         let left = StackPanel::new()
             .orientation(Orientation::Horizontal)
