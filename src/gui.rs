@@ -483,6 +483,8 @@ enum Msg {
     MoveFiles(bool),
     // the library's folder: pick it; its folders (index of a preset)
     LibraryPick,
+    // no library any more (files stay where they are)
+    LibraryClear,
     Structure(Option<usize>),
     // renamed and moved (the system shows its dialog when it takes a while): what was done
     Renamed(Slot<Outcome>),
@@ -1087,10 +1089,26 @@ impl RenameWindow {
                             ))
                             .text_trimming(TextTrimming::CharacterEllipsis)
                             .vertical_alignment(VerticalAlignment::Center),
-                        Button::new()
-                            .grid_column(1)
-                            .content(tr("Vybrat…", "Choose…"))
-                            .on_click(context.callback(|()| Msg::LibraryPick)),
+                        StackPanel::new().grid_column(1).orientation(Orientation::Horizontal).spacing(6.0).children({
+                            let mut b: Vec<View> = vec![Button::new()
+                                .content(tr("Vybrat…", "Choose…"))
+                                .on_click(context.callback(|()| Msg::LibraryPick))
+                                .into()];
+                            // set: it can be taken away again
+                            if self.config.library.root.is_some() {
+                                b.push(
+                                    Button::new()
+                                        // an empty line of text: as high as the button with text
+                                        .content(StackPanel::new().orientation(Orientation::Horizontal).children((
+                                            FontIcon::new().glyph("\u{E711}").font_size(12.0),
+                                            TextBlock::new().text(""),
+                                        )))
+                                        .on_click(context.callback(|()| Msg::LibraryClear))
+                                        .tooltip(tr("Zrušit knihovnu (soubory zůstanou, kde jsou)", "No library (files stay where they are)")),
+                                );
+                            }
+                            b
+                        }),
                     )),
                     ComboBox::new()
                         .items_source(STRUCTURES.iter().map(|(label, _)| format!("{label}\\")).collect::<Vec<_>>())
@@ -1520,6 +1538,16 @@ impl Component for RenameWindow {
                     .next()
                 {
                     self.config.library.root = Some(root);
+                    // picked from the main window's link: that was to move the files there
+                    if !self.settings {
+                        self.config.library.move_files = true;
+                    }
+                    let _ = self.config.save(&self.config_path);
+                    self.replan(context);
+                }
+            }
+            Msg::LibraryClear => {
+                if self.config.library.root.take().is_some() {
                     let _ = self.config.save(&self.config_path);
                     self.replan(context);
                 }
@@ -2496,6 +2524,21 @@ impl Component for RenameWindow {
                     .is_enabled(!self.loading)
                     .on_is_checked_changed(context.callback(|v: Option<bool>| Msg::MoveFiles(v.unwrap_or(false))))
                     .tooltip(root.display().to_string())
+                    .into(),
+            );
+        } else if self.config.library.root.is_none()
+            && !self.plans.is_empty()
+            && self.engine.as_ref().is_some_and(|e| e.groups.iter().any(|g| g.hint_source != "folder"))
+        {
+            // no library yet, and files from Downloads or a release folder: they could go there
+            left_parts.push(
+                HyperlinkButton::new()
+                    .content(tr("Přesouvat do knihovny…", "Move into a library…"))
+                    .on_click(context.callback(|()| Msg::LibraryPick))
+                    .tooltip(tr(
+                        "Vyber složku se seriály (třeba E:\\TV Shows). Soubory se do ní přesunou do složek seriálu a série. Změnit jde v nastavení.",
+                        "Pick the folder with your shows (e.g. E:\\TV Shows). Files are moved into its show and season folders. It can be changed in Settings.",
+                    ))
                     .into(),
             );
         }
