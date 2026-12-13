@@ -319,6 +319,15 @@ fn note_text(text: &str) -> String {
     if !czech() {
         return text.to_string();
     }
+    // several problems ("…; …"), each maybe of a site ("titulky.com: …") or a file ("C:\x.srt: …")
+    if text.contains("; ") || text.contains('\n') {
+        return text.split('\n').map(|line| line.split("; ").map(note_text).collect::<Vec<_>>().join("; ")).collect::<Vec<_>>().join("\n");
+    }
+    for site in ["titulky.com: ", "OpenSubtitles: "] {
+        if let Some(rest) = text.strip_prefix(site) {
+            return format!("{site}{}", note_text(rest));
+        }
+    }
     static RULES: OnceLock<Vec<(regex::Regex, &'static str)>> = OnceLock::new();
     let rules = RULES.get_or_init(|| {
         [
@@ -336,6 +345,59 @@ fn note_text(text: &str) -> String {
             (r"^cannot tell the show name \(use --show\)$", "není poznat název seriálu"),
             (r#"^no show called "(.*)" on TVmaze$"#, "na TVmaze není seriál „$1“"),
             (r"^TVmaze request failed \((.*)\): (.*)$", "TVmaze neodpověděl ($2)"),
+            // the subtitles sites
+            (r"^wrong name or password$", "špatné jméno nebo heslo"),
+            (r"^the app's key was refused$", "klíč aplikace byl odmítnut"),
+            (r"^login answered (\d+)$", "přihlášení skončilo chybou $1"),
+            (r"^login failed \((.*)\)$", "přihlášení se nepovedlo ($1)"),
+            (r"^login failed$", "přihlášení se nepovedlo"),
+            (r"^cannot connect.*$", "nejde se připojit"),
+            (r"^cannot read the login answer.*$", "nejde přečíst odpověď na přihlášení"),
+            (r"^no token in the login answer$", "v odpovědi na přihlášení chybí token"),
+            (r"^a bad IMDb id.*$", "chybné IMDb ID"),
+            (r"^too many requests, try again in a moment$", "příliš mnoho požadavků, zkus to za chvíli"),
+            (r"^too many requests, try again in a minute$", "příliš mnoho požadavků, zkus to za minutu"),
+            (r"^the search answered (\d+)$", "hledání skončilo chybou $1"),
+            (r"^no downloads left today \(again in (.*)\)$", "dnes už nezbývají žádná stažení (znovu za $1)"),
+            (r"^no downloads left today$", "dnes už nezbývají žádná stažení"),
+            (r"^log in to download$", "ke stažení je potřeba se přihlásit"),
+            (r"^download answered (\d+)$", "stažení skončilo chybou $1"),
+            (r"^no link in the download answer$", "v odpovědi chybí odkaz ke stažení"),
+            (r"^cannot download.*$", "nejde stáhnout"),
+            (r"^the download was empty \(the daily limit\?\)$", "stažený soubor je prázdný (denní limit?)"),
+            (r"^the download was empty$", "stažený soubor je prázdný"),
+            (r"^download cut off.*$", "stahování se přerušilo"),
+            (r"^the account is not VIP \(Premium needs VIP\)$", "účet nemá VIP (Premium ho vyžaduje)"),
+            (r"^not logged in to a VIP account$", "nejsi přihlášený k účtu s VIP"),
+            (r"^not logged in$", "nejsi přihlášený"),
+            (r"^VIP has run out$", "vypršelo VIP"),
+            (r"^too many redirects$", "příliš mnoho přesměrování"),
+            (r"^(\S+) answered (\d+)$", "stránka odpověděla chybou $2"),
+            (r"^titulky.com is not set up$", "titulky.com nejsou nastavené"),
+            (r"^OpenSubtitles is not set up$", "OpenSubtitles nejsou nastavené"),
+            (r"^no subtitles in the download \(the daily limit\?\)$", "ve staženém souboru nejsou titulky (denní limit?)"),
+            (r"^no subtitles in the download$", "ve staženém souboru nejsou titulky"),
+            (r"^cannot read the page.*$", "nejde přečíst stránku"),
+            (r"^cannot read the search answer.*$", "nejde přečíst výsledky hledání"),
+            (r"^cannot read the download answer.*$", "nejde přečíst odpověď na stažení"),
+            (r"^the video is too small to hash$", "video je moc malé na otisk"),
+            (r"^the subtitles came as RAR, which is not supported yet$", "titulky přišly v archivu RAR, ten zatím neumím"),
+            (r"^cannot read the ZIP.*$", "nejde přečíst ZIP"),
+            (r"^subtitles in that language are there already$", "titulky v tomhle jazyce už tu jsou"),
+            (r"^cannot keep the login in the Credential Manager.*$", "přihlášení nejde uložit do Správce pověření"),
+            // timing
+            (r"^cannot read the times of \.(\w+) subtitles$", "u titulků .$1 nejde přečíst časy"),
+            (r"^no subtitle lines found$", "v titulcích nejsou žádné repliky"),
+            (r"^cannot read the video as MKV.*$", "video nejde přečíst jako MKV"),
+            // renaming and undo
+            (r"^(.+): the old timing is not in the Recycle Bin any more$", "$1: původní časování už v Koši není"),
+            (r"^(.+): not in the Recycle Bin any more$", "$1: už není v Koši"),
+            (r"^(.+): not there any more$", "$1: už tu není"),
+            (r"^(.+): the old name is taken$", "$1: původní název je obsazený"),
+            (r"^(.+): not done$", "$1: neprovedeno"),
+            (r"^(.+): (.+) already exists$", "$1: $2 už existuje"),
+            (r"^no free name$", "není volný název"),
+            (r"^cannot read (.+)$", "nejde přečíst $1"),
         ]
         .into_iter()
         .map(|(re, cs)| (regex::Regex::new(re).unwrap(), cs))
@@ -580,7 +642,7 @@ fn fetch_subtitles(
                 }
             }
             None => Fetch::Missing(match (found.problem, found.offered) {
-                (Some(p), _) => p,
+                (Some(p), _) => note_text(&p),
                 (None, 0) => tr("K tomuhle dílu žádné nejsou.", "There are none for this episode.").into(),
                 (None, n) => format!("{n} {}", tr("nabízených verzí, žádná na video nesedí.", "offered, none fits the video.")),
             }),
@@ -670,7 +732,7 @@ fn check_one(sub: &Path, video: &Path, tolerance: i64, references: &References) 
     };
     let subs = match Subtitles::read(sub) {
         Ok(s) => s,
-        Err(e) => return Timing::Missing(format!("{}: {e}", tr("Časování nejde ověřit", "The timing cannot be checked"))),
+        Err(e) => return Timing::Missing(format!("{}: {}", tr("Časování nejde ověřit", "The timing cannot be checked"), note_text(&format!("{e:#}")))),
     };
     let result = align(&subs, &reference, tolerance);
     match &result.fit {
@@ -976,7 +1038,7 @@ impl RenameWindow {
                 self.engine = Some(Arc::new(Engine { client, rules, groups }));
                 self.replan(context);
             }
-            Err(e) => self.error = Some(e),
+            Err(e) => self.error = Some(note_text(&e)),
         }
     }
 
@@ -1486,7 +1548,7 @@ impl RenameWindow {
         self.fetch_unchecked.clear();
         self.load(context);
         if !problems.is_empty() {
-            self.error = Some(problems.join("\n"));
+            self.error = Some(note_text(&problems.join("\n")));
         }
     }
 
@@ -1534,10 +1596,10 @@ impl RenameWindow {
                 self.notice = Some(format!("{} {done}.", tr("Vráceno zpět souborů:", "Files given back:")));
                 self.load(context);
                 if !problems.is_empty() {
-                    self.error = Some(problems.join("\n"));
+                    self.error = Some(note_text(&problems.join("\n")));
                 }
             }
-            Err(e) => self.error = Some(e),
+            Err(e) => self.error = Some(note_text(&e)),
         }
     }
 
@@ -2011,7 +2073,7 @@ impl Component for RenameWindow {
                         self.start_timing(context);
                         self.start_fetch(context);
                     }
-                    Some(Err(e)) => self.error = Some(e),
+                    Some(Err(e)) => self.error = Some(note_text(&e)),
                     None => {}
                 }
             }
@@ -2261,7 +2323,7 @@ impl Component for RenameWindow {
                             .to_string(),
                         );
                     }
-                    Some(Err(e)) => self.error = Some(e),
+                    Some(Err(e)) => self.error = Some(note_text(&e)),
                     None => {}
                 }
             }
@@ -2457,7 +2519,7 @@ impl Component for RenameWindow {
                     l.busy = false;
                     match done {
                         Ok(user) => l.logged_in = Some(user),
-                        Err(e) => l.error = Some(e.trim_start_matches("titulky.com: ").trim_start_matches("OpenSubtitles: ").to_string()),
+                        Err(e) => l.error = Some(note_text(&e)),
                     }
                 }
             }
