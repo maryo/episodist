@@ -278,6 +278,39 @@ fn kind_name(icon: Option<(&str, Brush, f64)>, text: TextBlock) -> Grid {
         .children((icon, text.grid_column(1)))
 }
 
+/// The site's own small icon, by its name: grey, drawn on a 16 px grid after the sites' own
+/// (titulky.com's favicon; OpenSubtitles' logo from opensubtitles/vlsub-opensubtitles-com, GPL-3.0).
+fn site_icon(site: &str) -> &'static [u8] {
+    match site {
+        "titulky.com" => include_bytes!("../assets/titulky.svg"),
+        _ => include_bytes!("../assets/opensubtitles.svg"),
+    }
+}
+
+/// The technical part of what subtitles were made for, as {release} gives it
+/// ("The.Testaments.S01E04.1080p.WEB.h264-ETHEL" → "1080p.WEB.h264-ETHEL",
+/// "Circle.of.Life.720p.ATVP.WEB-DL" → "720p.ATVP.WEB-DL").
+fn short_release(release: &str) -> String {
+    let rest = episodist::naming::release_part(release, "");
+    // from its first technical word on (an episode's title may come before it)
+    let mut at = None;
+    let mut start = 0;
+    for (i, c) in rest.char_indices().chain(std::iter::once((rest.len(), '.'))) {
+        if !c.is_alphanumeric() {
+            if i > start && episodist::naming::RELEASE_WORDS.contains(&rest[start..i].to_lowercase().as_str()) {
+                at = Some(start);
+                break;
+            }
+            start = i + c.len_utf8();
+        }
+    }
+    match at {
+        Some(at) => rest[at..].to_string(),
+        None if rest == "?" => String::new(),
+        None => rest.to_string(),
+    }
+}
+
 /// ⟳ by a show's name: its episodes and missing subtitles asked for again.
 fn look_again_button(g: usize, enabled: bool, context: &ViewContext<RenameWindow>) -> View {
     Button::new()
@@ -3736,21 +3769,44 @@ impl Component for RenameWindow {
                                 let on = !self.fetch_unchecked.contains(&key);
                                 cells.push(check(on, row, indent, Box::new(move |v| Msg::CheckFetch(video.clone(), language, v))));
                                 cells.extend(mark(row, vec![(*level, note.clone())], false));
-                                // not a file yet: ⤓ "titulky.com (release)", the icon right after the checkbox
-                                let text = format!("{site} ({release})");
-                                let tip = format!("{} {site}, {} {release}", tr("Stáhnout z", "Download from"), tr("verze", "release"));
+                                // not a file yet: ⤓ the name they get next to the video as it is now (the
+                                // site and release in the tooltip), the icon right after the checkbox;
+                                // on the right the name after renaming, when that differs
+                                let now = self.fetch_target(item, code, ext);
+                                let text = now.as_deref().map(file_name).unwrap_or_default();
+                                // the site, and on its own line the release's technical part (as {release} gives it)
+                                let made_for = short_release(release);
+                                let tip = match made_for.as_str() {
+                                    "" => site.to_string(),
+                                    r => format!("{site}\n{r}"),
+                                };
+                                // after the name: the site's icon, grey
+                                let source = Image::new()
+                                    .source_svg(EncodedImage::from_static(site_icon(site)))
+                                    // drawn on a 16 px grid: one to one, so it stays sharp
+                                    .width(16.0)
+                                    .height(16.0)
+                                    .margin(Thickness::new(8.0, 0.0, 0.0, 0.0))
+                                    .vertical_alignment(VerticalAlignment::Center);
+                                let name = StackPanel::new().orientation(Orientation::Horizontal).children((
+                                    TextBlock::new().text(text).vertical_alignment(VerticalAlignment::Center),
+                                    source,
+                                ));
                                 cells.push(
-                                    kind_name(
-                                        Some(("\u{E896}", ThemeBrush::AccentText.into(), 1.0)),
-                                        TextBlock::new().text(text).text_trimming(TextTrimming::CharacterEllipsis).vertical_alignment(VerticalAlignment::Center),
-                                    )
+                                    Grid::new()
+                                        .columns([GridLength::Pixel(20.0), GridLength::STAR])
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .children((
+                                            glyph_text("\u{E896}", 13.0, Color::rgb(0x2E, 0x9E, 0x44).into()).vertical_alignment(VerticalAlignment::Center),
+                                            name.grid_column(1),
+                                        ))
                                     .grid_row(row)
                                     .grid_column(2)
                                     .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
                                     .tooltip(tip)
                                     .into(),
                                 );
-                                if let Some(to) = self.fetch_shown(item, code, ext) {
+                                if let Some(to) = self.fetch_shown(item, code, ext).filter(|to| Some(to) != now.as_ref()) {
                                     cells.push(target(&item.src, &to, row));
                                 }
                             }
