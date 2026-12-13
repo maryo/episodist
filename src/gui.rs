@@ -1430,6 +1430,20 @@ impl RenameWindow {
         Some(video.with_file_name(name))
     }
 
+    /// The name found subtitles end up with: next to the video's new name when it is checked to
+    /// be renamed (saved next to it as it is now, they are renamed along with it).
+    fn fetch_shown(&self, item: &episodist::plan::Item, language: &str, ext: &str) -> Option<PathBuf> {
+        let now = self.fetch_target(item, language, ext)?;
+        match &item.action {
+            Action::Rename(dst) if item.checked && *dst != item.src => {
+                let (old, new) = (item.src.file_stem()?.to_string_lossy().into_owned(), dst.file_stem()?.to_string_lossy().into_owned());
+                let rest = file_name(&now).strip_prefix(&old)?.to_string();
+                Some(dst.with_file_name(format!("{new}{rest}")))
+            }
+            _ => Some(now),
+        }
+    }
+
     /// Found subtitles to save (checked): where, and the file (with fixed timing when that is on).
     fn fetch_writes(&self) -> Vec<(PathBuf, Arc<Vec<u8>>, Option<PathBuf>)> {
         if !self.config.subtitles.download {
@@ -2960,6 +2974,15 @@ impl Component for RenameWindow {
                 need_old = need_old.max(file_name(&c.from).chars().count());
                 need_new = need_new.max(self.new_label(&c.from, &c.to).0.chars().count() + file_name(&c.to).chars().count());
             }
+            // subtitles found: "titulky.com: release" and where they end up
+            for (code, _, _) in SUBTITLE_LANGUAGES {
+                if let Some(Fetch::Found { site, release, ext, .. }) = self.fetched.get(&(item.src.clone(), *code))
+                    && let Some(to) = self.fetch_shown(item, code, ext)
+                {
+                    need_old = need_old.max(site.chars().count() + 2 + release.chars().count());
+                    need_new = need_new.max(self.new_label(&item.src, &to).0.chars().count() + file_name(&to).chars().count());
+                }
+            }
         }
         // never narrower than the column titles (all named right: nothing new to show)
         let (need_old, need_new) = (need_old.max(16) as f64 * 7.4, need_new.max(12) as f64 * 7.8);
@@ -3588,7 +3611,7 @@ impl Component for RenameWindow {
                                 cells.push(check(on, row, indent, Box::new(move |v| Msg::CheckFetch(video.clone(), language, v))));
                                 cells.extend(mark(row, vec![(*level, note.clone())], false));
                                 cells.push(cell(format!("{site}: {release}"), row, 1, false, indent));
-                                if let Some(to) = self.fetch_target(item, code, ext) {
+                                if let Some(to) = self.fetch_shown(item, code, ext) {
                                     cells.push(target(&item.src, &to, row));
                                 }
                             }
