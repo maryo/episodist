@@ -4,8 +4,11 @@ set -eu
 cd "$(dirname "$0")/.."
 target="${1:-windows}"; [ $# -gt 0 ] && shift
 docker build -q -t episodist-build build >/dev/null
+# OpenSubtitles' key for this app, built in when build/opensubtitles.key is there (kept out of git)
+key=""; [ -f build/opensubtitles.key ] && key="$(tr -d ' \n\r' < build/opensubtitles.key)"
 run() {
     docker run --rm -v "$PWD:/work" \
+        -e EPISODIST_OPENSUBTITLES_KEY="$key" \
         -v episodist-cargo:/usr/local/cargo/registry \
         -v episodist-xwin:/root/.cache/cargo-xwin \
         -e CARGO_TARGET_DIR=/work/target/docker \
