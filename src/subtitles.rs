@@ -297,12 +297,11 @@ impl Sites {
         let name = released_as(video);
         let fitted = memo.fitted.get(&(imdb.to_string(), season)).cloned();
         let download = |c: &Candidate| self.download(c);
-        let mut best = None;
-        // the first source's subtitles are taken also when their timing needs fixing; the
-        // others only when none of them can be used
-        for list in [first, list] {
-            if list.is_empty() || best.is_some() {
-                continue;
+        // titulky.com's that fit; else OpenSubtitles' that fit; else titulky.com's with fixed
+        // timing (or not checked: nothing to compare with), else OpenSubtitles'
+        let best_of = |list: Vec<Candidate>, problems: &mut Vec<String>| -> Option<Tried> {
+            if list.is_empty() {
+                return None;
             }
             let mut list = list;
             rank(&mut list, &name);
@@ -310,10 +309,21 @@ impl Sites {
                 prefer(&mut list, r);
             }
             match pick(&download, &list, reference, tolerance, 3) {
-                Ok(b) => best = b,
-                Err(e) => problems.push(format!("{e:#}")),
+                Ok(b) => b,
+                Err(e) => {
+                    problems.push(format!("{e:#}"));
+                    None
+                }
             }
-        }
+        };
+        let fits = |t: &Option<Tried>| matches!(t.as_ref().and_then(|t| t.fit.as_ref()), Some(Fit::Fine));
+        let preferred = best_of(first, &mut problems);
+        let best = if fits(&preferred) {
+            preferred
+        } else {
+            let other = best_of(list, &mut problems);
+            if fits(&other) || preferred.is_none() { other } else { preferred }
+        };
         if let Some(t) = &best
             && matches!(t.fit, Some(Fit::Fine))
         {
