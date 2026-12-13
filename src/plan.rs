@@ -799,6 +799,9 @@ pub struct Outcome {
     pub moved: Vec<(PathBuf, PathBuf)>,
     /// Copies put in the Recycle Bin
     pub trashed: usize,
+    /// Everything put in the Recycle Bin (copies, replaced files): (where it was, where it is in
+    /// the bin), so that undo brings it back
+    pub in_bin: Vec<(PathBuf, PathBuf)>,
     pub errors: Vec<String>,
 }
 
@@ -808,7 +811,9 @@ pub struct Outcome {
 pub fn apply_ops(ops: &[Op], rules: &Rules, owner: isize) -> Outcome {
     let mut out = Outcome::default();
     let mut left: Vec<PathBuf> = Vec::new();
-    for (op, result) in ops.iter().zip(fsops::perform(ops, owner)) {
+    let performed = fsops::perform(ops, owner);
+    out.in_bin = performed.trashed;
+    for (op, result) in ops.iter().zip(performed.results) {
         let from = match op {
             Op::Move { from, .. } | Op::Trash(from) => from,
         };

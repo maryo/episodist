@@ -4,6 +4,8 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use crate::fsops::{self, Op};
+use crate::plan::OnConflict;
 use std::path::{Path, PathBuf};
 
 /// How many renamings are kept.
@@ -15,6 +17,9 @@ pub struct Batch {
     /// Seconds since 1970
     pub time: u64,
     pub renames: Vec<(PathBuf, PathBuf)>,
+    /// Put in the Recycle Bin (replaced, or a copy of a file there): (where it was, where it is in the bin)
+    #[serde(default)]
+    pub trashed: Vec<(PathBuf, PathBuf)>,
 }
 
 pub fn default_path() -> Option<PathBuf> {
@@ -40,14 +45,14 @@ fn save(path: &Path, batches: &[Batch]) -> Result<()> {
     std::fs::write(path, serde_json::to_string_pretty(batches)?).with_context(|| format!("cannot write {}", path.display()))
 }
 
-/// Keeps a renaming (nothing when no file was renamed).
-pub fn record(path: &Path, renames: Vec<(PathBuf, PathBuf)>) -> Result<()> {
-    if renames.is_empty() {
+/// Keeps a renaming (nothing when nothing was done).
+pub fn record(path: &Path, renames: Vec<(PathBuf, PathBuf)>, trashed: Vec<(PathBuf, PathBuf)>) -> Result<()> {
+    if renames.is_empty() && trashed.is_empty() {
         return Ok(());
     }
     let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let mut batches = load(path);
-    batches.push(Batch { time, renames });
+    batches.push(Batch { time, renames, trashed });
     let extra = batches.len().saturating_sub(KEEP);
     batches.drain(..extra);
     save(path, &batches)
@@ -58,40 +63,61 @@ pub fn last(path: &Path) -> Option<Batch> {
     load(path).pop()
 }
 
-/// Gives the files of the last renaming their names back and forgets it. A file renamed or
-/// removed since, or whose old name is taken by now, is left as it is (and reported).
-pub fn undo_last(path: &Path, owner: isize) -> Result<(usize, Vec<String>)> {
+/// Gives the files of the last renaming their names back, takes what it put in the Recycle Bin
+/// back out, and forgets it. A file renamed or removed since is left as it is (and reported).
+/// A different file now at an old name: `on_conflict` (keep both: the file coming back gets a
+/// number; replace: that file goes to the Recycle Bin); the same file there: the one coming back
+/// is a copy and goes to the Recycle Bin. What comes out of the bin never replaces anything.
+pub fn undo_last(path: &Path, owner: isize, on_conflict: OnConflict) -> Result<(usize, Vec<String>)> {
     let mut batches = load(path);
     let Some(batch) = batches.pop() else { return Ok((0, Vec::new())) };
     let mut errors = Vec::new();
     // backwards: a file renamed twice in one go (a → b, b → c) comes back in the right order
     let mut ops = Vec::new();
     for (from, to) in batch.renames.iter().rev() {
+        let taken = from.exists() && from.to_string_lossy().to_lowercase() != to.to_string_lossy().to_lowercase();
         if !to.exists() {
             errors.push(format!("{}: not there any more", to.display()));
-        } else if from.exists() {
-            errors.push(format!("{}: the old name is taken", from.display()));
+        } else if !taken {
+            ops.push(Op::Move { from: to.clone(), to: from.clone(), replace: false });
+        } else if fsops::same_content(to, from) {
+            ops.push(Op::Trash(to.clone()));
+        } else if on_conflict == OnConflict::Replace {
+            ops.push(Op::Move { from: to.clone(), to: from.clone(), replace: true });
         } else {
-            ops.push(crate::fsops::Op::Move { from: to.clone(), to: from.clone(), replace: false });
+            ops.push(Op::Move { from: to.clone(), to: fsops::free_name(from), replace: false });
         }
     }
     // back into their folders (made again if they were removed), as the system moves files
     let mut done = 0;
-    for (op, result) in ops.iter().zip(crate::fsops::perform(&ops, owner)) {
-        let crate::fsops::Op::Move { from: to, to: from, .. } = op else { continue };
+    let performed = fsops::perform(&ops, owner);
+    for (op, result) in ops.iter().zip(performed.results) {
+        let (Op::Move { from: at, .. } | Op::Trash(at)) = op;
         match result {
             Ok(()) => {
                 done += 1;
                 // a folder of the library left empty by this (season, then show) goes away
-                if to.parent() != from.parent()
-                    && let Some(season) = to.parent()
-                    && crate::fsops::remove_if_empty(season)
+                if let Some(season) = at.parent()
+                    && fsops::remove_if_empty(season)
                     && let Some(show) = season.parent()
                 {
-                    crate::fsops::remove_if_empty(show);
+                    fsops::remove_if_empty(show);
                 }
             }
-            Err(e) => errors.push(format!("{}: {e}", to.display())),
+            Err(e) => errors.push(format!("{}: {e}", at.display())),
+        }
+    }
+    // then what went to the Recycle Bin comes back (its place is free now)
+    let gone: Vec<(PathBuf, PathBuf)> = batch.trashed.iter().filter(|(_, bin)| bin.exists()).cloned().collect();
+    for (orig, bin) in &batch.trashed {
+        if !bin.exists() {
+            errors.push(format!("{}: not in the Recycle Bin any more", orig.display()));
+        }
+    }
+    for ((orig, _), r) in gone.iter().zip(fsops::restore(&gone, owner)) {
+        match r {
+            Ok(_) => done += 1,
+            Err(e) => errors.push(format!("{}: {e}", orig.display())),
         }
     }
     save(path, &batches)?;
@@ -113,15 +139,15 @@ mod tests {
         std::fs::write(&c, "").unwrap();
         // as if a.mkv had become b.mkv, and x.mkv had become c.mkv but was removed since
         std::fs::remove_file(&c).unwrap();
-        record(&history, vec![(a.clone(), b.clone()), (dir.join("x.mkv"), c.clone())]).unwrap();
+        record(&history, vec![(a.clone(), b.clone()), (dir.join("x.mkv"), c.clone())], vec![]).unwrap();
         assert_eq!(last(&history).unwrap().renames.len(), 2);
-        let (done, errors) = undo_last(&history, 0).unwrap();
+        let (done, errors) = undo_last(&history, 0, OnConflict::KeepBoth).unwrap();
         assert_eq!(done, 1);
         assert_eq!(errors.len(), 1);
         assert!(a.exists() && !b.exists());
         assert!(last(&history).is_none());
         // nothing more to undo
-        assert_eq!(undo_last(&history, 0).unwrap().0, 0);
+        assert_eq!(undo_last(&history, 0, OnConflict::KeepBoth).unwrap().0, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -131,11 +157,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let history = dir.join("history.json");
         for i in 0..KEEP + 5 {
-            record(&history, vec![(PathBuf::from(format!("{i}")), PathBuf::from("x"))]).unwrap();
+            record(&history, vec![(PathBuf::from(format!("{i}")), PathBuf::from("x"))], vec![]).unwrap();
         }
         let batches = load(&history);
         assert_eq!(batches.len(), KEEP);
         assert_eq!(batches[0].renames[0].0, PathBuf::from("5"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn undo_brings_back_replaced_files_and_keeps_both_when_taken() {
+        let dir = std::env::temp_dir().join(format!("episodist-undo-bin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        // the Trash of this test only
+        unsafe { std::env::set_var("XDG_DATA_HOME", dir.join("share")) };
+        let (new, at, history) = (dir.join("new.mkv"), dir.join("lib").join("06.mkv"), dir.join("history.json"));
+        std::fs::write(&new, "new").unwrap();
+        std::fs::write(&at, "old").unwrap();
+        let ops = vec![Op::Move { from: new.clone(), to: at.clone(), replace: true }];
+        let done = fsops::perform(&ops, 0);
+        assert!(done.results[0].is_ok());
+        assert_eq!(std::fs::read_to_string(&at).unwrap(), "new");
+        record(&history, vec![(new.clone(), at.clone())], done.trashed).unwrap();
+        // meanwhile another file took the old name
+        std::fs::write(&new, "other").unwrap();
+        let (n, errors) = undo_last(&history, 0, OnConflict::KeepBoth).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(n, 2);
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "other");
+        assert_eq!(std::fs::read_to_string(dir.join("new (2).mkv")).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(&at).unwrap(), "old");
+        // nothing left in the Trash
+        assert_eq!(std::fs::read_dir(dir.join("share").join("Trash").join("info")).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

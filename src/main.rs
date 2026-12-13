@@ -198,7 +198,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 println!("Nothing changed.");
                 return Ok(ExitCode::SUCCESS);
             }
-            let (done, errors) = episodist::history::undo_last(&history, 0)?;
+            let (done, errors) = episodist::history::undo_last(&history, 0, config.naming.on_conflict)?;
             for e in &errors {
                 eprintln!("skipped: {e}");
             }
@@ -419,7 +419,7 @@ fn rename(req: Request, rules: &Rules, config: &mut Config, config_path: &Path) 
         println!("Copies of files already there put in the Recycle Bin: {}", out.trashed);
     }
     if let Some(history) = episodist::history::default_path()
-        && let Err(e) = episodist::history::record(&history, out.moved)
+        && let Err(e) = episodist::history::record(&history, out.moved, out.in_bin)
     {
         eprintln!("warning: cannot keep the names for undo: {e:#}");
     }

@@ -831,7 +831,7 @@ impl RenameWindow {
     }
 
     fn after_rename(&mut self, out: Outcome, context: &ComponentContext<Self>) {
-        let Outcome { moved: done, trashed, errors } = out;
+        let Outcome { moved: done, trashed, errors, in_bin } = out;
         let count = done.len();
         // Files given by name are known by their new names from now on; files moved into the
         // library are shown there (their folders), and what is gone (an emptied release folder) goes.
@@ -850,7 +850,7 @@ impl RenameWindow {
         self.paths.retain(|p| p.exists() && !(p.is_dir() && moved_from.contains(&p.as_path()) && dir_has_no_media(p)));
         let mut problems: Vec<String> = errors;
         if let Some(h) = &self.history {
-            match episodist::history::record(h, done) {
+            match episodist::history::record(h, done, in_bin) {
                 Ok(()) if count > 0 => self.last_renamed = count,
                 Ok(()) => {}
                 Err(e) => problems.push(format!("{}: {e:#}", tr("nejde uložit pro vrácení", "cannot keep for undo"))),
@@ -896,8 +896,9 @@ impl RenameWindow {
         self.moving = true;
         self.undoing = episodist::history::last(&h);
         let owner = own_window().0 as isize;
+        let on_conflict = self.config.naming.on_conflict;
         self.task = Some(context.spawn_background(move |_| {
-            let result = episodist::history::undo_last(&h, owner).map_err(|e| format!("{e:#}"));
+            let result = episodist::history::undo_last(&h, owner, on_conflict).map_err(|e| format!("{e:#}"));
             Msg::Undone(Arc::new(Mutex::new(Some(result))))
         }));
     }
@@ -924,7 +925,7 @@ impl RenameWindow {
                 // a library folder emptied by this is gone
                 self.paths.retain(|p| p.exists());
                 self.last_renamed = episodist::history::last(&h).map_or(0, |b| b.renames.len());
-                self.notice = Some(format!("{} {done}.", tr("Vráceno původních názvů:", "Names given back:")));
+                self.notice = Some(format!("{} {done}.", tr("Vráceno zpět souborů:", "Files given back:")));
                 self.load(context);
                 if !problems.is_empty() {
                     self.error = Some(problems.join("\n"));

@@ -135,11 +135,18 @@ fn compare(a: &Path, b: &Path, len: u64) -> std::io::Result<bool> {
     Ok(true)
 }
 
+/// What `perform` did.
+pub struct Performed {
+    /// For each op: done, or why not
+    pub results: Vec<Result<(), String>>,
+    /// Files put in the Recycle Bin: (where it was, where it is in the bin), to get them back
+    pub trashed: Vec<(PathBuf, PathBuf)>,
+}
+
 /// Does `ops`, in order. Windows: with the system's own file operations, as Explorer does: its
 /// dialog with the progress, speed and time left (shown when it takes a while), the Recycle Bin,
 /// and its question when a file is in the way after all. `owner`: the window the dialog belongs to.
-/// Gives back, for each op, whether it was done (or why not).
-pub fn perform(ops: &[Op], owner: isize) -> Vec<Result<(), String>> {
+pub fn perform(ops: &[Op], owner: isize) -> Performed {
     // folders first (the system moves only into a folder that is there)
     for op in ops {
         if let Op::Move { to, .. } = op
@@ -149,25 +156,73 @@ pub fn perform(ops: &[Op], owner: isize) -> Vec<Result<(), String>> {
         }
     }
     #[cfg(windows)]
-    let failed = shell::perform(ops, owner).err();
+    let (failed, trashed) = shell::perform(ops, owner);
     #[cfg(not(windows))]
-    let failed: Option<String> = {
+    let (failed, trashed) = {
         let _ = owner;
         portable(ops)
     };
-    ops.iter()
+    let results = ops
+        .iter()
         .map(|op| {
             let done = match op {
                 Op::Move { from, to, .. } => to.exists() && (!from.exists() || same_name(from, to)),
                 Op::Trash(p) => !p.exists(),
             };
-            if done {
-                Ok(())
-            } else {
-                Err(failed.clone().unwrap_or_else(|| "not done".into()))
-            }
+            if done { Ok(()) } else { Err(failed.clone().unwrap_or_else(|| "not done".into())) }
+        })
+        .collect();
+    Performed { results, trashed }
+}
+
+/// `p`, or when a file is there "name (2).ext", "name (3).ext" …
+pub fn free_name(p: &Path) -> PathBuf {
+    if !p.exists() {
+        return p.to_path_buf();
+    }
+    let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let dir = p.parent().unwrap_or(Path::new("."));
+    (2..)
+        .map(|n| dir.join(format!("{stem} ({n}){ext}")))
+        .find(|c| !c.exists())
+        .unwrap()
+}
+
+/// Takes files back out of the Recycle Bin: (where it was, where it is in the bin). A file now in
+/// its place is kept, the one coming back gets a number. Gives back where each one went.
+pub fn restore(items: &[(PathBuf, PathBuf)], owner: isize) -> Vec<Result<PathBuf, String>> {
+    let targets: Vec<PathBuf> = items.iter().map(|(orig, _)| free_name(orig)).collect();
+    let ops: Vec<Op> = items
+        .iter()
+        .zip(&targets)
+        .map(|((_, bin), to)| Op::Move { from: bin.clone(), to: to.clone(), replace: false })
+        .collect();
+    let done = perform(&ops, owner);
+    items
+        .iter()
+        .zip(targets)
+        .zip(done.results)
+        .map(|(((_, bin), to), r)| {
+            r.map(|()| {
+                forget_trashed(bin);
+                to
+            })
         })
         .collect()
+}
+
+/// The bin's note about a file taken out of it (Windows: "$I…" next to "$R…"; freedesktop:
+/// "info/<name>.trashinfo"), so the bin does not list it any more.
+fn forget_trashed(bin: &Path) {
+    let (Some(dir), Some(name)) = (bin.parent(), bin.file_name().map(|n| n.to_string_lossy().into_owned())) else { return };
+    if let Some(rest) = name.strip_prefix("$R") {
+        let _ = std::fs::remove_file(dir.join(format!("$I{rest}")));
+    } else if dir.file_name().is_some_and(|d| d == "files")
+        && let Some(base) = dir.parent()
+    {
+        let _ = std::fs::remove_file(base.join("info").join(format!("{name}.trashinfo")));
+    }
 }
 
 fn same_name(a: &Path, b: &Path) -> bool {
@@ -176,13 +231,17 @@ fn same_name(a: &Path, b: &Path) -> bool {
 
 /// Without the system's help: rename, copy across drives, the freedesktop Trash.
 #[cfg(not(windows))]
-fn portable(ops: &[Op]) -> Option<String> {
+fn portable(ops: &[Op]) -> (Option<String>, Vec<(PathBuf, PathBuf)>) {
     let mut first = None;
+    let mut trashed = Vec::new();
+    let to_bin = |p: &Path, trashed: &mut Vec<(PathBuf, PathBuf)>| {
+        trash(p).map(|bin| trashed.push((p.to_path_buf(), bin)))
+    };
     for op in ops {
         let r = match op {
-            Op::Trash(p) => trash(p),
+            Op::Trash(p) => to_bin(p, &mut trashed),
             Op::Move { from, to, replace } => {
-                let cleared = if *replace && to.exists() && !same_name(from, to) { trash(to) } else { Ok(()) };
+                let cleared = if *replace && to.exists() && !same_name(from, to) { to_bin(to, &mut trashed) } else { Ok(()) };
                 cleared.and_then(|()| move_file(from, to, &mut |_| {}))
             }
         };
@@ -190,12 +249,13 @@ fn portable(ops: &[Op]) -> Option<String> {
             first.get_or_insert(e.to_string());
         }
     }
-    first
+    (first, trashed)
 }
 
 /// To the Trash in the home folder (freedesktop.org): the file and a note where it came from.
+/// Gives back where it is in the Trash.
 #[cfg(not(windows))]
-pub fn trash(p: &Path) -> std::io::Result<()> {
+pub fn trash(p: &Path) -> std::io::Result<PathBuf> {
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
@@ -218,19 +278,24 @@ pub fn trash(p: &Path) -> std::io::Result<()> {
         format!("[Trash Info]\nPath={}\nDeletionDate={when}T00:00:00\n", abs.display()),
     )?;
     // the Trash is on the home drive: a file elsewhere is copied there
-    move_file(p, &files.join(&target), &mut |_| {})
+    let bin = files.join(&target);
+    move_file(p, &bin, &mut |_| {})?;
+    Ok(bin)
 }
 
 #[cfg(windows)]
 mod shell {
     use super::Op;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
+    use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
     use windows::Win32::UI::Shell::{
         FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR, FOF_WANTNUKEWARNING, FOFX_RECYCLEONDELETE, FileOperation,
-        IFileOperation, IShellItem, SHCreateItemFromParsingName,
+        IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
     };
-    use windows::core::{HSTRING, PCWSTR};
+    use windows::core::{HRESULT, HSTRING, PCWSTR};
+    use windows_core::{Ref, implement};
 
     fn item(p: &std::path::Path) -> windows::core::Result<IShellItem> {
         unsafe { SHCreateItemFromParsingName(&HSTRING::from(p.as_os_str()), None) }
@@ -240,15 +305,60 @@ mod shell {
         FILEOPERATION_FLAGS(f.iter().fold(0, |a, b| a | b.0))
     }
 
+    type Trashed = Arc<Mutex<Vec<(PathBuf, PathBuf)>>>;
+
+    /// Told by the system where a file went in the Recycle Bin.
+    #[implement(IFileOperationProgressSink)]
+    struct BinWatch {
+        original: PathBuf,
+        found: Trashed,
+    }
+
+    #[allow(non_snake_case)]
+    impl IFileOperationProgressSink_Impl for BinWatch_Impl {
+        fn PostDeleteItem(&self, _: u32, _: Ref<IShellItem>, hr: HRESULT, created: Ref<IShellItem>) -> windows::core::Result<()> {
+            if hr.is_ok()
+                && let Some(created) = created.as_ref()
+                && let Ok(p) = unsafe { created.GetDisplayName(SIGDN_FILESYSPATH) }
+            {
+                let path = PathBuf::from(unsafe { p.to_string() }.unwrap_or_default());
+                unsafe { CoTaskMemFree(Some(p.0 as *const _)) };
+                self.found.lock().unwrap().push((self.original.clone(), path));
+            }
+            Ok(())
+        }
+        fn StartOperations(&self) -> windows::core::Result<()> { Ok(()) }
+        fn FinishOperations(&self, _: HRESULT) -> windows::core::Result<()> { Ok(()) }
+        fn PreRenameItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> windows::core::Result<()> { Ok(()) }
+        fn PostRenameItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> windows::core::Result<()> { Ok(()) }
+        fn PreMoveItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> windows::core::Result<()> { Ok(()) }
+        fn PostMoveItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> windows::core::Result<()> { Ok(()) }
+        fn PreCopyItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> windows::core::Result<()> { Ok(()) }
+        fn PostCopyItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> windows::core::Result<()> { Ok(()) }
+        fn PreDeleteItem(&self, _: u32, _: Ref<IShellItem>) -> windows::core::Result<()> { Ok(()) }
+        fn PreNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> windows::core::Result<()> { Ok(()) }
+        fn PostNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR, _: &PCWSTR, _: u32, _: HRESULT, _: Ref<IShellItem>) -> windows::core::Result<()> { Ok(()) }
+        fn UpdateProgress(&self, _: u32, _: u32) -> windows::core::Result<()> { Ok(()) }
+        fn ResetTimer(&self) -> windows::core::Result<()> { Ok(()) }
+        fn PauseTimer(&self) -> windows::core::Result<()> { Ok(()) }
+        fn ResumeTimer(&self) -> windows::core::Result<()> { Ok(()) }
+    }
+
     /// Two runs: first what goes to the Recycle Bin (no questions: that was chosen in the
-    /// window), then the moves (the system asks if a file is in the way after all).
-    pub fn perform(ops: &[Op], owner: isize) -> Result<(), String> {
+    /// window), then the moves (the system asks if a file is in the way after all). Gives back
+    /// why it stopped (if it did) and where the files went in the bin.
+    pub fn perform(ops: &[Op], owner: isize) -> (Option<String>, Vec<(PathBuf, PathBuf)>) {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
+        let found: Trashed = Arc::default();
         let run = |trash: bool| -> windows::core::Result<()> {
             let op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
             let mut queued = 0;
+            let delete = |p: &std::path::Path| -> windows::core::Result<()> {
+                let watch: IFileOperationProgressSink = BinWatch { original: p.to_path_buf(), found: found.clone() }.into();
+                unsafe { op.DeleteItem(&item(p)?, &watch) }
+            };
             unsafe {
                 if trash {
                     // no question for the Recycle Bin (chosen in the window), but a warning when a
@@ -263,11 +373,11 @@ mod shell {
                 for o in ops {
                     match (o, trash) {
                         (Op::Trash(p), true) => {
-                            op.DeleteItem(&item(p)?, None)?;
+                            delete(p)?;
                             queued += 1;
                         }
                         (Op::Move { from, to, replace: true }, true) if to.exists() && !super::same_name(from, to) => {
-                            op.DeleteItem(&item(to)?, None)?;
+                            delete(to)?;
                             queued += 1;
                         }
                         (Op::Move { from, to, .. }, false) => {
@@ -285,7 +395,9 @@ mod shell {
             }
             Ok(())
         };
-        run(true).and_then(|()| run(false)).map_err(|e| e.message().to_string())
+        let failed = run(true).and_then(|()| run(false)).err().map(|e| e.message().to_string());
+        let trashed = std::mem::take(&mut *found.lock().unwrap());
+        (failed, trashed)
     }
 }
 
