@@ -251,6 +251,47 @@ pub fn reference_cached(video: &Path) -> Result<Option<Reference>> {
     Ok(found)
 }
 
+/// What tells a file apart for the kept results: name, size, time.
+fn file_key(p: &Path) -> String {
+    let meta = std::fs::metadata(p).ok();
+    let modified = meta.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+    let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    format!("{name}|{}|{modified}", meta.map_or(0, |m| m.len()))
+}
+
+fn check_file(sub: &Path, video: &Path, tolerance: i64) -> Option<(String, std::path::PathBuf)> {
+    let key = format!("{}#{}#{tolerance}", file_key(sub), file_key(video));
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key.bytes() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+    }
+    let dir = crate::tvmaze::DiskCache::default_dir()?.join("subtitle-checks");
+    Some((key, dir.join(format!("{h:016x}.json"))))
+}
+
+/// The subtitles were found to fit the video before (and neither changed since).
+pub fn known_to_fit(sub: &Path, video: &Path, tolerance: i64) -> bool {
+    let Some((key, file)) = check_file(sub, video, tolerance) else { return false };
+    let fits = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .is_some_and(|v| v["key"] == key.as_str());
+    if fits {
+        let _ = std::fs::File::options().write(true).open(&file).and_then(|h| h.set_modified(std::time::SystemTime::now()));
+    }
+    fits
+}
+
+/// Keeps that the subtitles fit the video (they are not checked again until one of them changes).
+pub fn remember_fit(sub: &Path, video: &Path, tolerance: i64) {
+    let Some((key, file)) = check_file(sub, video, tolerance) else { return };
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(&file, serde_json::json!({ "key": key }).to_string());
+        forget_old(dir);
+    }
+}
+
 /// Removes the kept times not used for half a year.
 fn forget_old(dir: &Path) {
     let Some(limit) = std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(183 * 86_400)) else { return };
