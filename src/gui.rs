@@ -209,6 +209,16 @@ fn clash_text(clash: &Clash) -> Option<String> {
 }
 
 /// Breaks a text into lines of at most about `width` characters (a tooltip cuts a long line off).
+/// Tooltips that wrap: a tooltip is at most about 320 px wide, and Reactor's own does not wrap,
+/// so a longer text (a long file name) was cut off.
+trait WrappedTip: TooltipExt {
+    fn tip(self, value: impl AsRef<str>) -> View {
+        self.tooltip_with(Tooltip::rich(TextBlock::new().text(value.as_ref()).text_wrapping(TextWrapping::Wrap)))
+    }
+}
+
+impl<T: TooltipExt> WrappedTip for T {}
+
 fn wrap(text: &str, width: usize) -> String {
     let mut out = String::new();
     let mut len = 0;
@@ -260,7 +270,7 @@ fn tip_icon(glyph: &str, size: f64, color: Brush, tip: String) -> View {
         .background(Color::transparent())
         .vertical_alignment(VerticalAlignment::Center)
         .content(glyph_text(glyph, size, color))
-        .tooltip(tip)
+        .tip(tip)
 }
 
 /// A current name, with an icon in front for subtitles to download (files have none: the
@@ -360,7 +370,7 @@ fn look_again_button(g: usize, enabled: bool, context: &ViewContext<RenameWindow
         .opacity(0.6)
         .is_enabled(enabled)
         .on_click(context.callback(move |()| Msg::LookAgain(g)))
-        .tooltip(tr(
+        .tip(tr(
             "Hledat znovu: díly z TVmaze a chybějící titulky (seznam titulků mladší než 10 minut se použije)",
             "Look again: the episodes on TVmaze and missing subtitles (subtitle lists younger than 10 minutes are used)",
         ))
@@ -2053,7 +2063,7 @@ impl RenameWindow {
                 .padding(Thickness::new(6.0, 4.0, 6.0, 4.0))
                 .content(FontIcon::new().glyph("\u{E711}").font_size(12.0))
                 .on_click(context.callback(|()| Msg::ChangeCancel))
-                .tooltip(tr("Nechat seriál", "Keep the show")),
+                .tip(tr("Nechat seriál", "Keep the show")),
         ))
     }
 
@@ -2142,7 +2152,7 @@ impl RenameWindow {
                             .grid_column(1)
                             .text(menu_text)
                             .vertical_alignment(VerticalAlignment::Center)
-                            .tooltip(wrap(tr(
+                            .tip(wrap(tr(
                                 "Položka „Episodist“ v nabídce, která se ukáže po kliknutí pravým tlačítkem na videa, titulky nebo složky s nimi.",
                                 "“Episodist” in the menu shown on right-clicking videos, subtitles or folders with them.",
                             ), 50))),
@@ -2154,9 +2164,12 @@ impl RenameWindow {
                             let mut v: Vec<View> = vec![TextBox::new()
                                 .is_read_only(true)
                                 .text(self.config.library.root.as_ref().map_or(String::new(), |r| r.display().to_string()))
-                                .placeholder_text(tr("Nenastavena: soubory zůstanou, kde jsou", "Not set: files stay where they are"))
+                                .placeholder_text(tr("Nenastavena", "Not set"))
                                 .padding(Thickness::new(10.0, 5.0, if set { 36.0 } else { 10.0 }, 6.0))
-                                .into()];
+                                .tip(wrap(tr(
+                                    "Složka se seriály: s volbou „Přesunout do knihovny“ dole v okně se do ní epizody přesunou. Nenastavená: soubory zůstanou, kde jsou.",
+                                    "The folder with your shows: with “Move to the library” at the bottom of the window, episodes are moved into it. Not set: files stay where they are.",
+                                ), 50))];
                             if set {
                                 v.push(
                                     Button::new()
@@ -2169,7 +2182,7 @@ impl RenameWindow {
                                         .padding(Thickness::uniform(0.0))
                                         .content(FontIcon::new().glyph("\u{E711}").font_size(12.0))
                                         .on_click(context.callback(|()| Msg::LibraryClear))
-                                        .tooltip(tr("Zrušit knihovnu (soubory zůstanou, kde jsou)", "No library (files stay where they are)"))
+                                        .tip(tr("Zrušit knihovnu (soubory zůstanou, kde jsou)", "No library (files stay where they are)"))
                                         .into(),
                                 );
                             }
@@ -2181,6 +2194,7 @@ impl RenameWindow {
                             .min_width(SETTINGS_BUTTON)
                             .content(tr("Vybrat…", "Choose…"))
                             .on_click(context.callback(|()| Msg::LibraryPick)).into()),
+                        (2, heading(tr("Složky", "Folders")).grid_row(at(2)).vertical_alignment(VerticalAlignment::Center).into()),
                         (2, ComboBox::new()
                             .grid_row(at(2))
                             .grid_column(1)
@@ -2188,7 +2202,11 @@ impl RenameWindow {
                             .items_source(STRUCTURES.iter().map(|(label, _)| format!("{label}\\")).collect::<Vec<_>>())
                             .selected_index(STRUCTURES.iter().position(|(_, t)| *t == self.config.library.structure))
                             .is_enabled(self.config.library.root.is_some())
-                            .on_selection_changed(context.callback(Msg::Structure)).into()),
+                            .on_selection_changed(context.callback(Msg::Structure))
+                            .tip(wrap(tr(
+                                "Do jakých složek v knihovně se epizody přesunou (Nocturne je jen příklad). Jde vybrat, až když je knihovna nastavená.",
+                                "The folders in the library the episodes are moved into (Nocturne is just an example). It can be picked once the library is set.",
+                            ), 50))),
                         (3, heading(tr("Jazyk", "Language")).grid_row(at(3)).vertical_alignment(VerticalAlignment::Center).into()),
                         (3, ComboBox::new()
                             .items_source(vec![
@@ -2220,15 +2238,15 @@ impl RenameWindow {
                                     .collect::<Vec<View>>(),
                             )
                             .into()),
-                        (10, heading(tr("Uvnitř videa", "Inside the video")).grid_row(at(10)).vertical_alignment(VerticalAlignment::Center).into()),
+                        (10, heading(tr("Titulky ve videu", "Subtitles in video")).grid_row(at(10)).vertical_alignment(VerticalAlignment::Center).into()),
                         (10, ComboBox::new()
                             .grid_row(at(10))
                             .grid_column(1)
                             .horizontal_alignment(HorizontalAlignment::Stretch)
                             .items_source(vec![
                                 tr("Stačí", "Are enough").to_string(),
-                                tr("Stačí jen textové", "Only text ones are enough").to_string(),
-                                tr("Nestačí", "Are not enough").to_string(),
+                                tr("Stačí jen textové", "Only text ones").to_string(),
+                                tr("Stáhnout i tak", "Download anyway").to_string(),
                             ])
                             .selected_index(Some(match self.config.subtitles.inside {
                                 episodist::config::Inside::Enough => 0,
@@ -2236,9 +2254,9 @@ impl RenameWindow {
                                 episodist::config::Inside::Never => 2,
                             }))
                             .on_selection_changed(context.callback(Msg::Inside))
-                            .tooltip(wrap(tr(
-                                "Titulky uvnitř videa (MKV) ve zvoleném jazyce: když stačí, nic se nestahuje. Obrázkové (PGS) se počítají, jen když mají označený jazyk; některé televize je ale neukážou, pak zvol „jen textové“. „Nestačí“: titulky se stáhnou vedle videa vždy.",
-                                "Subtitles inside the video (MKV) in a wanted language: when they are enough, nothing is downloaded. Picture ones (PGS) count only when they say their language; some TVs do not show them, then pick “only text ones”. “Are not enough”: subtitles are downloaded next to the video all the same.",
+                            .tip(wrap(tr(
+                                "Titulky uvnitř videa (MKV) ve zvoleném jazyce: když stačí, nic se nestahuje. Obrázkové (PGS) se počítají, jen když mají označený jazyk; některé televize je ale neukážou, pak zvol „jen textové“. „Stáhnout i tak“: titulky se stáhnou vedle videa vždy.",
+                                "Subtitles inside the video (MKV) in a wanted language: when they are enough, nothing is downloaded. Picture ones (PGS) count only when they say their language; some TVs do not show them, then pick “only text ones”. “Download anyway”: subtitles are downloaded next to the video all the same.",
                             ), 50))),
                         (5, heading("titulky.com").grid_row(at(5)).vertical_alignment(VerticalAlignment::Top).margin(Thickness::new(0.0, 6.0, 0.0, 0.0)).into()),
                         (5, self.site_login("titulky.com", tr("Jméno (VIP účet)", "Name (VIP account)"), context).grid_row(at(5)).grid_column(1).grid_column_span(2).into()),
@@ -2275,7 +2293,7 @@ impl RenameWindow {
                             .text(format!("{} ms", self.config.timing.tolerance_ms))
                             .min_width(SETTINGS_BUTTON)
                             .vertical_alignment(VerticalAlignment::Center)
-                            .tooltip(wrap(tr(
+                            .tip(wrap(tr(
                                 "Tolerance: titulky sedí, když se žádná replika neliší o víc. Takové zůstanou, jak jsou.",
                                 "Tolerance: subtitles fit when no line is off by more. Those are left as they are.",
                             ), 50)).into()),
@@ -2285,10 +2303,10 @@ impl RenameWindow {
                             .grid_column(1)
                             .grid_column_span(2)
                             .is_checked(!self.config.naming.keep_generic_titles)
-                            .content(tr("Vynechat obecné názvy („Díl 3“)", "Leave out generic titles (“Episode 3”)"))
+                            .content(tr("Vynechat obecné názvy („Episode 3“)", "Leave out generic titles (“Episode 3”)"))
                             .on_is_checked_changed(context.callback(|v: Option<bool>| Msg::GenericTitles(v.unwrap_or(false))))
-                            .tooltip(wrap(tr(
-                                "Díl s názvem jako „Díl 3“ nebo „Odcinek 3“ dostane jen číslo; z „Kapitola 1: Kostky“ zbude „Kostky“.",
+                            .tip(wrap(tr(
+                                "Díl s názvem jako „Episode 3“, „3. díl“ nebo „Odcinek 3“ dostane jen číslo; z „Chapter 1: Cubes“ zbude „Cubes“.",
                                 "An episode called “Episode 3” or “Odcinek 3” gets only its number; “Chapter 1: Cubes” becomes “Cubes”.",
                             ), 50)).into()),
                         (9, heading(tr("Mezipaměť", "Cache")).grid_row(at(9)).vertical_alignment(VerticalAlignment::Center).into()),
@@ -2301,7 +2319,7 @@ impl RenameWindow {
                                 if czech() { s.replace('.', ",") } else { s }
                             }))
                             .vertical_alignment(VerticalAlignment::Center)
-                            .tooltip(wrap(tr(
+                            .tip(wrap(tr(
                                 "Odpovědi z TVmaze, časy titulků z videí a výsledky kontrol časování, aby se nemusely zjišťovat znovu.",
                                 "TVmaze answers, the videos' subtitle times and timing checks, so they need not be found again.",
                             ), 50)).into()),
@@ -2357,7 +2375,7 @@ impl RenameWindow {
                         .text(text)
                         .padding(Thickness::new(10.0, 5.0, 36.0, 6.0))
                         .on_text_changed(context.callback(|t: std::rc::Rc<str>| Msg::CustomText(t.to_string())))
-                        .tooltip(help.lines().map(|l| wrap(l, 44)).collect::<Vec<_>>().join("\n")),
+                        .tip(help.lines().map(|l| wrap(l, 44)).collect::<Vec<_>>().join("\n")),
                     Button::new()
                         .horizontal_alignment(HorizontalAlignment::Right)
                         .vertical_alignment(VerticalAlignment::Center)
@@ -2368,7 +2386,7 @@ impl RenameWindow {
                         .padding(Thickness::uniform(0.0))
                         .content(small("\u{E73E}").foreground(ThemeBrush::AccentText))
                         .on_click(context.callback(|()| Msg::CustomDone))
-                        .tooltip(tr("Hotovo (Enter); Esc vrátí původní formát", "Done (Enter); Esc goes back to the format before")),
+                        .tip(tr("Hotovo (Enter); Esc vrátí původní formát", "Done (Enter); Esc goes back to the format before")),
                 )),
             ))
             .into()
@@ -3055,7 +3073,7 @@ impl Component for RenameWindow {
                     )))
                     .is_enabled(!self.loading)
                     .on_click(context.callback(|()| Msg::Undo))
-                    .tooltip(format!(
+                    .tip(format!(
                         "{} ({} {})",
                         tr("Vrátit poslední změny (přejmenování, titulky)", "Undo the last changes (renames, subtitles)"),
                         self.last_renamed,
@@ -3074,8 +3092,8 @@ impl Component for RenameWindow {
                 .is_enabled(enabled)
                 .on_click(context.callback(move |()| msg()));
             match (narrow, tip) {
-                (_, Some(tip)) => button.tooltip(tip),
-                (true, None) => button.tooltip(label),
+                (_, Some(tip)) => button.tip(tip),
+                (true, None) => button.tip(label),
                 (false, None) => button.into(),
             }
         };
@@ -3113,7 +3131,7 @@ impl Component for RenameWindow {
                     TextBlock::new().text(""),
                 )))
                 .on_click(context.callback(|()| Msg::SettingsOpen))
-                .tooltip(tr("Nastavení", "Settings")),
+                .tip(tr("Nastavení", "Settings")),
         );
         // side by side, 8 px apart (only the buttons there are)
         let header = StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children(header_parts);
@@ -3220,9 +3238,9 @@ impl Component for RenameWindow {
                 .vertical_alignment(VerticalAlignment::Center);
             if column == 1 {
                 // a current name: its kind's icon in front
-                return kind_name(None, t).grid_row(r).grid_column(2).margin(Thickness::new(indent, 0.0, 0.0, 0.0)).tooltip(text);
+                return kind_name(None, t).grid_row(r).grid_column(2).margin(Thickness::new(indent, 0.0, 0.0, 0.0)).tip(text);
             }
-            t.grid_row(r).grid_column(column + 1).margin(Thickness::new(indent, 0.0, 0.0, 0.0)).tooltip(text)
+            t.grid_row(r).grid_column(column + 1).margin(Thickness::new(indent, 0.0, 0.0, 0.0)).tip(text)
         };
         // the new name; a file that moves has its folder in front of it, in grey
         let target = |from: &Path, to: &Path, r: i32| -> View {
@@ -3242,7 +3260,7 @@ impl Component for RenameWindow {
                         .text(name.clone())
                         .font_weight(FontWeight::SEMI_BOLD)
                         .text_trimming(TextTrimming::CharacterEllipsis)
-                        .tooltip(to.display().to_string()),
+                        .tip(to.display().to_string()),
                 ))
                 .into()
         };
@@ -3268,7 +3286,7 @@ impl Component for RenameWindow {
                 .vertical_alignment(VerticalAlignment::Center)
                 .grid_row(r)
                 .grid_column(4)
-                .tooltip(text)
+                .tip(text)
         };
         let dim = |text: String, r: i32, indent: f64| -> View {
             let t = TextBlock::new()
@@ -3276,7 +3294,7 @@ impl Component for RenameWindow {
                 .opacity(0.7)
                 .text_trimming(TextTrimming::CharacterEllipsis)
                 .vertical_alignment(VerticalAlignment::Center);
-            kind_name(None, t).grid_row(r).grid_column(2).margin(Thickness::new(indent, 0.0, 0.0, 0.0)).tooltip(text)
+            kind_name(None, t).grid_row(r).grid_column(2).margin(Thickness::new(indent, 0.0, 0.0, 0.0)).tip(text)
         };
         // a current name with a note under it in its tooltip (why it waits, why it cannot be renamed)
         let noted = |text: String, r: i32, indent: f64, grey: bool, why: &str| -> View {
@@ -3286,7 +3304,7 @@ impl Component for RenameWindow {
                 .text_trimming(TextTrimming::CharacterEllipsis)
                 .vertical_alignment(VerticalAlignment::Center);
             let tip = format!("{text}\n\n{}", wrap(why, 44));
-            kind_name(None, t).grid_row(r).grid_column(2).margin(Thickness::new(indent, 0.0, 0.0, 0.0)).tooltip(tip)
+            kind_name(None, t).grid_row(r).grid_column(2).margin(Thickness::new(indent, 0.0, 0.0, 0.0)).tip(tip)
         };
         // (i) before the new name, its tooltip says why. Blue: just so you know (no title yet,
         // paired by guess). Amber (!): cannot be renamed.
@@ -3305,7 +3323,7 @@ impl Component for RenameWindow {
                         .grid_row(r)
                         .grid_column(3)
                         .vertical_alignment(VerticalAlignment::Center)
-                        .tooltip(tr("Kontroluji časování…", "Checking the timing…"))
+                        .tip(tr("Kontroluji časování…", "Checking the timing…"))
                 });
             };
             let (glyph, size, color): (&str, f64, Brush) = match top {
@@ -3444,7 +3462,7 @@ impl Component for RenameWindow {
                             .horizontal_alignment(HorizontalAlignment::Left)
                             .content(FontIcon::new().glyph(if show_open { "\u{E70D}" } else { "\u{E76C}" }).font_size(10.0))
                             .on_click(context.callback(move |()| Msg::ToggleShow(k.clone())))
-                            .tooltip(if show_open { tr("Sbalit", "Fold") } else { tr("Rozbalit", "Unfold") }),
+                            .tip(if show_open { tr("Sbalit", "Fold") } else { tr("Rozbalit", "Unfold") }),
                     );
                     if todo_any {
                         let all = seasons.clone();
@@ -3501,7 +3519,7 @@ impl Component for RenameWindow {
                                                 .font_weight(FontWeight::SEMI_BOLD)
                                                 .text_trimming(TextTrimming::CharacterEllipsis)
                                                 .vertical_alignment(VerticalAlignment::Center)
-                                                .tooltip(show_tip(plan)),
+                                                .tip(show_tip(plan)),
                                             Button::new()
                                                 .grid_column(1)
                                                 .style(ButtonStyle::Subtle)
@@ -3510,7 +3528,7 @@ impl Component for RenameWindow {
                                                 .opacity(0.6)
                                                 .is_enabled(!self.loading)
                                                 .on_click(context.callback(move |()| Msg::OtherOpen(first)))
-                                                .tooltip(tr("Jiný seriál…", "Other show…")),
+                                                .tip(tr("Jiný seriál…", "Other show…")),
                                             look_again_button(first, !self.loading, context),
                                         )),
                                 )
@@ -3547,7 +3565,7 @@ impl Component for RenameWindow {
                         .margin(Thickness::new(if nested && fold_width > 16.0 { 16.0 } else { 0.0 }, 0.0, 0.0, 0.0))
                         .content(FontIcon::new().glyph(if expanded { "\u{E70D}" } else { "\u{E76C}" }).font_size(10.0))
                         .on_click(context.callback(move |()| Msg::Toggle(g)))
-                        .tooltip(if expanded { tr("Sbalit", "Fold") } else { tr("Rozbalit", "Unfold") }),
+                        .tip(if expanded { tr("Sbalit", "Fold") } else { tr("Rozbalit", "Unfold") }),
                 );
                 if todo {
                     cells.push(
@@ -3614,7 +3632,7 @@ impl Component for RenameWindow {
                                     }))
                                     .collect::<Vec<View>>(),
                                 )
-                                .tooltip(show_tip(plan)),
+                                .tip(show_tip(plan)),
 
                             Button::new()
                                 .grid_column(1)
@@ -3624,7 +3642,7 @@ impl Component for RenameWindow {
                                 .opacity(0.6)
                                 .is_enabled(!self.loading)
                                 .on_click(context.callback(move |()| Msg::OtherOpen(g)))
-                                .tooltip(tr("Jiný seriál…", "Other show…")),
+                                .tip(tr("Jiný seriál…", "Other show…")),
                             look_again_button(g, !self.loading, context),
                         )))
                         .into(),
@@ -3639,7 +3657,7 @@ impl Component for RenameWindow {
                             .grid_column_span(3)
                             .text(folder)
                             .vertical_alignment(VerticalAlignment::Center)
-                            .tooltip(plan.dir.display().to_string())
+                            .tip(plan.dir.display().to_string())
                             .into(),
                     );
                 } else if self.changing == Some(g) {
@@ -3701,7 +3719,7 @@ impl Component for RenameWindow {
                         .grid_row(*row)
                         .grid_column(2)
                         .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
-                        .tooltip(name.clone()),
+                        .tip(name.clone()),
                 );
                 // the new name: the same, light grey
                 cells.push(same(name, *row));
@@ -3738,7 +3756,7 @@ impl Component for RenameWindow {
                                         .grid_row(row)
                                         .grid_column(3)
                                         .vertical_alignment(VerticalAlignment::Center)
-                                        .tooltip(why),
+                                        .tip(why),
                                 ),
                                 _ if notes.is_empty() => cells.extend(self.inside_icon(item, row)),
                                 _ => cells.extend(mark(row, notes, false)),
@@ -3771,7 +3789,7 @@ impl Component for RenameWindow {
                                     .grid_row(row)
                                     .grid_column(3)
                                     .vertical_alignment(VerticalAlignment::Center)
-                                    .tooltip(why),
+                                    .tip(why),
                             ),
                             Status::Missing(why) => cells.extend(mark(row, vec![(Level::Warning, note_text(&why))], false)),
                             // subtitles inside the video: the subtitles' icon, which ones in its tooltip
@@ -3799,7 +3817,7 @@ impl Component for RenameWindow {
                             .grid_row(row)
                             .grid_column(2)
                             .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
-                            .tooltip(name),
+                            .tip(name),
                     );
                     cells.push(target(&sub.from, &sub.to, row));
                 }
@@ -3852,7 +3870,7 @@ impl Component for RenameWindow {
                                     .grid_row(row)
                                     .grid_column(2)
                                     .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
-                                    .tooltip(tip)
+                                    .tip(tip)
                                     .into(),
                                 );
                                 match self.fetch_shown(item, code, ext).filter(|to| Some(to) != now.as_ref()) {
@@ -3954,7 +3972,7 @@ impl Component for RenameWindow {
                         .font_weight(FontWeight::SEMI_BOLD)
                         .text_trimming(TextTrimming::CharacterEllipsis)
                         .vertical_alignment(VerticalAlignment::Center)
-                        .tooltip(dir)
+                        .tip(dir)
                         .into(),
                 );
                 cells.push(
@@ -4225,7 +4243,7 @@ impl Component for RenameWindow {
                     .is_checked(on)
                     .content(tr(cs, en))
                     .on_is_checked_changed(context.callback(move |v: Option<bool>| msg(v.unwrap_or(false))))
-                    .tooltip(wrap(tr(tip_cs, tip_en), 50))
+                    .tip(wrap(tr(tip_cs, tip_en), 50))
             };
             let mut items: Vec<View> = vec![
                 option(
@@ -4278,7 +4296,7 @@ impl Component for RenameWindow {
                     .margin(Thickness::new(0.0, 4.0, 0.0, 0.0))
                     .is_enabled(!self.loading)
                     .on_is_checked_changed(context.callback(|v: Option<bool>| Msg::MoveFiles(v.unwrap_or(false))))
-                    .tooltip(root.display().to_string())
+                    .tip(root.display().to_string())
                     .into(),
             );
         } else if self.config.library.root.is_none()
@@ -4294,7 +4312,7 @@ impl Component for RenameWindow {
                     .margin(Thickness::new(0.0, 4.0, 0.0, 0.0))
                     .is_enabled(!self.loading)
                     .on_is_checked_changed(context.callback(|v: Option<bool>| if v == Some(true) { Msg::LibraryPick } else { Msg::MoveFiles(false) }))
-                    .tooltip(wrap(tr(
+                    .tip(wrap(tr(
                         "Vybere se složka se seriály (třeba E:\\TV Shows) a soubory se do ní přesunou do složek seriálu a série. Změnit jde v nastavení.",
                         "Pick the folder with your shows (e.g. E:\\TV Shows); files are moved into its show and season folders. It can be changed in Settings.",
                     ), 50))
@@ -4333,7 +4351,7 @@ impl Component for RenameWindow {
                     .height(BUTTON_HEIGHT)
                     .is_enabled(!self.loading && !self.moving && rename > 0)
                     .on_click(context.callback(|()| Msg::Rename))
-                    .tooltip("Ctrl+Enter"),
+                    .tip("Ctrl+Enter"),
                 Button::new()
                     .grid_column(2)
                     .min_width(120.0)
@@ -4342,7 +4360,7 @@ impl Component for RenameWindow {
                     .height(BUTTON_HEIGHT)
                     .is_enabled(!self.loading && !self.moving && subtitles > 0)
                     .on_click(context.callback(|()| Msg::SaveSubtitles))
-                    .tooltip("Ctrl+S"),
+                    .tip("Ctrl+S"),
             ));
 
         let error = InfoBar::new()
