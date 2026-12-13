@@ -115,6 +115,8 @@ pub struct Client {
     disk: Option<DiskCache>,
     /// Ask TVmaze again instead of using the disk cache (the answers are stored anew)
     refresh: bool,
+    /// Shows to ask again about (their details and episodes), the rest from the disk cache
+    refresh_shows: Vec<u64>,
 }
 
 impl Default for Client {
@@ -129,7 +131,7 @@ impl Client {
             .user_agent(concat!("episodist/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(20))
             .build();
-        Self { agent, cache: Default::default(), disk: None, refresh: false }
+        Self { agent, cache: Default::default(), disk: None, refresh: false, refresh_shows: Vec::new() }
     }
 
     /// Keeps the answers on disk in `dir` between runs; expired ones are removed now.
@@ -146,13 +148,24 @@ impl Client {
         self
     }
 
+    /// Ask TVmaze again about these shows (one show's ⟳), not the disk cache.
+    pub fn refresh_shows(mut self, ids: Vec<u64>) -> Self {
+        self.refresh_shows = ids;
+        self
+    }
+
     fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
         let url = format!("{API}{path}");
         if let Some(v) = self.cache.lock().unwrap().get(&url).cloned() {
             return serde_json::from_value(v).with_context(|| format!("invalid response from {url}"));
         }
         let disk = self.disk.as_ref();
-        let v: serde_json::Value = match disk.filter(|_| !self.refresh).and_then(|d| d.get(&url)) {
+        let fresh = self.refresh
+            || self.refresh_shows.iter().any(|id| {
+                let p = format!("/shows/{id}");
+                path == p || path.starts_with(&format!("{p}/"))
+            });
+        let v: serde_json::Value = match disk.filter(|_| !fresh).and_then(|d| d.get(&url)) {
             Some(v) => v,
             None => {
                 let v = self.fetch(&url)?;

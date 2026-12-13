@@ -278,6 +278,23 @@ fn kind_name(icon: Option<(&str, Brush, f64)>, text: TextBlock) -> Grid {
         .children((icon, text.grid_column(1)))
 }
 
+/// ⟳ by a show's name: its episodes and missing subtitles asked for again.
+fn look_again_button(g: usize, enabled: bool, context: &ViewContext<RenameWindow>) -> View {
+    Button::new()
+        .grid_column(2)
+        .horizontal_alignment(HorizontalAlignment::Left)
+        .style(ButtonStyle::Subtle)
+        .padding(Thickness::new(6.0, 4.0, 6.0, 4.0))
+        .content(FontIcon::new().glyph("\u{E72C}").font_size(12.0))
+        .opacity(0.6)
+        .is_enabled(enabled)
+        .on_click(context.callback(move |()| Msg::LookAgain(g)))
+        .tooltip(tr(
+            "Hledat znovu: díly z TVmaze a chybějící titulky (seznam titulků mladší než 10 minut se použije)",
+            "Look again: the episodes on TVmaze and missing subtitles (subtitle lists younger than 10 minutes are used)",
+        ))
+}
+
 fn glyph_text(glyph: &str, size: f64, color: Brush) -> TextBlock {
     TextBlock::new().text(glyph).font_family("Segoe Fluent Icons, Segoe MDL2 Assets").font_size(size).foreground(color)
 }
@@ -608,6 +625,8 @@ struct Wanted {
     season: u32,
     episode: u32,
     language: &'static str,
+    /// How old the sites' kept lists may be: the season's, the episode's
+    kept: (std::time::Duration, std::time::Duration),
 }
 
 /// Looks for subtitles on the sites set up (titulky.com, OpenSubtitles), one result at a time.
@@ -615,13 +634,12 @@ fn fetch_subtitles(
     wanted: Vec<Wanted>,
     inside: episodist::config::Inside,
     opensubtitles_key: &str,
-    look_again: bool,
     tolerance: i64,
     stop: &std::sync::atomic::AtomicBool,
     tell: &dyn Fn(PathBuf, &'static str, Fetch),
 ) {
     use episodist::sync::Fit;
-    let sites = episodist::subtitles::set_up(opensubtitles_key, look_again);
+    let sites = episodist::subtitles::set_up(opensubtitles_key);
     let mut memo = episodist::subtitles::Memo::default();
     let languages: Vec<&str> = {
         let mut l: Vec<&str> = wanted.iter().map(|w| w.language).collect();
@@ -656,7 +674,7 @@ fn fetch_subtitles(
             continue;
         }
         let reference = episodist::sync::reference_cached(&w.video).ok().flatten();
-        let found = sites.find(&mut memo, &w.video, &w.imdb, w.season, w.episode, w.language, &languages, reference.as_ref(), tolerance);
+        let found = sites.find(&mut memo, &w.video, &w.imdb, w.season, w.episode, w.language, &languages, reference.as_ref(), tolerance, w.kept);
         let fetch = match found.best {
             Some(t) => {
                 let release = if t.entry.release.is_empty() { "?".to_string() } else { t.entry.release.clone() };
@@ -839,6 +857,8 @@ enum Msg {
     LanguageCode(bool),
     Rename,
     SaveSubtitles,
+    /// A show's ⟳: its episodes and missing subtitles asked for again
+    LookAgain(usize),
     // "Other show…" / "Change…": a box to pick the show instead of its name; and leaving it
     OtherOpen(usize),
     ChangeCancel,
@@ -949,6 +969,10 @@ struct RenameWindow {
     refresh: bool,
     /// F5: the sites are asked again for the episodes nothing was found for (lists older than an hour)
     look_again: bool,
+    /// A show's ⟳ (IMDb ids): asked again for its episodes (lists older than 10 minutes)
+    look_again_shows: std::collections::HashSet<String>,
+    /// A show's ⟳ (TVmaze ids): its episodes asked for again too
+    refresh_shows: Vec<u64>,
     /// Sections whose files already named right are shown
     open: HashMap<usize, bool>,
     /// Where the renamings are kept for undo
@@ -1118,7 +1142,7 @@ impl RenameWindow {
             }
             Ok((rules, groups, ignored)) => {
                 self.ignored = ignored;
-                let client = episodist::tvmaze::new_client(std::mem::take(&mut self.refresh));
+                let client = episodist::tvmaze::new_client(std::mem::take(&mut self.refresh)).refresh_shows(std::mem::take(&mut self.refresh_shows));
                 self.engine = Some(Arc::new(Engine { client, rules, groups }));
                 self.replan(context);
             }
@@ -1373,7 +1397,8 @@ impl RenameWindow {
                             continue;
                         }
                     }
-                    wanted.push(Wanted { video: item.src.clone(), imdb: imdb.clone(), season: ep.season, episode: ep.episodes[0], language });
+                    let kept = episodist::subtitles::lists_kept(ep.airdate.as_deref());
+                    wanted.push(Wanted { video: item.src.clone(), imdb: imdb.clone(), season: ep.season, episode: ep.episodes[0], language, kept: (kept, kept) });
                 }
             }
         }
@@ -1424,13 +1449,33 @@ impl RenameWindow {
         let tolerance = self.config.timing.tolerance_ms;
         let opensubtitles_key = self.config.subtitles.opensubtitles_key.clone();
         let inside = self.config.subtitles.inside;
-        let look_again = std::mem::take(&mut self.look_again);
+        // a season's list (titulky.com): as fresh as its newest episode needs; asked again by hand:
+        // fresher still
+        let shows = std::mem::take(&mut self.look_again_shows);
+        let all = std::mem::take(&mut self.look_again);
+        let mut season_kept: HashMap<(String, u32), std::time::Duration> = HashMap::new();
+        for w in &wanted {
+            let k = season_kept.entry((w.imdb.clone(), w.season)).or_insert(w.kept.1);
+            *k = (*k).min(w.kept.1);
+        }
+        for w in &mut wanted {
+            let by_hand = if shows.contains(&w.imdb) {
+                Some(episodist::subtitles::LOOK_AGAIN_SHOW)
+            } else {
+                all.then_some(episodist::subtitles::LOOK_AGAIN_ALL)
+            };
+            let season = season_kept[&(w.imdb.clone(), w.season)];
+            w.kept = match by_hand {
+                Some(h) => (season.min(h), w.kept.1.min(h)),
+                None => (season, w.kept.1),
+            };
+        }
         let report = context.completion();
         self.fetch_task = Some(context.spawn_background(move |_| {
             let tell = |video: PathBuf, language: &'static str, f: Fetch| {
                 let _ = report.clone().complete(Msg::Fetched(Arc::new(Mutex::new(Some((video, language, f))))));
             };
-            fetch_subtitles(wanted, inside, &opensubtitles_key, look_again, tolerance, &stop, &tell);
+            fetch_subtitles(wanted, inside, &opensubtitles_key, tolerance, &stop, &tell);
             Msg::FetchDone
         }));
     }
@@ -2290,6 +2335,8 @@ impl Component for RenameWindow {
             ignored: Vec::new(),
             refresh: false,
             look_again: false,
+            look_again_shows: Default::default(),
+            refresh_shows: Vec::new(),
             open: HashMap::new(),
             progress: None,
             custom_timer: None,
@@ -2498,6 +2545,27 @@ impl Component for RenameWindow {
                     self.changing = None;
                     self.replan(context);
                 }
+            }
+            Msg::LookAgain(g) => {
+                if self.loading {
+                    return;
+                }
+                let Some(plan) = self.plans.get(g) else { return };
+                let key = show_key(plan);
+                if let Some(show) = &plan.show {
+                    self.refresh_shows.push(show.id);
+                    if let Some(imdb) = &show.externals.imdb {
+                        self.look_again_shows.insert(imdb.clone());
+                    }
+                }
+                // this show's episodes nothing was found for: looked for again (found ones stay)
+                if self.fetch_task.is_none() {
+                    let videos: std::collections::HashSet<PathBuf> =
+                        self.plans.iter().filter(|p| show_key(p) == key).flat_map(|p| p.items.iter().map(|i| i.src.clone())).collect();
+                    self.fetched.retain(|(v, _), f| !(matches!(f, Fetch::Missing(_)) && videos.contains(v)));
+                }
+                self.unchecked = self.unchecked_now();
+                self.load(context);
             }
             Msg::Refresh => {
                 if !self.loading {
@@ -3371,6 +3439,7 @@ impl Component for RenameWindow {
                                                 .is_enabled(!self.loading)
                                                 .on_click(context.callback(move |()| Msg::OtherOpen(first)))
                                                 .tooltip(tr("Jiný seriál…", "Other show…")),
+                                            look_again_button(first, !self.loading, context),
                                         )),
                                 )
                                 .into(),
@@ -3484,6 +3553,7 @@ impl Component for RenameWindow {
                                 .is_enabled(!self.loading)
                                 .on_click(context.callback(move |()| Msg::OtherOpen(g)))
                                 .tooltip(tr("Jiný seriál…", "Other show…")),
+                            look_again_button(g, !self.loading, context),
                         )))
                         .into(),
                 );

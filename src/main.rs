@@ -652,7 +652,7 @@ fn sync(paths: &[PathBuf], tolerance: i64, yes: bool, video: Option<&Path>, refe
 /// titulky.com, saved next to it ("05 - Title.cs.srt").
 fn download_subtitles(paths: &[PathBuf], dry_run: bool, language: &str, rules: &Rules, config: &Config) -> Result<ExitCode> {
     use episodist::subtitles::{Memo, has_subtitles, save, set_up};
-    let sites = set_up(&config.subtitles.opensubtitles_key, false);
+    let sites = set_up(&config.subtitles.opensubtitles_key);
     if sites.titulky.is_none() && sites.opensubtitles.is_none() {
         bail!("no subtitles site set up: `episodist titulky login`, or OpenSubtitles' key in config.json");
     }
@@ -713,7 +713,8 @@ fn download_subtitles(paths: &[PathBuf], dry_run: bool, language: &str, rules: &
                 continue;
             }
             let reference = episodist::sync::reference_cached(video).ok().flatten();
-            let found = sites.find(&mut memo, video, &imdb, ep.season, ep.episodes[0], language, &[language], reference.as_ref(), config.timing.tolerance_ms);
+            let kept = episodist::subtitles::lists_kept(ep.airdate.as_deref());
+            let found = sites.find(&mut memo, video, &imdb, ep.season, ep.episodes[0], language, &[language], reference.as_ref(), config.timing.tolerance_ms, (kept, kept));
             match found.best {
                 Some(t) => {
                     let shift = format!("{:+.1} s", t.shift as f64 / 1000.0);

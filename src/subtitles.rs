@@ -194,18 +194,32 @@ pub fn pick(
     Ok(tried.into_iter().find(|t| !matches!(t.fit, Some(Fit::Unsure))))
 }
 
-/// Looking again (F5): lists and searches younger than this are still used.
-pub const LOOK_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(3600);
+/// How long the sites' lists and searches are used before asking again, by how long ago the
+/// episode aired: new ones get subtitles soon, old ones hardly ever (unknown: 12 hours).
+pub fn lists_kept(airdate: Option<&str>) -> std::time::Duration {
+    let hours = |h: u64| std::time::Duration::from_secs(h * 3600);
+    match airdate.filter(|d| d.len() == 10) {
+        Some(d) if d >= crate::plan::days_ago(7).as_str() => std::time::Duration::from_secs(30 * 60),
+        Some(d) if d >= crate::plan::days_ago(60).as_str() => hours(12),
+        Some(_) => hours(7 * 24),
+        None => hours(12),
+    }
+}
 
-/// Removes the sites' kept files that are no longer used: lists and searches older than they are
-/// kept, downloads older than theirs. Once a run (asks no site).
+/// Looking again by hand: lists and searches younger than this are still used (the sites are
+/// spared impatient clicking). One show's ⟳, and the whole window (F5).
+pub const LOOK_AGAIN_SHOW: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+pub const LOOK_AGAIN_ALL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Removes the sites' kept files that are no longer used: lists and searches older than the
+/// longest they are kept, downloads older than theirs. Once a run (asks no site).
 pub fn clean_cache() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let Some(base) = crate::tvmaze::DiskCache::default_dir() else { return };
         for (dir, list_prefix, list_kept) in [
-            ("titulky", "season-", crate::titulky::SEASON_KEPT),
-            ("opensubtitles", "search-", crate::opensubtitles::SEARCH_KEPT),
+            ("titulky", "season-", lists_kept(Some("0000-00-00"))),
+            ("opensubtitles", "search-", lists_kept(Some("0000-00-00"))),
         ] {
             let download_kept = crate::titulky::DOWNLOAD_KEPT.max(crate::opensubtitles::DOWNLOAD_KEPT);
             let Ok(entries) = std::fs::read_dir(base.join(dir)) else { continue };
@@ -222,19 +236,16 @@ pub fn clean_cache() {
 }
 
 /// The sites set up: titulky.com with its login kept, OpenSubtitles with the app's key (and its
-/// login, if kept). Logging in waits for the first request that needs it. `look_again`: lists
-/// and searches older than an hour are asked for again (F5).
-pub fn set_up(opensubtitles_key: &str, look_again: bool) -> Sites {
+/// login, if kept). Logging in waits for the first request that needs it.
+pub fn set_up(opensubtitles_key: &str) -> Sites {
     clean_cache();
     let titulky = crate::secrets::load("titulky.com").ok().flatten().map(|(user, password)| {
         let site = crate::titulky::Titulky::new();
-        let site = if look_again { site.look_again() } else { site };
         site.login_when_needed(&user, &password);
         site
     });
     let opensubtitles = crate::opensubtitles::app_key(opensubtitles_key).map(|key| {
         let site = crate::opensubtitles::OpenSubtitles::new(&key);
-        let site = if look_again { site.look_again() } else { site };
         if let Some((user, password)) = crate::secrets::load("opensubtitles.com").ok().flatten() {
             site.login_when_needed(&user, &password);
         }
@@ -283,7 +294,8 @@ impl Sites {
     }
 
     /// Subtitles in `language` ("cs", "sk", "en") for a video's episode: on every site set up
-    /// (titulky.com has Czech and Slovak), the best of them by `pick`.
+    /// (titulky.com has Czech and Slovak), the best of them by `pick`. `kept`: how old the sites'
+    /// kept lists may be, the season's (titulky.com lists a season) and the episode's.
     #[allow(clippy::too_many_arguments)]
     pub fn find(
         &self,
@@ -296,6 +308,7 @@ impl Sites {
         languages: &[&str],
         reference: Option<&Reference>,
         tolerance: i64,
+        kept: (std::time::Duration, std::time::Duration),
     ) -> Search {
         // titulky.com first for Czech and Slovak (the better source for them), OpenSubtitles after
         let mut first: Vec<Candidate> = Vec::new();
@@ -308,7 +321,7 @@ impl Sites {
                 _ => None,
             }
         {
-            let entries = memo.seasons.entry((imdb.to_string(), season)).or_insert_with(|| site.season(imdb, season).map_err(|e| format!("{e:#}")));
+            let entries = memo.seasons.entry((imdb.to_string(), season)).or_insert_with(|| site.season(imdb, season, kept.0).map_err(|e| format!("{e:#}")));
             match entries {
                 Ok(e) => first.extend(from_titulky(e, episode, lang)),
                 Err(e) => problems.push(e.clone()),
@@ -317,7 +330,7 @@ impl Sites {
         if let Some(site) = &self.opensubtitles {
             let offers = memo.offers.entry(video.to_path_buf()).or_insert_with(|| {
                 let hash = crate::opensubtitles::hash(video).ok();
-                site.search(imdb, season, episode, languages, hash.as_deref()).map_err(|e| format!("{e:#}"))
+                site.search(imdb, season, episode, languages, hash.as_deref(), kept.1).map_err(|e| format!("{e:#}"))
             });
             match offers {
                 Ok(o) => list.extend(from_opensubtitles(o, language)),
@@ -445,5 +458,16 @@ mod tests {
         both.push(Candidate { source: Source::OpenSubtitles(9), release: String::new(), approved: true, hash_match: true, downloads: 0 });
         rank(&mut both, v);
         assert_eq!(both[0].source, Source::OpenSubtitles(9));
+    }
+
+    #[test]
+    fn lists_kept_by_age() {
+        let h = |n: u64| std::time::Duration::from_secs(n * 3600);
+        assert_eq!(lists_kept(Some(&crate::plan::days_ago(2))), std::time::Duration::from_secs(30 * 60));
+        assert_eq!(lists_kept(Some(&crate::plan::days_ago(30))), h(12));
+        assert_eq!(lists_kept(Some("2019-05-01")), h(7 * 24));
+        assert_eq!(lists_kept(None), h(12));
+        // not aired yet: as new
+        assert_eq!(lists_kept(Some(&crate::plan::days_ago(-3))), std::time::Duration::from_secs(30 * 60));
     }
 }

@@ -29,15 +29,12 @@ pub struct OpenSubtitles {
     token: std::sync::Mutex<Option<String>>,
     /// To log in with before the first download (searching needs no login)
     later: std::sync::Mutex<Option<(String, String)>>,
-    /// How old a kept search may be (shorter when asked to look again)
-    searches_kept: std::time::Duration,
     cache: Option<std::path::PathBuf>,
     /// Requests in the current burst and when it began (the API allows a few a second)
     pace: std::sync::Mutex<(u32, std::time::Instant)>,
 }
 
 const USER_AGENT: &str = concat!("Episodist v", env!("CARGO_PKG_VERSION"));
-pub(crate) const SEARCH_KEPT: std::time::Duration = std::time::Duration::from_secs(12 * 3600);
 pub(crate) const DOWNLOAD_KEPT: std::time::Duration = std::time::Duration::from_secs(60 * 86_400);
 
 /// The app's key for the API: built in (set when building, mixed with "episodist" so that it is
@@ -71,15 +68,9 @@ impl OpenSubtitles {
             later: Default::default(),
             cache: crate::tvmaze::DiskCache::default_dir().map(|d| d.join("opensubtitles")),
             pace: std::sync::Mutex::new((0, std::time::Instant::now())),
-            searches_kept: SEARCH_KEPT,
         }
     }
 
-    /// Asks again for searches older than an hour (see `Titulky::look_again`).
-    pub fn look_again(mut self) -> Self {
-        self.searches_kept = crate::subtitles::LOOK_AGAIN_AFTER;
-        self
-    }
 
     /// At most 5 requests a second.
     fn wait_turn(&self) {
@@ -144,7 +135,8 @@ impl OpenSubtitles {
 
     /// Subtitles for an episode of the show with this IMDb id ("tt…"), in `languages` ("cs", "en"),
     /// and with the video's hash those made for exactly that file marked.
-    pub fn search(&self, imdb: &str, season: u32, episode: u32, languages: &[&str], hash: Option<&str>) -> Result<Vec<Offer>> {
+    /// Subtitles for an episode; a kept answer not older than `kept` is used.
+    pub fn search(&self, imdb: &str, season: u32, episode: u32, languages: &[&str], hash: Option<&str>, kept: std::time::Duration) -> Result<Vec<Offer>> {
         let id: u64 = imdb.trim_start_matches("tt").parse().context("OpenSubtitles: a bad IMDb id")?;
         let mut langs: Vec<String> = languages.iter().map(|l| l.to_lowercase()).collect();
         langs.sort();
@@ -162,7 +154,7 @@ impl OpenSubtitles {
         params.sort();
         let query: String = params.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&");
         let name = format!("search-{:016x}.json", fnv(&query));
-        let body = match self.kept(&name, self.searches_kept) {
+        let body = match self.kept(&name, kept) {
             Some(b) => b,
             None => {
                 self.wait_turn();
