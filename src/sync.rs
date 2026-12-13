@@ -140,13 +140,13 @@ fn format_time(ms: i64, format: Format, like: &str) -> String {
 /// of forced lines only has a few). Text or pictures (PGS), only the times matter. None: the
 /// video has none (or is no MKV).
 pub fn reference_from_mkv(video: &Path) -> Result<Option<Reference>> {
-    use matroska_demuxer::{Frame, MatroskaFile, TrackType};
+    use matroska_demuxer::{MatroskaFile, TrackType};
     let ext = video.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     if !matches!(ext.as_str(), "mkv" | "mka" | "webm") {
         return Ok(None);
     }
     let file = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(video)?);
-    let mut mkv = MatroskaFile::open(file).map_err(|e| anyhow::anyhow!("{e}")).context("cannot read the video as MKV")?;
+    let mkv = MatroskaFile::open(file).map_err(|e| anyhow::anyhow!("{e}")).context("cannot read the video as MKV")?;
     let scale = mkv.info().timestamp_scale().get() as f64 / 1e6;
     let tracks: Vec<(u64, String, bool)> = mkv
         .tracks()
@@ -160,14 +160,14 @@ pub fn reference_from_mkv(video: &Path) -> Result<Option<Reference>> {
     if tracks.is_empty() {
         return Ok(None);
     }
+    drop(mkv);
+    // only the subtitle blocks are read; video and sound are skipped over without reading them
+    let wanted: Vec<u64> = tracks.iter().map(|(n, _, _)| *n).collect();
     let mut frames: std::collections::HashMap<u64, Vec<(i64, Option<i64>, usize)>> = Default::default();
-    let mut frame = Frame::default();
-    while mkv.next_frame(&mut frame).map_err(|e| anyhow::anyhow!("{e}"))? {
-        if tracks.iter().any(|(n, _, _)| *n == frame.track) {
-            let start = (frame.timestamp as f64 * scale) as i64;
-            let duration = frame.duration.map(|d| (d as f64 * scale) as i64);
-            frames.entry(frame.track).or_default().push((start, duration, frame.data.len()));
-        }
+    for b in subtitle_blocks(video, &wanted)? {
+        let start = (b.time as f64 * scale) as i64;
+        let duration = b.duration.map(|d| (d as f64 * scale) as i64);
+        frames.entry(b.track).or_default().push((start, duration, b.size));
     }
     let mut best: Option<Reference> = None;
     for (number, label, pictures) in tracks {
@@ -299,6 +299,169 @@ fn forget_old(dir: &Path) {
         if f.metadata().and_then(|m| m.modified()).is_ok_and(|t| t < limit) {
             let _ = std::fs::remove_file(f.path());
         }
+    }
+}
+
+/// A block of a track in an MKV: its time (in the file's units), duration, size.
+struct Block {
+    track: u64,
+    time: i64,
+    duration: Option<i64>,
+    size: usize,
+}
+
+/// The blocks of `tracks` in an MKV, read straight from the file: of every other block only its
+/// first bytes (the track number) are read, the rest is skipped. Reading a whole video through a
+/// demuxer copies every frame and takes ~15 s for 4 GB; this reads a few MB.
+fn subtitle_blocks(path: &Path, tracks: &[u64]) -> Result<Vec<Block>> {
+    use std::io::{BufRead, BufReader, Read};
+    const SEGMENT: u32 = 0x1853_8067;
+    const CLUSTER: u32 = 0x1F43_B675;
+    const TIMESTAMP: u32 = 0xE7;
+    const SIMPLE_BLOCK: u32 = 0xA3;
+    const BLOCK_GROUP: u32 = 0xA0;
+    const BLOCK: u32 = 0xA1;
+    const BLOCK_DURATION: u32 = 0x9B;
+    // elements that end a cluster of unknown size
+    const TOP: &[u32] = &[CLUSTER, 0x1C53_BB6B, 0x1254_C367, 0x1043_A770, 0x1941_A469, 0x114D_9B74, 0x1549_A966, 0x1654_AE6B];
+
+    struct R {
+        r: BufReader<std::fs::File>,
+        pos: u64,
+    }
+    impl R {
+        fn byte(&mut self) -> std::io::Result<u8> {
+            let mut b = [0u8];
+            self.r.read_exact(&mut b)?;
+            self.pos += 1;
+            Ok(b[0])
+        }
+        /// An element id (with its length marker) or a size (without it; None: unknown).
+        fn vint(&mut self, keep_marker: bool) -> std::io::Result<(u64, bool)> {
+            let first = self.byte()?;
+            let len = first.leading_zeros() as usize + 1;
+            if len > 8 {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad MKV number"));
+            }
+            let mut v = if keep_marker { u64::from(first) } else { u64::from(first) & (0xFF >> len) };
+            let mut all_ones = v == (0xFF >> len) as u64;
+            for _ in 1..len {
+                let b = self.byte()?;
+                all_ones &= b == 0xFF;
+                v = (v << 8) | u64::from(b);
+            }
+            Ok((v, all_ones && !keep_marker))
+        }
+        fn id(&mut self) -> std::io::Result<u32> {
+            Ok(self.vint(true)?.0 as u32)
+        }
+        fn size(&mut self) -> std::io::Result<Option<u64>> {
+            let (v, unknown) = self.vint(false)?;
+            Ok(if unknown { None } else { Some(v) })
+        }
+        fn uint(&mut self, len: u64) -> std::io::Result<u64> {
+            let mut v = 0u64;
+            for _ in 0..len {
+                v = (v << 8) | u64::from(self.byte()?);
+            }
+            Ok(v)
+        }
+        fn skip(&mut self, n: u64) -> std::io::Result<()> {
+            // within what is read already: no new read; otherwise a seek (nothing read in between)
+            let buffered = self.r.buffer().len() as u64;
+            if n <= buffered {
+                self.r.consume(n as usize);
+            } else {
+                self.r.seek_relative(n as i64)?;
+            }
+            self.pos += n;
+            Ok(())
+        }
+        /// A block's header: track, time relative to its cluster; the rest skipped.
+        fn block(&mut self, size: u64) -> std::io::Result<(u64, i64)> {
+            let start = self.pos;
+            let (track, _) = self.vint(false)?;
+            let rel = i16::from_be_bytes([self.byte()?, self.byte()?]);
+            let used = self.pos - start;
+            self.skip(size.saturating_sub(used))?;
+            Ok((track, i64::from(rel)))
+        }
+    }
+
+    let file = std::fs::File::open(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let mut r = R { r: BufReader::with_capacity(64 * 1024, file), pos: 0 };
+    let mut out = Vec::new();
+    let eof = |e: &std::io::Error| e.kind() == std::io::ErrorKind::UnexpectedEof;
+    let result = (|| -> std::io::Result<()> {
+        // EBML header, then the segment
+        let _ = r.id()?;
+        let size = r.size()?.unwrap_or(0);
+        r.skip(size)?;
+        if r.id()? != SEGMENT {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "no MKV segment"));
+        }
+        let _ = r.size()?;
+        let mut pending: Option<u32> = None;
+        loop {
+            let id = match pending.take() {
+                Some(id) => id,
+                None => r.id()?,
+            };
+            let size = r.size()?;
+            if id != CLUSTER {
+                match size {
+                    Some(n) => r.skip(n)?,
+                    None => return Ok(()),
+                }
+                continue;
+            }
+            let end = size.map(|n| r.pos + n);
+            let mut cluster_time = 0i64;
+            while end.is_none_or(|e| r.pos < e) {
+                let child = r.id()?;
+                if end.is_none() && TOP.contains(&child) {
+                    pending = Some(child);
+                    break;
+                }
+                let Some(n) = r.size()? else { break };
+                match child {
+                    TIMESTAMP => cluster_time = r.uint(n)? as i64,
+                    SIMPLE_BLOCK => {
+                        let (track, rel) = r.block(n)?;
+                        if tracks.contains(&track) {
+                            out.push(Block { track, time: cluster_time + rel, duration: None, size: n as usize });
+                        }
+                    }
+                    BLOCK_GROUP => {
+                        let group_end = r.pos + n;
+                        let (mut found, mut duration) = (None, None);
+                        while r.pos < group_end {
+                            let gid = r.id()?;
+                            let Some(gn) = r.size()? else { break };
+                            match gid {
+                                BLOCK => {
+                                    let (track, rel) = r.block(gn)?;
+                                    found = Some((track, rel, gn));
+                                }
+                                BLOCK_DURATION => duration = Some(r.uint(gn)? as i64),
+                                _ => r.skip(gn)?,
+                            }
+                        }
+                        if let Some((track, rel, gn)) = found
+                            && tracks.contains(&track)
+                        {
+                            out.push(Block { track, time: cluster_time + rel, duration, size: gn as usize });
+                        }
+                    }
+                    _ => r.skip(n)?,
+                }
+            }
+        }
+    })();
+    match result {
+        // the end of the file ends the reading (also a file cut short)
+        Err(e) if !eof(&e) => Err(anyhow::Error::new(e).context("cannot read the video as MKV")),
+        _ => Ok(out),
     }
 }
 
@@ -485,5 +648,36 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(off.after > 0.9 && off.before < 0.5, "{} {}", off.before, off.after);
+    }
+}
+
+#[cfg(test)]
+mod mkv_tests {
+    /// The quick reading finds the same subtitle blocks as reading every frame (set EPISODIST_MKV).
+    #[test]
+    #[ignore]
+    fn quick_reading_matches_the_demuxer() {
+        use matroska_demuxer::{Frame, MatroskaFile, TrackType};
+        let Some(path) = std::env::var_os("EPISODIST_MKV") else { return };
+        let path = std::path::PathBuf::from(path);
+        let t = std::time::Instant::now();
+        let mut mkv = MatroskaFile::open(std::io::BufReader::new(std::fs::File::open(&path).unwrap())).unwrap();
+        let tracks: Vec<u64> = mkv.tracks().iter().filter(|t| t.track_type() == TrackType::Subtitle).map(|t| t.track_number().get()).collect();
+        let mut slow = Vec::new();
+        let mut f = Frame::default();
+        while mkv.next_frame(&mut f).unwrap() {
+            if tracks.contains(&f.track) {
+                slow.push((f.track, f.timestamp as i64, f.duration.map(|d| d as i64)));
+            }
+        }
+        let slow_took = t.elapsed();
+        let t = std::time::Instant::now();
+        let quick: Vec<(u64, i64, Option<i64>)> = super::subtitle_blocks(&path, &tracks).unwrap().into_iter().map(|b| (b.track, b.time, b.duration)).collect();
+        eprintln!("demuxer {} blocks in {slow_took:?}, quick {} blocks in {:?}", slow.len(), quick.len(), t.elapsed());
+        let mut a = slow.clone();
+        let mut b = quick.clone();
+        a.sort();
+        b.sort();
+        assert_eq!(a, b);
     }
 }

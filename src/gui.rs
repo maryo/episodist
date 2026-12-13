@@ -228,6 +228,9 @@ fn wrap(text: &str, width: usize) -> String {
 }
 
 /// An icon as text in the icon font: unlike an icon element it shows its tooltip.
+/// The buttons in Settings are all this wide (the widest of them).
+const SETTINGS_BUTTON: f64 = 96.0;
+
 /// An icon with a tooltip: in a see-through box (the icon alone does not catch the mouse).
 fn tip_icon(glyph: &str, size: f64, color: Brush, tip: String) -> View {
     Border::new()
@@ -498,71 +501,93 @@ enum Timing {
 type References = Arc<Mutex<HashMap<(u64, Option<std::time::SystemTime>), Option<episodist::sync::Reference>>>>;
 
 /// Checks `subs` (subtitle, its video) against the videos; tells the window each result.
+/// Checks `subs` (subtitle, its video) against the videos, several videos at a time (reading
+/// one is quick, but a season is many); tells the window each result.
 fn check_timing(
     subs: Vec<(PathBuf, PathBuf)>,
     tolerance: i64,
     references: &References,
     stop: &std::sync::atomic::AtomicBool,
-    tell: &dyn Fn(PathBuf, Timing),
+    tell: &(dyn Fn(PathBuf, Timing) + Sync),
 ) {
+    // a video's subtitles together (the video is read once), the videos shared out
+    let mut by_video: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+    for (sub, video) in subs {
+        match by_video.iter_mut().find(|(v, _)| *v == video) {
+            Some((_, list)) => list.push(sub),
+            None => by_video.push((video, vec![sub])),
+        }
+    }
+    let queue = Mutex::new(by_video.into_iter());
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let next = queue.lock().unwrap().next();
+                    let Some((video, subs)) = next else { return };
+                    for sub in subs {
+                        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
+                        let timing = check_one(&sub, &video, tolerance, references);
+                        tell(sub, timing);
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// How one subtitle file fits its video.
+fn check_one(sub: &Path, video: &Path, tolerance: i64, references: &References) -> Timing {
     use episodist::sync::{Fit, Subtitles, align, known_to_fit, reference_cached, remember_fit};
     let seconds = |ms: i64| {
         let s = format!("{:+.1} s", ms as f64 / 1000.0);
         if czech() { s.replace('.', ",") } else { s }
     };
-    for (sub, video) in subs {
-        if stop.load(std::sync::atomic::Ordering::Relaxed) {
-            return;
+    // found to fit before (and neither file changed): no need to look again
+    if known_to_fit(sub, video, tolerance) {
+        return Timing::Fine;
+    }
+    let key = std::fs::metadata(video).map(|m| (m.len(), m.modified().ok())).unwrap_or((0, None));
+    let known = references.lock().unwrap().get(&key).cloned();
+    let reference = match known {
+        Some(r) => r,
+        None => {
+            let r = reference_cached(video).ok().flatten();
+            references.lock().unwrap().insert(key, r.clone());
+            r
         }
-        // found to fit before (and neither file changed): no need to look again
-        if known_to_fit(&sub, &video, tolerance) {
-            tell(sub, Timing::Fine);
-            continue;
+    };
+    let Some(reference) = reference else {
+        return Timing::Missing(tr("Video nemá vlastní titulky, se kterými by šlo časování porovnat.", "The video has no subtitles of its own to compare the timing with.").into());
+    };
+    let subs = match Subtitles::read(sub) {
+        Ok(s) => s,
+        Err(e) => return Timing::Missing(format!("{}: {e}", tr("Časování nejde ověřit", "The timing cannot be checked"))),
+    };
+    let result = align(&subs, &reference, tolerance);
+    match &result.fit {
+        Fit::Fine => {
+            remember_fit(sub, video, tolerance);
+            Timing::Fine
         }
-        let key = std::fs::metadata(&video).map(|m| (m.len(), m.modified().ok())).unwrap_or((0, None));
-        let known = references.lock().unwrap().get(&key).cloned();
-        let reference = match known {
-            Some(r) => r,
-            None => {
-                let r = reference_cached(&video).ok().flatten();
-                references.lock().unwrap().insert(key, r.clone());
-                r
+        Fit::Off { shift, parts, speed } => {
+            let mut note = format!("{} {}", tr("Posun", "Shift"), seconds(*shift));
+            if *parts > 1 {
+                note += &format!(", {parts} {}", tr("úseky s vlastním posunem", "parts with their own shift"));
             }
-        };
-        let Some(reference) = reference else {
-            tell(sub, Timing::Missing(tr("Video nemá vlastní titulky, se kterými by šlo časování porovnat.", "The video has no subtitles of its own to compare the timing with.").into()));
-            continue;
-        };
-        let subs = match Subtitles::read(&sub) {
-            Ok(s) => s,
-            Err(e) => {
-                tell(sub, Timing::Missing(format!("{}: {e}", tr("Časování nejde ověřit", "The timing cannot be checked"))));
-                continue;
+            if let Some(k) = speed {
+                let k = format!("{k:.3}");
+                note += &format!(", {} × {}", tr("jiná snímková frekvence", "another frame rate"), if czech() { k.replace('.', ",") } else { k });
             }
-        };
-        let result = align(&subs, &reference, tolerance);
-        let timing = match &result.fit {
-            Fit::Fine => {
-                remember_fit(&sub, &video, tolerance);
-                Timing::Fine
-            }
-            Fit::Off { shift, parts, speed } => {
-                let mut note = format!("{} {}", tr("Posun", "Shift"), seconds(*shift));
-                if *parts > 1 {
-                    note += &format!(", {parts} {}", tr("úseky s vlastním posunem", "parts with their own shift"));
-                }
-                if let Some(k) = speed {
-                    let k = format!("{k:.3}");
-                    note += &format!(", {} × {}", tr("jiná snímková frekvence", "another frame rate"), if czech() { k.replace('.', ",") } else { k });
-                }
-                Timing::Off { note, fixed: Arc::new(result.fixed(&subs)) }
-            }
-            Fit::Unsure => Timing::Unsure {
-                note: tr("Nejisté: titulky na video moc nesedí ani po srovnání (jiná verze, jiný díl?).", "Not sure: the subtitles hardly fit the video even when aligned (another version, another episode?).").into(),
-                fixed: Arc::new(result.fixed(&subs)),
-            },
-        };
-        tell(sub, timing);
+            Timing::Off { note, fixed: Arc::new(result.fixed(&subs)) }
+        }
+        Fit::Unsure => Timing::Unsure {
+            note: tr("Nejisté: titulky na video moc nesedí ani po srovnání (jiná verze, jiný díl?).", "Not sure: the subtitles hardly fit the video even when aligned (another version, another episode?).").into(),
+            fixed: Arc::new(result.fixed(&subs)),
+        },
     }
 }
 
@@ -1300,11 +1325,12 @@ impl RenameWindow {
             (_, true) => (tr("Pracuji…", "Working…"), ProgressRing::new().is_active(true).width(20.0).height(20.0).into()),
             (Some(true), _) => (
                 tr("Položka „Přejmenovat epizody“ je v nabídce.", "“Rename episodes” is in the menu."),
-                Button::new().content(tr("Odebrat", "Take out")).on_click(context.callback(|()| Msg::MenuRemove)).into(),
+                Button::new().min_width(SETTINGS_BUTTON).content(tr("Odebrat", "Take out")).on_click(context.callback(|()| Msg::MenuRemove)).into(),
             ),
             (Some(false), _) => (
                 tr("Položka „Přejmenovat epizody“ v nabídce není.", "“Rename episodes” is not in the menu."),
                 Button::new()
+                    .min_width(SETTINGS_BUTTON)
                     .style(ButtonStyle::Accent)
                     .content(tr("Přidat", "Add"))
                     .on_click(context.callback(|()| Msg::MenuAdd))
@@ -1360,6 +1386,7 @@ impl RenameWindow {
                         }),
                         Button::new()
                             .grid_column(1)
+                            .min_width(SETTINGS_BUTTON)
                             .content(tr("Vybrat…", "Choose…"))
                             .on_click(context.callback(|()| Msg::LibraryPick)),
                     )),
@@ -1430,6 +1457,7 @@ impl RenameWindow {
                             .vertical_alignment(VerticalAlignment::Center),
                         Button::new()
                             .grid_column(1)
+                            .min_width(SETTINGS_BUTTON)
                             .content(tr("Vymazat", "Empty"))
                             .is_enabled(self.cache_size > 0)
                             .on_click(context.callback(|()| Msg::CacheClear)),
