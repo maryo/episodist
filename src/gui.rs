@@ -241,6 +241,9 @@ struct Login {
 /// Subtitle languages offered: code, Czech and English name.
 const SUBTITLE_LANGUAGES: &[(&str, &str, &str)] = &[("cs", "Čeština", "Czech"), ("sk", "Slovenština", "Slovak"), ("en", "Angličtina", "English")];
 
+/// Settings' tabs: general; the library; subtitles.
+const SETTINGS_TABS: &[(&str, &str)] = &[("Obecné", "General"), ("Knihovna", "Library"), ("Titulky", "Subtitles")];
+
 /// The buttons in Settings are all this wide (the widest of them).
 const SETTINGS_BUTTON: f64 = 120.0;
 
@@ -816,6 +819,8 @@ enum Msg {
     SettingsOpen,
     // empty the cache (Settings)
     CacheClear,
+    // Settings: a tab picked (by its name)
+    SettingsTab(String),
     // download missing subtitles (remembered); one result; all looked for; one found on or off
     FetchToggle(bool),
     Fetched(Slot<(PathBuf, &'static str, Fetch)>),
@@ -901,6 +906,8 @@ struct RenameWindow {
     settings: bool,
     /// Bytes in the cache folder (counted when Settings open)
     cache_size: u64,
+    /// Settings' tab shown
+    settings_tab: usize,
     /// The titulky.com login: as typed; logging in; who is logged in (kept), why not
     /// The sites' logins in Settings, by site
     logins: HashMap<&'static str, Login>,
@@ -1720,6 +1727,13 @@ impl RenameWindow {
 
     /// Settings: the context menu entry, the language, generic titles.
     fn settings_view(&self, context: &ViewContext<Self>) -> ContentDialog {
+        // the lines of the tab shown (by their place in all of them), and where each goes
+        let rows: Vec<i32> = match self.settings_tab {
+            1 => vec![1, 2],
+            2 => vec![4, 5, 6, 7],
+            _ => vec![0, 3, 8, 9],
+        };
+        let at = |n: i32| rows.iter().position(|r| *r == n).unwrap_or(0) as i32;
         // the names on the left, right-aligned next to what they name
         let heading = |t: &'static str| {
             TextBlock::new().text(t).font_weight(FontWeight::SEMI_BOLD).horizontal_alignment(HorizontalAlignment::Right)
@@ -1750,27 +1764,39 @@ impl RenameWindow {
                 ScrollViewer::new()
                     .max_height((self.height - 200.0).max(160.0))
                     .content(StackPanel::new().spacing(14.0).children((
-                // one line each, its name on the left
+                // the tabs, then the tab's lines, one each, its name on the left
+                SelectorBar::new().margin(Thickness::new(-12.0, -8.0, 0.0, 0.0)).items(
+                    SETTINGS_TABS
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (cs, en))| -> View { SelectorBarItem::new().text(tr(cs, en)).is_selected(i == self.settings_tab).into() })
+                        .collect::<Vec<View>>(),
+                ).on_selected_text_changed(context.callback(|t: Option<std::rc::Rc<str>>| Msg::SettingsTab(t.map(|t| t.to_string()).unwrap_or_default()))),
+                // as high on every tab (the tallest one's), the names as wide: nothing moves when
+                // switching tabs
                 Grid::new()
-                    .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
-                    .rows([GridLength::Auto; 10])
+                    .min_height(300.0)
+                    .vertical_alignment(VerticalAlignment::Top)
+                    .columns([GridLength::Pixel(130.0), GridLength::STAR, GridLength::Auto])
+                    .rows(vec![GridLength::Auto; rows.len()])
                     .column_spacing(12.0)
                     .row_spacing(10.0)
-                    .children(vec![
-                        heading(tr("Místní nabídka", "Context menu")).grid_row(0).vertical_alignment(VerticalAlignment::Center).into(),
-                        TextBlock::new()
-                            .grid_row(0)
+                    .children(
+                        vec![
+                        (0, heading(tr("Místní nabídka", "Context menu")).grid_row(at(0)).vertical_alignment(VerticalAlignment::Center).into()),
+                        (0, TextBlock::new()
+                            .grid_row(at(0))
                             .grid_column(1)
                             .text(menu_text)
                             .vertical_alignment(VerticalAlignment::Center)
                             .tooltip(wrap(tr(
                                 "Položka „Přejmenovat epizody“ v nabídce, která se ukáže po kliknutí pravým tlačítkem na videa, titulky nebo složky s nimi.",
                                 "“Rename episodes” in the menu shown on right-clicking videos, subtitles or folders with them.",
-                            ), 50)),
-                        Border::new().grid_row(0).grid_column(2).content(menu_button).into(),
-                        heading(tr("Knihovna", "Library")).grid_row(1).vertical_alignment(VerticalAlignment::Center).into(),
+                            ), 50))),
+                        (0, Border::new().grid_row(at(0)).grid_column(2).content(menu_button).into()),
+                        (1, heading(tr("Knihovna", "Library")).grid_row(at(1)).vertical_alignment(VerticalAlignment::Center).into()),
                         // the path in a box with ✕ inside at its right end (as the own format's ✓)
-                        Grid::new().grid_row(1).grid_column(1).children({
+                        (1, Grid::new().grid_row(at(1)).grid_column(1).children({
                             let set = self.config.library.root.is_some();
                             let mut v: Vec<View> = vec![TextBox::new()
                                 .is_read_only(true)
@@ -1795,33 +1821,33 @@ impl RenameWindow {
                                 );
                             }
                             v
-                        }).into(),
-                        Button::new()
-                            .grid_row(1)
+                        }).into()),
+                        (1, Button::new()
+                            .grid_row(at(1))
                             .grid_column(2)
                             .min_width(SETTINGS_BUTTON)
                             .content(tr("Vybrat…", "Choose…"))
-                            .on_click(context.callback(|()| Msg::LibraryPick)).into(),
-                        ComboBox::new()
-                            .grid_row(2)
+                            .on_click(context.callback(|()| Msg::LibraryPick)).into()),
+                        (2, ComboBox::new()
+                            .grid_row(at(2))
                             .grid_column(1)
                             .horizontal_alignment(HorizontalAlignment::Stretch)
                             .items_source(STRUCTURES.iter().map(|(label, _)| format!("{label}\\")).collect::<Vec<_>>())
                             .selected_index(STRUCTURES.iter().position(|(_, t)| *t == self.config.library.structure))
                             .is_enabled(self.config.library.root.is_some())
-                            .on_selection_changed(context.callback(Msg::Structure)).into(),
-                        heading(tr("Jazyk", "Language")).grid_row(3).vertical_alignment(VerticalAlignment::Center).into(),
-                        ComboBox::new()
+                            .on_selection_changed(context.callback(Msg::Structure)).into()),
+                        (3, heading(tr("Jazyk", "Language")).grid_row(at(3)).vertical_alignment(VerticalAlignment::Center).into()),
+                        (3, ComboBox::new()
                             .items_source(vec![
                                 tr("Podle Windows", "As Windows is set").to_string(),
                                 "Čeština".to_string(),
                                 "English".to_string(),
                             ])
                             .selected_index(Some(language))
-                            .on_selection_changed(context.callback(Msg::Language)).grid_row(3).grid_column(1).horizontal_alignment(HorizontalAlignment::Stretch).into(),
-                        heading(tr("Jazyk titulků", "Subtitles in")).grid_row(4).vertical_alignment(VerticalAlignment::Center).into(),
-                        StackPanel::new()
-                            .grid_row(4)
+                            .on_selection_changed(context.callback(Msg::Language)).grid_row(at(3)).grid_column(1).horizontal_alignment(HorizontalAlignment::Stretch).into()),
+                        (4, heading(tr("Jazyk titulků", "Subtitles in")).grid_row(at(4)).vertical_alignment(VerticalAlignment::Center).into()),
+                        (4, StackPanel::new()
+                            .grid_row(at(4))
                             .grid_column(1)
                             .grid_column_span(2)
                             .orientation(Orientation::Horizontal)
@@ -1840,11 +1866,11 @@ impl RenameWindow {
                                     })
                                     .collect::<Vec<View>>(),
                             )
-                            .into(),
-                        heading("titulky.com").grid_row(5).vertical_alignment(VerticalAlignment::Top).margin(Thickness::new(0.0, 6.0, 0.0, 0.0)).into(),
-                        self.site_login("titulky.com", tr("Jméno (VIP účet)", "Name (VIP account)"), context).grid_row(5).grid_column(1).grid_column_span(2).into(),
-                        heading("OpenSubtitles").grid_row(6).vertical_alignment(VerticalAlignment::Top).margin(Thickness::new(0.0, 6.0, 0.0, 0.0)).into(),
-                        {
+                            .into()),
+                        (5, heading("titulky.com").grid_row(at(5)).vertical_alignment(VerticalAlignment::Top).margin(Thickness::new(0.0, 6.0, 0.0, 0.0)).into()),
+                        (5, self.site_login("titulky.com", tr("Jméno (VIP účet)", "Name (VIP account)"), context).grid_row(at(5)).grid_column(1).grid_column_span(2).into()),
+                        (6, heading("OpenSubtitles").grid_row(at(6)).vertical_alignment(VerticalAlignment::Top).margin(Thickness::new(0.0, 6.0, 0.0, 0.0)).into()),
+                        (6, {
                             // the app's key (until one is built in), then the login (more downloads a day)
                             let built_in = !episodist::opensubtitles::built_key().is_empty();
                             let mut v: Vec<View> = Vec::new();
@@ -1858,20 +1884,20 @@ impl RenameWindow {
                                 );
                             }
                             v.push(self.site_login("opensubtitles.com", tr("Jméno (nepovinné)", "Name (optional)"), context).into());
-                            StackPanel::new().grid_row(6).grid_column(1).grid_column_span(2).spacing(6.0).children(v).into()
-                        },
-                        heading(tr("Tolerance časování", "Timing tolerance")).grid_row(7).vertical_alignment(VerticalAlignment::Center).into(),
-                        Slider::new()
-                            .grid_row(7)
+                            StackPanel::new().grid_row(at(6)).grid_column(1).grid_column_span(2).spacing(6.0).children(v).into()
+                        }),
+                        (7, heading(tr("Tolerance časování", "Timing tolerance")).grid_row(at(7)).vertical_alignment(VerticalAlignment::Center).into()),
+                        (7, Slider::new()
+                            .grid_row(at(7))
                             .grid_column(1)
                             .minimum(50.0)
                             .maximum(500.0)
                             .step_frequency(10.0)
                             .value(self.config.timing.tolerance_ms as f64)
                             .vertical_alignment(VerticalAlignment::Center)
-                            .on_value_changed(context.callback(Msg::Tolerance)).into(),
-                        TextBlock::new()
-                            .grid_row(7)
+                            .on_value_changed(context.callback(Msg::Tolerance)).into()),
+                        (7, TextBlock::new()
+                            .grid_row(at(7))
                             .grid_column(2)
                             .text(format!("{} ms", self.config.timing.tolerance_ms))
                             .min_width(SETTINGS_BUTTON)
@@ -1879,10 +1905,10 @@ impl RenameWindow {
                             .tooltip(wrap(tr(
                                 "Tolerance: titulky sedí, když se žádná replika neliší o víc. Takové zůstanou, jak jsou.",
                                 "Tolerance: subtitles fit when no line is off by more. Those are left as they are.",
-                            ), 50)).into(),
-                        heading(tr("Názvy dílů", "Episode titles")).grid_row(8).vertical_alignment(VerticalAlignment::Center).into(),
-                        CheckBox::new()
-                            .grid_row(8)
+                            ), 50)).into()),
+                        (8, heading(tr("Názvy dílů", "Episode titles")).grid_row(at(8)).vertical_alignment(VerticalAlignment::Center).into()),
+                        (8, CheckBox::new()
+                            .grid_row(at(8))
                             .grid_column(1)
                             .grid_column_span(2)
                             .is_checked(!self.config.naming.keep_generic_titles)
@@ -1891,10 +1917,10 @@ impl RenameWindow {
                             .tooltip(wrap(tr(
                                 "Díl s názvem jako „Díl 3“ nebo „Odcinek 3“ dostane jen číslo; z „Kapitola 1: Kostky“ zbude „Kostky“.",
                                 "An episode called “Episode 3” or “Odcinek 3” gets only its number; “Chapter 1: Cubes” becomes “Cubes”.",
-                            ), 50)).into(),
-                        heading(tr("Mezipaměť", "Cache")).grid_row(9).vertical_alignment(VerticalAlignment::Center).into(),
-                        TextBlock::new()
-                            .grid_row(9)
+                            ), 50)).into()),
+                        (9, heading(tr("Mezipaměť", "Cache")).grid_row(at(9)).vertical_alignment(VerticalAlignment::Center).into()),
+                        (9, TextBlock::new()
+                            .grid_row(at(9))
                             .grid_column(1)
                             .text(format!("{} {}", tr("zabírá", "takes"), {
                                 let mb = self.cache_size as f64 / 1_048_576.0;
@@ -1905,15 +1931,20 @@ impl RenameWindow {
                             .tooltip(wrap(tr(
                                 "Odpovědi z TVmaze, časy titulků z videí a výsledky kontrol časování, aby se nemusely zjišťovat znovu.",
                                 "TVmaze answers, the videos' subtitle times and timing checks, so they need not be found again.",
-                            ), 50)).into(),
-                        Button::new()
-                            .grid_row(9)
+                            ), 50)).into()),
+                        (9, Button::new()
+                            .grid_row(at(9))
                             .grid_column(2)
                             .min_width(SETTINGS_BUTTON)
                             .content(tr("Vymazat", "Empty"))
                             .is_enabled(self.cache_size > 0)
-                            .on_click(context.callback(|()| Msg::CacheClear)).into(),
-                    ] as Vec<View>),
+                            .on_click(context.callback(|()| Msg::CacheClear)).into()),
+                        ]
+                        .into_iter()
+                        .filter(|(n, _): &(i32, View)| rows.contains(n))
+                        .map(|(_, v)| v)
+                        .collect::<Vec<View>>(),
+                    ),
                 ))),
                 // its own Close, as wide as the window's Cancel (the dialog's would take half its width)
                 Button::new()
@@ -1999,6 +2030,7 @@ impl Component for RenameWindow {
             menu_busy: false,
             settings: false,
             cache_size: 0,
+            settings_tab: 0,
             logins: HashMap::new(),
             fetched: HashMap::new(),
             fetch_unchecked: Default::default(),
@@ -2530,6 +2562,11 @@ impl Component for RenameWindow {
             Msg::OpenSubtitlesKey(k) => {
                 self.config.subtitles.opensubtitles_key = k.trim().to_string();
                 let _ = self.config.save(&self.config_path);
+            }
+            Msg::SettingsTab(name) => {
+                if let Some(i) = SETTINGS_TABS.iter().position(|(cs, en)| tr(cs, en) == name) {
+                    self.settings_tab = i;
+                }
             }
             Msg::CacheClear => {
                 if let Err(e) = episodist::tvmaze::clear_cache() {
