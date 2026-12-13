@@ -1349,7 +1349,7 @@ impl RenameWindow {
             .content(Grid::new().width(460.0).rows([GridLength::Auto, GridLength::Auto]).children((
                 ScrollViewer::new()
                     .max_height((self.height - 200.0).max(160.0))
-                    .content(StackPanel::new().spacing(14.0).margin(Thickness::new(0.0, 0.0, 16.0, 0.0)).children((
+                    .content(StackPanel::new().spacing(14.0).children((
                 // one line each, its name on the left
                 Grid::new()
                     .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
@@ -1479,8 +1479,7 @@ impl RenameWindow {
                     .grid_row(1)
                     .horizontal_alignment(HorizontalAlignment::Right)
                     .min_width(SETTINGS_BUTTON)
-                    // in line with the buttons above (they leave room for the scroll bar)
-                    .margin(Thickness::new(0.0, 16.0, 16.0, 0.0))
+                    .margin(Thickness::new(0.0, 16.0, 0.0, 0.0))
                     .content(tr("Zavřít", "Close"))
                     .on_click(context.callback(|()| Msg::SettingsClosed)),
             )))
