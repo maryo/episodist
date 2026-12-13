@@ -3484,35 +3484,17 @@ impl Component for RenameWindow {
                 (ep.is_none(), ep, !is_video(&it.src), file_name(&it.src))
             });
             // the files already named right: in their place among the others, with a tick
-            // in front: a tick when done; a video's subtitles still being found out: a ring; none
-            // to be had: ⚠; some to save (on their own rows): nothing
-            let fine_row = |cells: &mut Vec<View>, row: &mut i32, name: String, status: Status| {
+            // the files already named right: a tick in front
+            let fine_row = |cells: &mut Vec<View>, row: &mut i32, name: String| {
                 *row += 1;
                 cells.push(line(*row));
-                match status {
-                    Status::Done => cells.push(
-                        tick(*row)
-                            .grid_column_span(2)
-                            .horizontal_alignment(HorizontalAlignment::Left)
-                            .margin(Thickness::new(indent + 4.0, 0.0, 0.0, 0.0))
-                            .into(),
-                    ),
-                    Status::Busy(why) => cells.push(
-                        ProgressRing::new()
-                            .is_active(true)
-                            .width(14.0)
-                            .height(14.0)
-                            .grid_row(*row)
-                            .grid_column(1)
-                            .grid_column_span(2)
-                            .horizontal_alignment(HorizontalAlignment::Left)
-                            .margin(Thickness::new(indent + 4.0, 0.0, 0.0, 0.0))
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .tooltip(why),
-                    ),
-                    Status::Missing(why) => cells.push(warn(*row, indent, wrap(&note_text(&why), 50))),
-                    Status::Open => {}
-                }
+                cells.push(
+                    tick(*row)
+                        .grid_column_span(2)
+                        .horizontal_alignment(HorizontalAlignment::Left)
+                        .margin(Thickness::new(indent + 4.0, 0.0, 0.0, 0.0))
+                        .into(),
+                );
                 cells.push(
                     TextBlock::new()
                         .grid_row(*row)
@@ -3578,13 +3560,31 @@ impl Component for RenameWindow {
                             cells.push(target(&item.src, &new, row));
                         }
                     }
-                    None => fine_row(&mut cells, &mut row, old, self.video_status(item)),
+                    None => {
+                        // the name is right: a tick; its subtitles in the icons' column (still
+                        // being found out: a ring; none to be had: ⚠; found: their own row)
+                        fine_row(&mut cells, &mut row, old);
+                        match self.video_status(item) {
+                            Status::Busy(why) => cells.push(
+                                ProgressRing::new()
+                                    .is_active(true)
+                                    .width(14.0)
+                                    .height(14.0)
+                                    .grid_row(row)
+                                    .grid_column(3)
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .tooltip(why),
+                            ),
+                            Status::Missing(why) => cells.extend(mark(row, vec![(Level::Warning, note_text(&why))], false)),
+                            Status::Done | Status::Open => {}
+                        }
+                    }
                 }
                 for (c, sub) in item.companions.iter().enumerate() {
                     let timing = if self.config.timing.check { self.timing.get(&sub.from) } else { None };
                     let retime = matches!(timing, Some(Timing::Off { .. } | Timing::Unsure { .. }));
                     if sub.from == sub.to && !retime {
-                        fine_row(&mut cells, &mut row, file_name(&sub.from), Status::Done);
+                        fine_row(&mut cells, &mut row, file_name(&sub.from));
                         cells.extend(mark(row, timing_note(timing).into_iter().collect(), matches!(timing, Some(Timing::Checking))));
                         continue;
                     }
