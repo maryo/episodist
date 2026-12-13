@@ -241,6 +241,10 @@ struct Login {
 /// Subtitle languages offered: code, Czech and English name.
 const SUBTITLE_LANGUAGES: &[(&str, &str, &str)] = &[("cs", "Čeština", "Czech"), ("sk", "Slovenština", "Slovak"), ("en", "Angličtina", "English")];
 
+/// Up to this many episodes lacking subtitles are looked for at once; more (a whole library)
+/// only when asked.
+const AUTO_FETCH: usize = 30;
+
 /// Settings' tabs: general; the library; subtitles.
 const SETTINGS_TABS: &[(&str, &str)] = &[("Obecné", "General"), ("Knihovna", "Library"), ("Titulky", "Subtitles")];
 
@@ -493,8 +497,6 @@ struct Settings {
     /// The library's folders (files moved there when moving is on)
     library: Option<episodist::plan::Library>,
     on_conflict: OnConflict,
-    /// Rename the episodes (off: only their subtitles)
-    rename: bool,
 }
 
 struct Ambiguous {
@@ -518,7 +520,7 @@ fn plan_all(engine: &Engine, s: &Settings, progress: &dyn Fn(usize, usize, &str)
     };
     let mut opts = Options {
         rules: &engine.rules,
-        keep_names: !s.rename,
+        keep_names: false,
         template: s.template.clone(),
         windows_compatible: s.windows_compatible,
         subtitle_language: s.subtitle_language,
@@ -680,6 +682,36 @@ enum Timing {
     Missing(String),
 }
 
+/// How far an episode is with its subtitles (for the mark in front of a video).
+enum Status {
+    /// Has them in every language wanted (or none are wanted)
+    Done,
+    /// Still being found out (looked for, or the video read): why
+    Busy(&'static str),
+    /// Some to save, or to be looked for when asked
+    Open,
+    /// None to be had: why
+    Missing(String),
+}
+
+/// The subtitle file `name` is in `language` (or says no language, which is taken for any).
+fn subtitle_in(name: &str, language: &str) -> bool {
+    let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
+    let (_, tags) = episodist::naming::split_subtitle_tags(stem);
+    let languages: Vec<String> = tags
+        .iter()
+        .map(|t| t.to_lowercase())
+        .filter(|t| episodist::naming::has_language_code(&format!("x.{t}")))
+        .map(|t| match t.as_str() {
+            "cz" | "czech" => "cs".to_string(),
+            "slovak" => "sk".to_string(),
+            "english" => "en".to_string(),
+            _ => episodist::sync::short_language(&t).unwrap_or(t),
+        })
+        .collect();
+    languages.is_empty() || languages.iter().any(|l| l == language)
+}
+
 /// The videos' own subtitles once read (reading a video takes a while), by size and time.
 type References = Arc<Mutex<HashMap<(u64, Option<std::time::SystemTime>), Option<episodist::sync::Reference>>>>;
 
@@ -787,7 +819,7 @@ enum Msg {
     Format(Option<usize>),
     LanguageCode(bool),
     Rename,
-    Cancel,
+    SaveSubtitles,
     // "Other show…" / "Change…": a box to pick the show instead of its name; and leaving it
     OtherOpen(usize),
     ChangeCancel,
@@ -833,7 +865,6 @@ enum Msg {
     // empty the cache (Settings)
     CacheClear,
     // rename the episodes, or only see to their subtitles (remembered)
-    RenameEpisodes(bool),
     // Settings: a tab picked (by its name); whether subtitles inside the video are enough
     SettingsTab(String),
     Inside(Option<usize>),
@@ -940,6 +971,11 @@ struct RenameWindow {
     fetch_others: usize,
     /// Reading what subtitles the videos have inside (to count the episodes lacking them)
     inspect_task: Option<ComponentTask>,
+    /// Videos read for that (one that cannot be read has none inside: not read again)
+    inspected: std::collections::HashSet<PathBuf>,
+    /// Files renamed or moved in this window: where they are now (results of searches and
+    /// checks started before arrive under the old names)
+    moved_to: HashMap<PathBuf, PathBuf>,
     /// Renaming / moving (or undoing) in the background
     moving: bool,
     /// The renaming being undone (its files are shown where they come back)
@@ -1001,7 +1037,6 @@ impl RenameWindow {
                 move_files: self.config.library.move_files,
             }),
             on_conflict: self.config.naming.on_conflict,
-            rename: self.config.naming.rename,
         }
     }
 
@@ -1178,6 +1213,10 @@ impl RenameWindow {
     /// Checked state of everything (None) or of some folders.
     fn all_checked(&self, groups: Option<&[usize]>) -> Option<bool> {
         let mut states = Vec::new();
+        // the subtitles found to save too
+        for g in (0..self.plans.len()).filter(|g| groups.is_none_or(|x| x.contains(g))) {
+            states.extend(self.found_in(g).iter().map(|k| !self.fetch_unchecked.contains(k)));
+        }
         let plans = self.plans.iter().enumerate().filter(|(g, _)| groups.is_none_or(|x| x.contains(g)));
         // "all" leaves out the episodes that have no title yet: those are checked one by one
         for item in plans.flat_map(|(_, p)| &p.items).filter(|i| !i.waiting) {
@@ -1207,11 +1246,6 @@ impl RenameWindow {
                 .filter(|c| c.checked && c.from != c.to)
                 .count();
         let ok = items().filter(|i| matches!(i.action, Action::Unchanged)).count();
-        // subtitles found to download
-        let rename = rename + self.fetch_writes().len();
-        // subtitles named right whose timing gets fixed
-        let rename = rename
-            + self.retimes().iter().filter(|(to, _)| items().flat_map(|i| &i.companions).any(|c| c.to == *to && c.from == c.to)).count();
         let skipped = items().filter(|i| matches!(i.action, Action::Skip(_))).count()
             + items().filter(|i| !i.checked && matches!(i.action, Action::Rename(_))).count()
             + self.ignored.len();
@@ -1238,8 +1272,7 @@ impl RenameWindow {
                 if self.timing.contains_key(&c.from) {
                     continue;
                 }
-                // (nothing renamed: all of them are seen to)
-                if self.timing_all || c.from != c.to || !self.config.naming.rename {
+                if self.timing_all || c.from != c.to {
                     todo.push((c.from.clone(), item.src.clone()));
                 } else if episodist::sync::known_to_fit(&c.from, &item.src, self.config.timing.tolerance_ms) {
                     self.timing.insert(c.from.clone(), Timing::Fine);
@@ -1291,8 +1324,8 @@ impl RenameWindow {
         let languages: Vec<&'static str> =
             self.subtitle_languages().iter().filter_map(|l| SUBTITLE_LANGUAGES.iter().map(|(c, _, _)| *c).find(|c| c == l)).collect();
         let mut wanted = Vec::new();
-        let mut others = 0;
         let mut unknown: Vec<PathBuf> = Vec::new();
+        let mut inside = Vec::new();
         for plan in &self.plans {
             let Some(imdb) = plan.show.as_ref().and_then(|s| s.externals.imdb.clone()) else { continue };
             for item in &plan.items {
@@ -1305,27 +1338,36 @@ impl RenameWindow {
                     if self.fetched.contains_key(&key) || episodist::subtitles::has_subtitles(&item.src, language) {
                         continue;
                     }
-                    // the episodes being renamed or moved; the others only when asked for
-                    let changes = matches!(&item.action, Action::Rename(d) if *d != item.src);
-                    if !changes && !self.fetch_all && self.config.naming.rename {
-                        // inside the video? (read before: known; else read in the background, then
-                        // counted)
-                        match episodist::sync::embedded_known(&item.src) {
-                            Some(e) if episodist::subtitles::inside_has(&e, language, self.config.subtitles.inside) => {}
-                            Some(_) => others += 1,
-                            None => unknown.push(item.src.clone()),
+                    // inside the video? (read before: known; else read in the background first)
+                    match episodist::sync::embedded_known(&item.src) {
+                        Some(e) if episodist::subtitles::inside_has(&e, language, self.config.subtitles.inside) => {
+                            // kept, so the window knows without reading again
+                            inside.push(key);
+                            continue;
                         }
-                        continue;
+                        Some(_) => {}
+                        None if self.inspected.contains(&item.src) => {}
+                        None => {
+                            unknown.push(item.src.clone());
+                            continue;
+                        }
                     }
                     wanted.push(Wanted { video: item.src.clone(), imdb: imdb.clone(), season: ep.season, episode: ep.episodes[0], language });
                 }
             }
         }
-        self.fetch_others = others;
-        // videos not read yet: read (what subtitles they have inside), then counted again
+        for key in inside {
+            self.fetched.insert(key, Fetch::Inside);
+        }
+        // videos not read yet: read (what subtitles they have inside), then counted again; nothing
+        // is looked for before all are known (else a big library would start on its first few)
         unknown.sort();
         unknown.dedup();
-        if !unknown.is_empty() && self.inspect_task.is_none() {
+        if !unknown.is_empty() {
+            if self.inspect_task.is_some() {
+                return;
+            }
+            self.inspected.extend(unknown.iter().cloned());
             self.inspect_task = Some(context.spawn_background(move |_| {
                 let queue = Mutex::new(unknown.into_iter());
                 std::thread::scope(|scope| {
@@ -1341,6 +1383,13 @@ impl RenameWindow {
                 });
                 Msg::Inspected
             }));
+            return;
+        }
+        // many episodes (a whole library): looked for only when asked ("Find")
+        self.fetch_others = 0;
+        if wanted.len() > AUTO_FETCH && !self.fetch_all {
+            self.fetch_others = wanted.len();
+            return;
         }
         if wanted.is_empty() {
             return;
@@ -1364,13 +1413,11 @@ impl RenameWindow {
         }));
     }
 
-    /// Where found subtitles go: next to the video's new name ("05 - Title.cs.srt"; without the
+    /// Where found subtitles go: next to the video (as it is named now) ("05 - Title.cs.srt"; without the
     /// language code when codes are removed and only one language is wanted).
     fn fetch_target(&self, item: &episodist::plan::Item, language: &str, ext: &str) -> Option<PathBuf> {
-        let video = match &item.action {
-            Action::Rename(dst) => dst.clone(),
-            _ => item.src.clone(),
-        };
+        // saved next to the video as it is now; renaming it later takes them along
+        let video = item.src.clone();
         let stem = video.file_stem()?.to_string_lossy().into_owned();
         let name = if self.remove_language && self.subtitle_languages().len() == 1 {
             format!("{stem}.{ext}")
@@ -1391,19 +1438,14 @@ impl RenameWindow {
                 let key = (item.src.clone(), *code);
                 if let Some(Fetch::Found { bytes, fixed, ext, level, .. }) = self.fetched.get(&key)
                     && !self.fetch_unchecked.contains(&key)
-                    && (item.checked || matches!(item.action, Action::Unchanged) || matches!(&item.action, Action::Rename(d) if *d == item.src))
                     && let Some(to) = self.fetch_target(item, code, ext)
                 {
                     let (file, fits) = match fixed {
                         Some(f) if self.config.timing.check => (f.clone(), true),
                         _ => (bytes.clone(), *level == Level::Fine),
                     };
-                    // fitting: the video it fits (its name after renaming), to remember that
-                    let video = match &item.action {
-                        Action::Rename(dst) => dst.clone(),
-                        _ => item.src.clone(),
-                    };
-                    out.push((to, file, fits.then_some(video)));
+                    // fitting: the video it fits, to remember that
+                    out.push((to, file, fits.then(|| item.src.clone())));
                 }
             }
         }
@@ -1475,7 +1517,7 @@ impl RenameWindow {
         self.config.timing.check && matches!(self.timing.get(&c.from), Some(Timing::Off { .. } | Timing::Unsure { .. }))
     }
 
-    /// The subtitles to get fixed timing (checked, found off): where they end up, the fixed file.
+    /// The subtitles to get fixed timing (checked, found off): where they are, the fixed file.
     fn retimes(&self) -> Vec<(PathBuf, Arc<Vec<u8>>)> {
         if !self.config.timing.check {
             return Vec::new();
@@ -1487,7 +1529,7 @@ impl RenameWindow {
             .flat_map(|i| &i.companions)
             .filter(|c| c.checked && !matches!(c.clash, Clash::Same(_)))
             .filter_map(|c| match self.timing.get(&c.from) {
-                Some(Timing::Off { fixed, .. } | Timing::Unsure { fixed, .. }) => Some((c.to.clone(), fixed.clone())),
+                Some(Timing::Off { fixed, .. } | Timing::Unsure { fixed, .. }) => Some((c.from.clone(), fixed.clone())),
                 _ => None,
             })
             .collect()
@@ -1495,20 +1537,25 @@ impl RenameWindow {
 
     /// Renames and moves the checked files in the background, with the system's own file
     /// operations: its dialog (progress, time left) shows when it takes a while, as in Explorer.
-    fn do_rename(&mut self, context: &ComponentContext<Self>) {
+    /// `rename`: the checked files are renamed and moved (their subtitles along);
+    /// `subtitles`: the checked subtitles found are saved, and the checked ones next to the videos
+    /// get their timing fixed, all in their places now.
+    fn do_run(&mut self, rename: bool, subtitles: bool, context: &ComponentContext<Self>) {
         if self.moving {
             return;
         }
-        let ops = operations(&self.plans);
-        let retimes = self.retimes();
-        let writes = self.fetch_writes();
+        let ops = if rename { operations(&self.plans) } else { Vec::new() };
+        let (retimes, writes) = if subtitles { (self.retimes(), self.fetch_writes()) } else { (Vec::new(), Vec::new()) };
+        if ops.is_empty() && retimes.is_empty() && writes.is_empty() {
+            return;
+        }
         let tolerance = self.config.timing.tolerance_ms;
         let Some(engine) = self.engine.clone() else { return };
         self.moving = true;
         let owner = own_window().0 as isize;
         self.task = Some(context.spawn_background(move |_| {
             let mut out = apply_ops(&ops, &engine.rules, owner);
-            // then the subtitles' fixed timing, in their new places (the old files to the Recycle Bin)
+            // the subtitles' fixed timing (the old files to the Recycle Bin)
             let mut retimed = Vec::new();
             for (at, fixed) in retimes {
                 if !at.exists() {
@@ -1519,7 +1566,7 @@ impl RenameWindow {
                     Err(e) => out.errors.push(format!("{}: {e}", at.display())),
                 }
             }
-            // then the downloaded subtitles, next to the videos' new names
+            // the downloaded subtitles, next to the videos
             let mut created = Vec::new();
             for (to, file, fits) in writes {
                 if let Some(dir) = to.parent() {
@@ -1543,6 +1590,8 @@ impl RenameWindow {
 
     fn after_rename(&mut self, out: Outcome, retimed: Vec<(PathBuf, PathBuf)>, created: Vec<PathBuf>, context: &ComponentContext<Self>) {
         let Outcome { moved: done, trashed, errors, in_bin } = out;
+        let done_pairs = done.clone();
+        let retimed_pairs = retimed.clone();
         let fixed = retimed.len();
         let downloaded = created.len();
         let count = done.len();
@@ -1603,11 +1652,25 @@ impl RenameWindow {
             notice += &format!(" {} {downloaded}.", tr("Stažené titulky:", "Subtitles downloaded:"));
         }
         self.notice = Some(notice.trim_start().to_string());
-        // what is left (failed, unchecked) shows in the new plan; the timing is checked again
-        // (the videos are not read again)
-        self.timing.clear();
-        self.fetched.clear();
-        self.fetch_unchecked.clear();
+        // what is left (failed, unchecked) shows in the new plan; what was found and checked stays
+        // with the files where they are now
+        for (from, to) in &done_pairs {
+            self.moved_to.insert(from.clone(), to.clone());
+            if let Some(t) = self.timing.remove(from) {
+                self.timing.insert(to.clone(), t);
+            }
+        }
+        let at = |p: &PathBuf| done_pairs.iter().find(|(f, _)| f == p).map_or_else(|| p.clone(), |(_, t)| t.clone());
+        self.fetched = std::mem::take(&mut self.fetched).into_iter().map(|((v, l), f)| ((at(&v), l), f)).collect();
+        self.fetch_unchecked = std::mem::take(&mut self.fetch_unchecked).into_iter().map(|(v, l)| (at(&v), l)).collect();
+        for (place, _) in &retimed_pairs {
+            self.timing.remove(place);
+        }
+        // saved: those episodes have them now (the ones left unchecked stay offered)
+        if downloaded > 0 {
+            let unchecked = &self.fetch_unchecked;
+            self.fetched.retain(|k, f| !matches!(f, Fetch::Found { .. }) || unchecked.contains(k));
+        }
         self.load(context);
         if !problems.is_empty() {
             self.error = Some(note_text(&problems.join("\n")));
@@ -1665,6 +1728,62 @@ impl RenameWindow {
         }
     }
 
+    /// The subtitles of one episode: there, being found out, to save, or none to be had.
+    fn video_status(&self, item: &episodist::plan::Item) -> Status {
+        if !self.config.subtitles.download || !is_video(&item.src) {
+            return Status::Done;
+        }
+        let mut busy = None;
+        let mut open = false;
+        let mut missing = Vec::new();
+        for language in self.subtitle_languages() {
+            // next to the video
+            if item.companions.iter().any(|c| subtitle_in(&file_name(&c.from), &language)) {
+                continue;
+            }
+            let code = SUBTITLE_LANGUAGES.iter().map(|(c, _, _)| *c).find(|c| *c == language).unwrap_or("");
+            match self.fetched.get(&(item.src.clone(), code)) {
+                Some(Fetch::Inside) => {}
+                Some(Fetch::Searching) => busy = Some(tr("Hledám titulky…", "Looking for subtitles…")),
+                Some(Fetch::Found { .. }) => open = true,
+                Some(Fetch::Missing(why)) => missing.push(why.clone()),
+                // not looked for: the videos still being read, or many episodes (asked for with "Find")
+                None if self.inspect_task.is_some() => busy = Some(tr("Zjišťuji titulky ve videu…", "Reading the subtitles inside the video…")),
+                None => open = true,
+            }
+        }
+        match (busy, missing.is_empty(), open) {
+            (Some(why), _, _) => Status::Busy(why),
+            (None, false, _) => {
+                missing.dedup();
+                Status::Missing(format!("{} {}", tr("Titulky se nenašly:", "No subtitles found:"), missing.join(" ")))
+            }
+            (None, true, true) => Status::Open,
+            (None, true, false) => Status::Done,
+        }
+    }
+
+    /// The subtitles found to save for the videos of section `g` (their keys).
+    fn found_in(&self, g: usize) -> Vec<(PathBuf, &'static str)> {
+        let Some(plan) = self.plans.get(g) else { return Vec::new() };
+        plan.items
+            .iter()
+            .flat_map(|i| SUBTITLE_LANGUAGES.iter().map(move |(c, _, _)| (i.src.clone(), *c)))
+            .filter(|k| matches!(self.fetched.get(k), Some(Fetch::Found { .. })))
+            .collect()
+    }
+
+    /// Where a file is now (renamed in this window after a search or check started).
+    fn now_at(&self, mut p: PathBuf) -> PathBuf {
+        for _ in 0..8 {
+            match self.moved_to.get(&p) {
+                Some(to) => p = to.clone(),
+                None => break,
+            }
+        }
+        p
+    }
+
     fn is_pending(&self, g: usize) -> bool {
         self.pending.iter().any(|a| a.group == g)
     }
@@ -1675,6 +1794,8 @@ impl RenameWindow {
             let Some(plan) = self.plans.get(g) else { return false };
             !self.plans.is_empty()
                 && (plan.error.is_some()
+                    || !self.found_in(g).is_empty()
+                    || plan.items.iter().any(|i| matches!(self.video_status(i), Status::Missing(_)))
                     || plan.items.iter().any(|i| match &i.action {
                         Action::Rename(dst) => *dst != i.src || i.companions.iter().any(|c| c.from != c.to || self.retime(c)),
                         Action::Skip(_) => true,
@@ -1713,7 +1834,7 @@ impl RenameWindow {
                 Action::Skip(_) => {}
             }
         }
-        (renames, fine)
+        (renames + self.found_in(g).len(), fine)
     }
 
     /// A box to pick a show: like a drop-down with the `candidates` (or what TVmaze found for
@@ -1761,7 +1882,7 @@ impl RenameWindow {
         ))
     }
 
-    /// Keys: Ctrl+Enter renames, Ctrl+O adds a folder, F5 reloads; in the own format Enter is done
+    /// Keys: Ctrl+Enter renames, Ctrl+S saves the subtitles, Ctrl+O adds a folder, F5 reloads; in the own format Enter is done
     /// and Esc goes back; while picking another show Esc leaves it. The rest is Tab, arrows,
     /// Space and Enter of the controls themselves.
     fn on_key(&mut self, key: u32, control: bool, context: &ComponentContext<Self>) {
@@ -1769,8 +1890,10 @@ impl RenameWindow {
         const ESCAPE: u32 = 0x1b;
         const F5: u32 = 0x74;
         const O: u32 = 0x4f;
+        const S: u32 = 0x53;
         match (key, control) {
-            (ENTER, true) if !self.loading && !self.moving && self.counts().0 > 0 => self.do_rename(context),
+            (ENTER, true) if !self.loading && !self.moving => self.do_run(true, false, context),
+            (S, true) if !self.loading && !self.moving => self.do_run(false, true, context),
             (O, true) if !self.loading => self.update(Msg::Browse, context),
             (F5, _) if !self.paths.is_empty() => self.update(Msg::Refresh, context),
             (ENTER, false) if self.custom.is_some() => self.update(Msg::CustomDone, context),
@@ -2114,6 +2237,8 @@ impl Component for RenameWindow {
             fetch_total: 0,
             fetch_all: false,
             fetch_others: 0,
+            inspected: Default::default(),
+            moved_to: HashMap::new(),
             inspect_task: None,
             moving: false,
             undoing: None,
@@ -2331,6 +2456,15 @@ impl Component for RenameWindow {
             }
             Msg::CheckAll(groups, on) => {
                 // A click on a partly checked box: WinUI reports "checked" — select everything.
+                for g in (0..self.plans.len()).filter(|g| groups.as_ref().is_none_or(|x| x.contains(g))) {
+                    for k in self.found_in(g) {
+                        if on {
+                            self.fetch_unchecked.remove(&k);
+                        } else {
+                            self.fetch_unchecked.insert(k);
+                        }
+                    }
+                }
                 let plans = self.plans.iter_mut().enumerate().filter(|(g, _)| groups.as_ref().is_none_or(|x| x.contains(g)));
                 for item in plans.flat_map(|(_, p)| &mut p.items).filter(|i| !i.waiting) {
                     if matches!(item.action, Action::Rename(_)) {
@@ -2365,10 +2499,8 @@ impl Component for RenameWindow {
                     self.replan(context);
                 }
             }
-            Msg::Rename => self.do_rename(context),
-            Msg::Cancel => {
-                let _ = context.close_window();
-            }
+            Msg::Rename => self.do_run(true, false, context),
+            Msg::SaveSubtitles => self.do_run(false, true, context),
             Msg::OtherOpen(g) => {
                 // the box shows what TVmaze finds for the name, to pick another show (the
                 // list opens when the box is entered: its choices must arrive then)
@@ -2506,6 +2638,7 @@ impl Component for RenameWindow {
             }
             Msg::Timed(slot) => {
                 if let Some((sub, timing)) = take(&slot) {
+                    let sub = self.now_at(sub);
                     // not trusted: not fixed unless checked by hand
                     if matches!(timing, Timing::Unsure { .. } | Timing::Missing(_)) {
                         for c in self.plans.iter_mut().flat_map(|p| &mut p.items).flat_map(|i| &mut i.companions) {
@@ -2557,7 +2690,7 @@ impl Component for RenameWindow {
             }
             Msg::Fetched(slot) => {
                 if let Some((video, language, f)) = take(&slot) {
-                    self.fetched.insert((video, language), f);
+                    self.fetched.insert((self.now_at(video), language), f);
                 }
             }
             Msg::FetchDone => {
@@ -2642,15 +2775,6 @@ impl Component for RenameWindow {
             Msg::OpenSubtitlesKey(k) => {
                 self.config.subtitles.opensubtitles_key = k.trim().to_string();
                 let _ = self.config.save(&self.config_path);
-            }
-            Msg::RenameEpisodes(on) => {
-                if on != self.config.naming.rename {
-                    self.config.naming.rename = on;
-                    let _ = self.config.save(&self.config_path);
-                    self.fetched.clear();
-                    self.timing.clear();
-                    self.replan(context);
-                }
             }
             Msg::Inside(Some(i)) => {
                 let inside = match i {
@@ -2800,7 +2924,7 @@ impl Component for RenameWindow {
             // as wide as there is room for, up to a limit (no need for more in a wide window)
             .horizontal_alignment(HorizontalAlignment::Stretch)
             // (nothing renamed: the format does not matter)
-            .is_enabled(!self.loading && self.config.naming.rename)
+            .is_enabled(!self.loading)
             .on_selection_changed(context.callback(Msg::Format));
         // the format on the left, the buttons on its right, in one line
         let format: View = match &self.custom {
@@ -3054,11 +3178,17 @@ impl Component for RenameWindow {
             if self.is_pending(g) || merged_away(plan) {
                 continue;
             }
-            let todo = plan.items.iter().any(|i| match &i.action {
-                Action::Rename(dst) => *dst != i.src || i.companions.iter().any(|c| c.from != c.to || self.retime(c)),
-                Action::Skip(_) => true,
-                Action::Unchanged => i.companions.iter().any(|c| self.retime(c)),
-            });
+            let todo = !self.found_in(g).is_empty()
+                || plan.items.iter().any(|i| match &i.action {
+                    Action::Rename(dst) => *dst != i.src || i.companions.iter().any(|c| c.from != c.to || self.retime(c)),
+                    Action::Skip(_) => true,
+                    Action::Unchanged => i.companions.iter().any(|c| self.retime(c)),
+                });
+            // nothing to check: done (a tick) only when every episode has its subtitles too
+            let statuses: Vec<Status> =
+                plan.items.iter().filter(|i| matches!(i.action, Action::Rename(_) | Action::Unchanged)).map(|i| self.video_status(i)).collect();
+            let section_busy = statuses.iter().any(|s| matches!(s, Status::Busy(_)));
+            let section_done = statuses.iter().all(|s| matches!(s, Status::Done));
             // a section shows its files when there is something to do, or when opened by hand
             let expanded = self.is_open(g);
             {
@@ -3113,7 +3243,13 @@ impl Component for RenameWindow {
                                 )
                                 .into(),
                         );
-                    } else {
+                    } else if seasons.iter().all(|&s| {
+                        self.plans[s]
+                            .items
+                            .iter()
+                            .filter(|i| matches!(i.action, Action::Rename(_) | Action::Unchanged))
+                            .all(|i| matches!(self.video_status(i), Status::Done))
+                    }) {
                         cells.push(tick(row).into());
                     }
                     let name = plan.show.as_ref().map_or_else(|| plan.hint.name.clone(), |s| s.label());
@@ -3208,7 +3344,19 @@ impl Component for RenameWindow {
                             )
                             .into(),
                     );
-                } else if plan.error.is_none() {
+                } else if plan.error.is_none() && section_busy {
+                    cells.push(
+                        ProgressRing::new()
+                            .is_active(true)
+                            .width(14.0)
+                            .height(14.0)
+                            .grid_row(row)
+                            .grid_column(1)
+                            .horizontal_alignment(HorizontalAlignment::Center)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .into(),
+                    );
+                } else if plan.error.is_none() && section_done {
                     cells.push(tick(row).into());
                 }
                 // "Nocturne (2026, Apple TV) · Season 1", the whole folder in the tooltip
@@ -3310,16 +3458,35 @@ impl Component for RenameWindow {
                 (ep.is_none(), ep, !is_video(&it.src), file_name(&it.src))
             });
             // the files already named right: in their place among the others, with a tick
-            let fine_row = |cells: &mut Vec<View>, row: &mut i32, name: String| {
+            // in front: a tick when done; a video's subtitles still being found out: a ring; none
+            // to be had: ⚠; some to save (on their own rows): nothing
+            let fine_row = |cells: &mut Vec<View>, row: &mut i32, name: String, status: Status| {
                 *row += 1;
                 cells.push(line(*row));
-                cells.push(
-                    tick(*row)
-                        .grid_column_span(2)
-                        .horizontal_alignment(HorizontalAlignment::Left)
-                        .margin(Thickness::new(indent + 4.0, 0.0, 0.0, 0.0))
-                        .into(),
-                );
+                match status {
+                    Status::Done => cells.push(
+                        tick(*row)
+                            .grid_column_span(2)
+                            .horizontal_alignment(HorizontalAlignment::Left)
+                            .margin(Thickness::new(indent + 4.0, 0.0, 0.0, 0.0))
+                            .into(),
+                    ),
+                    Status::Busy(why) => cells.push(
+                        ProgressRing::new()
+                            .is_active(true)
+                            .width(14.0)
+                            .height(14.0)
+                            .grid_row(*row)
+                            .grid_column(1)
+                            .grid_column_span(2)
+                            .horizontal_alignment(HorizontalAlignment::Left)
+                            .margin(Thickness::new(indent + 4.0, 0.0, 0.0, 0.0))
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .tooltip(why),
+                    ),
+                    Status::Missing(why) => cells.push(warn(*row, indent, wrap(&note_text(&why), 50))),
+                    Status::Open => {}
+                }
                 cells.push(
                     TextBlock::new()
                         .grid_row(*row)
@@ -3352,7 +3519,24 @@ impl Component for RenameWindow {
                             // ran into another file: amber; just so you know: blue
                             let mut notes: Vec<(Level, String)> = note.iter().map(|n| (Level::Info, note_text(n))).collect();
                             notes.extend(clash_note(&item.clash));
-                            cells.extend(mark(row, notes, false));
+                            // its subtitles: still being found out (a ring), none to be had (⚠)
+                            let status = self.video_status(item);
+                            if let Status::Missing(why) = &status {
+                                notes.push((Level::Warning, note_text(why)));
+                            }
+                            match status {
+                                Status::Busy(why) if notes.is_empty() => cells.push(
+                                    ProgressRing::new()
+                                        .is_active(true)
+                                        .width(14.0)
+                                        .height(14.0)
+                                        .grid_row(row)
+                                        .grid_column(3)
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .tooltip(why),
+                                ),
+                                _ => cells.extend(mark(row, notes, false)),
+                            }
                         } else {
                             cells.push(warn(row, indent, note.as_deref().map(note_text).unwrap_or_default()));
                         }
@@ -3368,13 +3552,13 @@ impl Component for RenameWindow {
                             cells.push(target(&item.src, &new, row));
                         }
                     }
-                    None => fine_row(&mut cells, &mut row, old),
+                    None => fine_row(&mut cells, &mut row, old, self.video_status(item)),
                 }
                 for (c, sub) in item.companions.iter().enumerate() {
                     let timing = if self.config.timing.check { self.timing.get(&sub.from) } else { None };
                     let retime = matches!(timing, Some(Timing::Off { .. } | Timing::Unsure { .. }));
                     if sub.from == sub.to && !retime {
-                        fine_row(&mut cells, &mut row, file_name(&sub.from));
+                        fine_row(&mut cells, &mut row, file_name(&sub.from), Status::Done);
                         cells.extend(mark(row, timing_note(timing).into_iter().collect(), matches!(timing, Some(Timing::Checking))));
                         continue;
                     }
@@ -3391,14 +3575,10 @@ impl Component for RenameWindow {
                     for (code, _, _) in SUBTITLE_LANGUAGES {
                         let key = (item.src.clone(), *code);
                         // inside the video already: no row
-                        let Some(f) = self.fetched.get(&key).filter(|f| !matches!(f, Fetch::Inside)) else { continue };
+                        let Some(f) = self.fetched.get(&key).filter(|f| matches!(f, Fetch::Found { .. })) else { continue };
                         row += 1;
                         cells.push(line(row));
                         match f {
-                            Fetch::Searching => {
-                                cells.extend(mark(row, Vec::new(), true));
-                                cells.push(dim(format!("{} ({code})", tr("hledám", "looking")), row, indent));
-                            }
                             Fetch::Found { site, release, level, note, ext, .. } => {
                                 let (video, language) = (item.src.clone(), *code);
                                 let on = !self.fetch_unchecked.contains(&key);
@@ -3409,11 +3589,7 @@ impl Component for RenameWindow {
                                     cells.push(target(&item.src, &to, row));
                                 }
                             }
-                            Fetch::Inside => {}
-                            Fetch::Missing(why) => {
-                                cells.push(warn(row, indent, why.clone()));
-                                cells.push(dim(format!("{} ({code})", tr("titulky nenalezeny", "no subtitles")), row, indent));
-                            }
+                            _ => {}
                         }
                     }
                 }
@@ -3700,12 +3876,9 @@ impl Component for RenameWindow {
                     ));
                 }
             }
-            // episodes staying as they are that lack subtitles: looked for only when asked
+            // many episodes lacking subtitles (a whole library): looked for only when asked
             if self.config.subtitles.download && self.fetch_others > 0 && self.fetch_task.is_none() {
-                let what = match self.fetch_others {
-                    1 => tr("dílu beze změny chybí titulky, nehledají se", "episode staying as it is lacks subtitles; not looked for"),
-                    _ => tr("dílům beze změny chybí titulky, nehledají se", "episodes staying as they are lack subtitles; not looked for"),
-                };
+                let what = tr("dílům chybí titulky", "episodes lack subtitles");
                 bars.push(
                     Border::new()
                         .background(Color::argb(0x26, 0x00, 0x78, 0xD4))
@@ -3720,7 +3893,7 @@ impl Component for RenameWindow {
                                 .children((
                                     glyph_text("\u{E896}", 16.0, ThemeBrush::AccentText.into()).vertical_alignment(VerticalAlignment::Center),
                                     TextBlock::new().grid_column(1).text(format!("{} {what}", self.fetch_others)).vertical_alignment(VerticalAlignment::Center),
-                                    Button::new().grid_column(2).content(tr("Najít i pro ostatní", "Look for them too")).on_click(context.callback(|()| Msg::FetchAll)),
+                                    Button::new().grid_column(2).content(tr("Najít", "Find")).on_click(context.callback(|()| Msg::FetchAll)),
                                 )),
                         )
                         .into(),
@@ -3820,9 +3993,7 @@ impl Component for RenameWindow {
         if self.moving {
             // the system's own dialog shows the progress when it takes a while
             left_parts.push(ProgressRing::new().is_active(true).width(16.0).height(16.0).vertical_alignment(VerticalAlignment::Center).into());
-            left_parts.push(TextBlock::new().text(tr("Přejmenovávám…", "Renaming…")).vertical_alignment(VerticalAlignment::Center).into());
-        } else if !self.config.naming.rename {
-            // nothing moves when nothing is renamed
+            left_parts.push(TextBlock::new().text(tr("Pracuji…", "Working…")).vertical_alignment(VerticalAlignment::Center).into());
         } else if let Some(root) = &self.config.library.root
             && self.plans.iter().flat_map(|p| &p.items).any(|i| i.misplaced)
         {
@@ -3854,22 +4025,6 @@ impl Component for RenameWindow {
                     .into(),
             );
         }
-        // "Rename the episodes" (off: only their subtitles), in front of "Move into the library"
-        if !self.moving && self.plans.iter().flat_map(|p| &p.items).any(|i| is_video(&i.src)) {
-            left_parts.insert(
-                0,
-                CheckBox::new()
-                    .is_checked(self.config.naming.rename)
-                    .content(tr("Přejmenovat díly", "Rename episodes"))
-                    .is_enabled(!self.loading)
-                    .on_is_checked_changed(context.callback(|v: Option<bool>| Msg::RenameEpisodes(v.unwrap_or(false))))
-                    .tooltip(wrap(tr(
-                        "Odškrtnuté: díly zůstanou, jak jsou, a uloží se jen titulky (stažené, s opraveným časováním) pod jejich současnými názvy.",
-                        "Unchecked: the episodes stay as they are; only subtitles are saved (downloaded, with fixed timing) under their names now.",
-                    ), 50))
-                    .into(),
-            );
-        }
         // in front of "Move into the library": the subtitles' menu
         if let Some(m) = subtitles_menu
             && !self.moving
@@ -3884,37 +4039,33 @@ impl Component for RenameWindow {
             // a checkbox's text sits a little high next to a button's
             .margin(Thickness::new(0.0, 4.0, 8.0, 0.0))
             .children(left_parts);
+        // Two buttons, each doing its own part to the checked rows: the subtitles (found ones
+        // saved, timings fixed) and the renaming; either first, or only one of them.
+        let subtitles = self.fetch_writes().len() + self.retimes().len();
+        let count = |what: &str, n: usize| if n > 0 { format!("{what} ({n})") } else { what.to_string() };
         let footer = Grid::new()
             .grid_row(4)
             .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
             .column_spacing(8.0)
-            // Windows order, as in its dialogs: the main action first, Cancel last.
             .children((
                 left,
+                // as in Windows' dialogs the main one first; the one with something to do is blue
                 Button::new()
                     .grid_column(1)
                     .min_width(120.0)
-                    .style(ButtonStyle::Accent)
-                    .content({
-                        // named by what it does: renames, subtitles, or both
-                        let subtitles = self.fetch_writes().len() + self.retimes().len();
-                        let renames = rename.saturating_sub(subtitles);
-                        let what = match (renames > 0 || self.config.naming.rename && subtitles == 0, subtitles > 0 || !self.config.naming.rename) {
-                            (true, true) => tr("Provést", "Do it"),
-                            (false, true) => tr("Uložit titulky", "Save subtitles"),
-                            _ => tr("Přejmenovat", "Rename"),
-                        };
-                        if rename > 0 { format!("{what} ({rename})") } else { what.to_string() }
-                    })
+                    .style(if rename > 0 { ButtonStyle::Accent } else { ButtonStyle::Default })
+                    .content(count(tr("Přejmenovat", "Rename"), rename))
                     .is_enabled(!self.loading && !self.moving && rename > 0)
                     .on_click(context.callback(|()| Msg::Rename))
                     .tooltip("Ctrl+Enter"),
                 Button::new()
                     .grid_column(2)
                     .min_width(120.0)
-                    // nothing done yet: cancel; renamed (or undone): close
-                    .content(if self.notice.is_some() { tr("Zavřít", "Close") } else { tr("Zrušit", "Cancel") })
-                    .on_click(context.callback(|()| Msg::Cancel)),
+                    .style(if rename == 0 && subtitles > 0 { ButtonStyle::Accent } else { ButtonStyle::Default })
+                    .content(count(tr("Uložit titulky", "Save subtitles"), subtitles))
+                    .is_enabled(!self.loading && !self.moving && subtitles > 0)
+                    .on_click(context.callback(|()| Msg::SaveSubtitles))
+                    .tooltip("Ctrl+S"),
             ));
 
         let error = InfoBar::new()
@@ -3990,7 +4141,7 @@ impl Component for RenameWindow {
                     let control = k.modifiers.contains(InputModifiers::CONTROL)
                         || unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) } < 0;
                     let ours = match (k.key.0, control) {
-                        (0x0d, true) | (0x4f, true) | (0x74, _) => true,
+                        (0x0d, true) | (0x4f, true) | (0x53, true) | (0x74, _) => true,
                         (0x0d, false) | (0x1b, _) => own_format || (changing && k.key.0 == 0x1b),
                         _ => false,
                     };

@@ -59,8 +59,6 @@ pub struct Naming {
     pub keep_generic_titles: bool,
     /// A different file has the new name: keep both (number the new one) or replace it
     pub on_conflict: OnConflict,
-    /// Rename the episodes (off: only their subtitles are seen to)
-    pub rename: bool,
 }
 
 impl Default for Naming {
@@ -73,7 +71,6 @@ impl Default for Naming {
             ignore_minor_differences: true,
             keep_generic_titles: false,
             on_conflict: OnConflict::KeepBoth,
-            rename: true,
         }
     }
 }
