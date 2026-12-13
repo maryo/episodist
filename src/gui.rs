@@ -490,6 +490,90 @@ fn plan_all(engine: &Engine, s: &Settings, progress: &dyn Fn(usize, usize, &str)
 /// Values that cross from the background thread to the UI thread.
 type Slot<T> = Arc<Mutex<Option<T>>>;
 
+/// Subtitles looked for on titulky.com for a video, in one language.
+#[derive(Clone)]
+enum Fetch {
+    Searching,
+    /// Found: what for (release), how it fits (a note, and its importance), the file, the file
+    /// with fixed timing (when it needs fixing), its type ("srt")
+    Found { release: String, level: Level, note: String, bytes: Arc<Vec<u8>>, fixed: Option<Arc<Vec<u8>>>, ext: String },
+    /// None to be had (why)
+    Missing(String),
+}
+
+/// A video's episode to find subtitles for: the video, the show's IMDb id, season, episode.
+struct Wanted {
+    video: PathBuf,
+    imdb: String,
+    season: u32,
+    episode: u32,
+    language: &'static str,
+}
+
+/// Looks for subtitles on titulky.com (logged in with what is kept), one result at a time.
+fn fetch_subtitles(wanted: Vec<Wanted>, tolerance: i64, stop: &std::sync::atomic::AtomicBool, tell: &dyn Fn(PathBuf, &'static str, Fetch)) {
+    use episodist::subtitles::{candidates, pick};
+    use episodist::sync::Fit;
+    use episodist::titulky::{Language, Titulky};
+    let fail_all = |why: String| {
+        for w in &wanted {
+            tell(w.video.clone(), w.language, Fetch::Missing(why.clone()));
+        }
+    };
+    let Some((user, password)) = episodist::secrets::load("titulky.com").ok().flatten() else {
+        return fail_all(tr("Pro stahování se přihlas k titulky.com v nastavení.", "To download, log in to titulky.com in Settings.").into());
+    };
+    let site = Titulky::new();
+    if let Err(e) = site.login(&user, &password) {
+        return fail_all(format!("{e:#}"));
+    }
+    let mut seasons: HashMap<(String, u32), Result<Vec<episodist::titulky::Entry>, String>> = HashMap::new();
+    let seconds = |ms: i64| {
+        let s = format!("{:+.1} s", ms as f64 / 1000.0);
+        if czech() { s.replace('.', ",") } else { s }
+    };
+    for w in &wanted {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let list = seasons
+            .entry((w.imdb.clone(), w.season))
+            .or_insert_with(|| site.season(&w.imdb, w.season).map_err(|e| format!("{e:#}")))
+            .clone();
+        let language = if w.language == "sk" { Language::Slovak } else { Language::Czech };
+        let entries = match list {
+            Ok(l) => l,
+            Err(e) => {
+                tell(w.video.clone(), w.language, Fetch::Missing(e));
+                continue;
+            }
+        };
+        let name = file_name(&w.video);
+        let list = candidates(&entries, w.episode, language, &name);
+        if list.is_empty() {
+            tell(w.video.clone(), w.language, Fetch::Missing(tr("Na titulky.com k tomuhle dílu nejsou.", "titulky.com has none for this episode.").into()));
+            continue;
+        }
+        let reference = episodist::sync::reference_cached(&w.video).ok().flatten();
+        let fetch = match pick(&site, &list, reference.as_ref(), tolerance, 3) {
+            Ok(Some(t)) => {
+                let release = if t.entry.release.is_empty() { "?".to_string() } else { t.entry.release.clone() };
+                let from = format!("{} „{release}“.", tr("Z titulky.com, pro", "From titulky.com, for"));
+                let (level, note) = match &t.fit {
+                    Some(Fit::Fine) => (Level::Fine, format!("{from} {}", tr("Časování sedí.", "The timing fits."))),
+                    Some(Fit::Off { .. }) => (Level::Retime, format!("{from} {} {} {}", tr("Časování se srovná:", "The timing gets fixed:"), tr("posun", "shift"), seconds(t.shift))),
+                    _ => (Level::Info, format!("{from} {}", tr("Časování nejde ověřit (video nemá vlastní titulky).", "The timing cannot be checked (the video has no subtitles of its own)."))),
+                };
+                let ext = t.file.name.rsplit_once('.').map_or("srt", |(_, e)| e).to_lowercase();
+                Fetch::Found { release, level, note, bytes: Arc::new(t.file.bytes), fixed: t.fixed.map(Arc::new), ext }
+            }
+            Ok(None) => Fetch::Missing(format!("{} {} {}", tr("Na titulky.com jsou", "titulky.com has"), list.len(), tr("verze, žádná na video nesedí.", "versions, none fits the video."))),
+            Err(e) => Fetch::Missing(format!("{e:#}")),
+        };
+        tell(w.video.clone(), w.language, fetch);
+    }
+}
+
 /// How a subtitle file's timing fits its video.
 #[derive(Clone)]
 enum Timing {
@@ -638,7 +722,7 @@ enum Msg {
     Structure(Option<usize>),
     // renamed and moved (the system shows its dialog when it takes a while): what was done, the
     // subtitles with fixed timing (file, old one in the Recycle Bin) and their problems
-    Renamed(Slot<(Outcome, Vec<(PathBuf, PathBuf)>)>),
+    Renamed(Slot<(Outcome, Vec<(PathBuf, PathBuf)>, Vec<PathBuf>)>),
     // check the subtitles' timing (remembered); one result; the tolerance in ms (Settings)
     TimingCheck(bool),
     // the check is over (done or stopped); stop it; check the subtitles that stay as they are too
@@ -655,6 +739,12 @@ enum Msg {
     SettingsOpen,
     // empty the cache (Settings)
     CacheClear,
+    // download missing subtitles (remembered); one result; all looked for; one found on or off
+    FetchToggle(bool),
+    Fetched(Slot<(PathBuf, &'static str, Fetch)>),
+    FetchDone,
+    CheckFetch(PathBuf, &'static str, bool),
+    FetchStop,
     // Settings: a subtitle language on or off; the titulky.com login: name, password, log in,
     // logged in (as whom, or why not), log out
     SubtitleLanguage(&'static str, bool),
@@ -736,6 +826,12 @@ struct RenameWindow {
     login_busy: bool,
     logged_in: Option<String>,
     login_error: Option<String>,
+    /// Subtitles looked for on titulky.com, by video and language; those unchecked by hand
+    fetched: HashMap<(PathBuf, &'static str), Fetch>,
+    fetch_unchecked: std::collections::HashSet<(PathBuf, &'static str)>,
+    fetch_task: Option<ComponentTask>,
+    fetch_stop: Arc<std::sync::atomic::AtomicBool>,
+    fetch_total: usize,
     /// Renaming / moving (or undoing) in the background
     moving: bool,
     /// The renaming being undone (its files are shown where they come back)
@@ -1001,6 +1097,8 @@ impl RenameWindow {
                 .filter(|c| c.checked && c.from != c.to)
                 .count();
         let ok = items().filter(|i| matches!(i.action, Action::Unchanged)).count();
+        // subtitles found to download
+        let rename = rename + self.fetch_writes().len();
         // subtitles named right whose timing gets fixed
         let rename = rename
             + self.retimes().iter().filter(|(to, _)| items().flat_map(|i| &i.companions).any(|c| c.to == *to && c.from == c.to)).count();
@@ -1024,10 +1122,16 @@ impl RenameWindow {
             if !matches!(item.action, Action::Rename(_) | Action::Unchanged) || !is_video(&item.src) {
                 continue;
             }
-            // the subtitles being renamed or moved; the others only when asked for
-            for c in item.companions.iter().filter(|c| self.timing_all || c.from != c.to) {
-                if !self.timing.contains_key(&c.from) {
+            // the subtitles being renamed or moved; the others only when asked for, unless known
+            // to fit already (that is quick to tell)
+            for c in &item.companions {
+                if self.timing.contains_key(&c.from) {
+                    continue;
+                }
+                if self.timing_all || c.from != c.to {
                     todo.push((c.from.clone(), item.src.clone()));
+                } else if episodist::sync::known_to_fit(&c.from, &item.src, self.config.timing.tolerance_ms) {
+                    self.timing.insert(c.from.clone(), Timing::Fine);
                 }
             }
         }
@@ -1058,6 +1162,108 @@ impl RenameWindow {
             check_timing(todo, tolerance, &references, &stop, &tell);
             Msg::TimingDone
         }));
+    }
+
+    /// Looks on titulky.com for subtitles the episodes lack (in the languages wanted), in the
+    /// background; results come one by one.
+    fn start_fetch(&mut self, context: &ComponentContext<Self>) {
+        if !self.config.subtitles.download {
+            self.fetch_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.fetched.clear();
+            return;
+        }
+        if self.fetch_task.is_some() {
+            return;
+        }
+        // titulky.com has Czech and Slovak (English comes with OpenSubtitles)
+        let languages: Vec<&'static str> = self
+            .subtitle_languages()
+            .iter()
+            .filter_map(|l| SUBTITLE_LANGUAGES.iter().map(|(c, _, _)| *c).find(|c| c == l))
+            .filter(|c| *c != "en")
+            .collect();
+        let mut wanted = Vec::new();
+        for plan in &self.plans {
+            let Some(imdb) = plan.show.as_ref().and_then(|s| s.externals.imdb.clone()) else { continue };
+            for item in &plan.items {
+                if !matches!(item.action, Action::Rename(_) | Action::Unchanged) || !is_video(&item.src) {
+                    continue;
+                }
+                let Some(ep) = &item.episode else { continue };
+                for &language in &languages {
+                    let lang = if language == "sk" { episodist::titulky::Language::Slovak } else { episodist::titulky::Language::Czech };
+                    let key = (item.src.clone(), language);
+                    if self.fetched.contains_key(&key) || episodist::subtitles::has_subtitles(&item.src, lang) {
+                        continue;
+                    }
+                    wanted.push(Wanted { video: item.src.clone(), imdb: imdb.clone(), season: ep.season, episode: ep.episodes[0], language });
+                }
+            }
+        }
+        if wanted.is_empty() {
+            return;
+        }
+        for w in &wanted {
+            self.fetched.insert((w.video.clone(), w.language), Fetch::Searching);
+        }
+        self.fetch_total = wanted.len();
+        self.fetch_stop = Arc::default();
+        let stop = self.fetch_stop.clone();
+        let tolerance = self.config.timing.tolerance_ms;
+        let report = context.completion();
+        self.fetch_task = Some(context.spawn_background(move |_| {
+            let tell = |video: PathBuf, language: &'static str, f: Fetch| {
+                let _ = report.clone().complete(Msg::Fetched(Arc::new(Mutex::new(Some((video, language, f))))));
+            };
+            fetch_subtitles(wanted, tolerance, &stop, &tell);
+            Msg::FetchDone
+        }));
+    }
+
+    /// Where found subtitles go: next to the video's new name ("05 - Title.cs.srt"; without the
+    /// language code when codes are removed and only one language is wanted).
+    fn fetch_target(&self, item: &episodist::plan::Item, language: &str, ext: &str) -> Option<PathBuf> {
+        let video = match &item.action {
+            Action::Rename(dst) => dst.clone(),
+            _ => item.src.clone(),
+        };
+        let stem = video.file_stem()?.to_string_lossy().into_owned();
+        let name = if self.remove_language && self.subtitle_languages().len() == 1 {
+            format!("{stem}.{ext}")
+        } else {
+            format!("{stem}.{language}.{ext}")
+        };
+        Some(video.with_file_name(name))
+    }
+
+    /// Found subtitles to save (checked): where, and the file (with fixed timing when that is on).
+    fn fetch_writes(&self) -> Vec<(PathBuf, Arc<Vec<u8>>, Option<PathBuf>)> {
+        if !self.config.subtitles.download {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for item in self.plans.iter().flat_map(|p| &p.items) {
+            for (code, _, _) in SUBTITLE_LANGUAGES {
+                let key = (item.src.clone(), *code);
+                if let Some(Fetch::Found { bytes, fixed, ext, level, .. }) = self.fetched.get(&key)
+                    && !self.fetch_unchecked.contains(&key)
+                    && (item.checked || matches!(item.action, Action::Unchanged) || matches!(&item.action, Action::Rename(d) if *d == item.src))
+                    && let Some(to) = self.fetch_target(item, code, ext)
+                {
+                    let (file, fits) = match fixed {
+                        Some(f) if self.config.timing.check => (f.clone(), true),
+                        _ => (bytes.clone(), *level == Level::Fine),
+                    };
+                    // fitting: the video it fits (its name after renaming), to remember that
+                    let video = match &item.action {
+                        Action::Rename(dst) => dst.clone(),
+                        _ => item.src.clone(),
+                    };
+                    out.push((to, file, fits.then_some(video)));
+                }
+            }
+        }
+        out
     }
 
     /// The subtitle languages wanted (none chosen yet: the language of Windows).
@@ -1149,6 +1355,8 @@ impl RenameWindow {
         }
         let ops = operations(&self.plans);
         let retimes = self.retimes();
+        let writes = self.fetch_writes();
+        let tolerance = self.config.timing.tolerance_ms;
         let Some(engine) = self.engine.clone() else { return };
         self.moving = true;
         let owner = own_window().0 as isize;
@@ -1165,13 +1373,32 @@ impl RenameWindow {
                     Err(e) => out.errors.push(format!("{}: {e}", at.display())),
                 }
             }
-            Msg::Renamed(Arc::new(Mutex::new(Some((out, retimed)))))
+            // then the downloaded subtitles, next to the videos' new names
+            let mut created = Vec::new();
+            for (to, file, fits) in writes {
+                if let Some(dir) = to.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                let to = episodist::fsops::free_name(&to);
+                match std::fs::write(&to, file.as_slice()) {
+                    Ok(()) => {
+                        // checked against the video already: not checked again
+                        if let Some(video) = fits {
+                            episodist::sync::remember_fit(&to, &video, tolerance);
+                        }
+                        created.push(to);
+                    }
+                    Err(e) => out.errors.push(format!("{}: {e}", to.display())),
+                }
+            }
+            Msg::Renamed(Arc::new(Mutex::new(Some((out, retimed, created)))))
         }));
     }
 
-    fn after_rename(&mut self, out: Outcome, retimed: Vec<(PathBuf, PathBuf)>, context: &ComponentContext<Self>) {
+    fn after_rename(&mut self, out: Outcome, retimed: Vec<(PathBuf, PathBuf)>, created: Vec<PathBuf>, context: &ComponentContext<Self>) {
         let Outcome { moved: done, trashed, errors, in_bin } = out;
         let fixed = retimed.len();
+        let downloaded = created.len();
         let count = done.len();
         // Files given by name are known by their new names from now on; files moved into the
         // library are shown there (their folders), and what is gone (an emptied release folder) goes.
@@ -1190,8 +1417,8 @@ impl RenameWindow {
         self.paths.retain(|p| p.exists() && !(p.is_dir() && moved_from.contains(&p.as_path()) && dir_has_no_media(p)));
         let mut problems: Vec<String> = errors;
         if let Some(h) = &self.history {
-            match episodist::history::record(h, done, in_bin, retimed) {
-                Ok(()) if count + fixed > 0 => self.last_renamed = count + fixed,
+            match episodist::history::record(h, done, in_bin, retimed, created) {
+                Ok(()) if count + fixed + downloaded > 0 => self.last_renamed = count + fixed + downloaded,
                 Ok(()) => {}
                 Err(e) => problems.push(format!("{}: {e:#}", tr("nejde uložit pro vrácení", "cannot keep for undo"))),
             }
@@ -1221,10 +1448,15 @@ impl RenameWindow {
         if fixed > 0 {
             notice += &format!(" {} {fixed}.", tr("Srovnané časování titulků:", "Subtitle timings fixed:"));
         }
+        if downloaded > 0 {
+            notice += &format!(" {} {downloaded}.", tr("Stažené titulky:", "Subtitles downloaded:"));
+        }
         self.notice = Some(notice);
         // what is left (failed, unchecked) shows in the new plan; the timing is checked again
         // (the videos are not read again)
         self.timing.clear();
+        self.fetched.clear();
+        self.fetch_unchecked.clear();
         self.load(context);
         if !problems.is_empty() {
             self.error = Some(problems.join("\n"));
@@ -1268,6 +1500,7 @@ impl RenameWindow {
                     }
                 }
                 self.timing.clear();
+                self.fetched.clear();
                 // a library folder emptied by this is gone
                 self.paths.retain(|p| p.exists());
                 self.last_renamed = episodist::history::last(&h).map_or(0, |b| b.renames.len());
@@ -1665,6 +1898,11 @@ impl Component for RenameWindow {
             login_busy: false,
             logged_in: None,
             login_error: None,
+            fetched: HashMap::new(),
+            fetch_unchecked: Default::default(),
+            fetch_task: None,
+            fetch_stop: Arc::default(),
+            fetch_total: 0,
             moving: false,
             undoing: None,
             menu_task: None,
@@ -1729,6 +1967,7 @@ impl Component for RenameWindow {
                         self.plans = merge_by_target(planned.plans);
                         self.pending = planned.ambiguous;
                         self.start_timing(context);
+                        self.start_fetch(context);
                     }
                     Some(Err(e)) => self.error = Some(e),
                     None => {}
@@ -1750,6 +1989,7 @@ impl Component for RenameWindow {
             }
             Msg::Dropped(_) => {}
             Msg::Clear => {
+                self.fetched.clear();
                 self.paths.clear();
                 self.ignored.clear();
                 self.plans.clear();
@@ -2022,9 +2262,9 @@ impl Component for RenameWindow {
             }
             Msg::Structure(None) => {}
             Msg::Renamed(slot) => {
-                if let Some((out, retimed)) = take(&slot) {
+                if let Some((out, retimed, created)) = take(&slot) {
                     self.moving = false;
-                    self.after_rename(out, retimed, context);
+                    self.after_rename(out, retimed, created, context);
                 }
             }
             Msg::TimingCheck(on) => {
@@ -2093,6 +2333,33 @@ impl Component for RenameWindow {
                 self.login_error = None;
                 self.settings = true;
             }
+            Msg::FetchToggle(on) => {
+                if on != self.config.subtitles.download {
+                    self.config.subtitles.download = on;
+                    let _ = self.config.save(&self.config_path);
+                    self.start_fetch(context);
+                }
+            }
+            Msg::Fetched(slot) => {
+                if let Some((video, language, f)) = take(&slot) {
+                    self.fetched.insert((video, language), f);
+                }
+            }
+            Msg::FetchDone => {
+                self.fetch_task = None;
+                self.fetched.retain(|_, f| !matches!(f, Fetch::Searching));
+                if !self.fetch_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.start_fetch(context);
+                }
+            }
+            Msg::FetchStop => self.fetch_stop.store(true, std::sync::atomic::Ordering::Relaxed),
+            Msg::CheckFetch(video, language, on) => {
+                if on {
+                    self.fetch_unchecked.remove(&(video, language));
+                } else {
+                    self.fetch_unchecked.insert((video, language));
+                }
+            }
             Msg::SubtitleLanguage(code, on) => {
                 let mut list = self.subtitle_languages();
                 list.retain(|l| l != code);
@@ -2103,6 +2370,7 @@ impl Component for RenameWindow {
                 list.sort_by_key(|l| SUBTITLE_LANGUAGES.iter().position(|(c, _, _)| c == l));
                 self.config.subtitles.languages = list;
                 let _ = self.config.save(&self.config_path);
+                self.start_fetch(context);
             }
             Msg::LoginUser(t) => self.login_user = t,
             Msg::LoginPassword(t) => self.login_password = t,
@@ -2849,6 +3117,35 @@ impl Component for RenameWindow {
                     cells.push(cell(file_name(&sub.from), row, 1, false, indent));
                     cells.push(target(&sub.from, &sub.to, row));
                 }
+                // subtitles looked for on titulky.com: their own rows under the video
+                if self.config.subtitles.download {
+                    for (code, _, _) in SUBTITLE_LANGUAGES {
+                        let key = (item.src.clone(), *code);
+                        let Some(f) = self.fetched.get(&key) else { continue };
+                        row += 1;
+                        cells.push(line(row));
+                        match f {
+                            Fetch::Searching => {
+                                cells.extend(mark(row, Vec::new(), true));
+                                cells.push(dim(format!("titulky.com ({code})"), row, indent));
+                            }
+                            Fetch::Found { release, level, note, ext, .. } => {
+                                let (video, language) = (item.src.clone(), *code);
+                                let on = !self.fetch_unchecked.contains(&key);
+                                cells.push(check(on, row, indent, Box::new(move |v| Msg::CheckFetch(video.clone(), language, v))));
+                                cells.extend(mark(row, vec![(*level, note.clone())], false));
+                                cells.push(cell(format!("titulky.com: {release}"), row, 1, false, indent));
+                                if let Some(to) = self.fetch_target(item, code, ext) {
+                                    cells.push(target(&item.src, &to, row));
+                                }
+                            }
+                            Fetch::Missing(why) => {
+                                cells.push(warn(row, indent, why.clone()));
+                                cells.push(dim(format!("titulky.com ({code})"), row, indent));
+                            }
+                        }
+                    }
+                }
             }
         }
         // Files given by name that are no videos or subtitles: shown, so they are not silently gone.
@@ -3132,6 +3429,34 @@ impl Component for RenameWindow {
                     ));
                 }
             }
+            // looking for subtitles on titulky.com
+            let searching = self.fetched.values().filter(|f| matches!(f, Fetch::Searching)).count();
+            if searching > 0 && self.config.subtitles.download {
+                let total = self.fetch_total.max(searching);
+                let done = total - searching;
+                bars.push(
+                    Border::new()
+                        .background(Color::argb(0x26, 0x00, 0x78, 0xD4))
+                        .border_brush(ThemeBrush::CardStroke)
+                        .border_thickness(Thickness::uniform(1.0))
+                        .corner_radius(CornerRadius::uniform(6.0))
+                        .padding(Thickness::new(10.0, 6.0, 8.0, 6.0))
+                        .content(
+                            Grid::new()
+                                .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+                                .column_spacing(10.0)
+                                .children((
+                                    glyph_text("\u{E896}", 16.0, ThemeBrush::AccentText.into()).vertical_alignment(VerticalAlignment::Center),
+                                    StackPanel::new().grid_column(1).spacing(4.0).vertical_alignment(VerticalAlignment::Center).children((
+                                        TextBlock::new().text(format!("{} {done} / {total}", tr("Hledám titulky na titulky.com", "Looking for subtitles on titulky.com"))),
+                                        ProgressBar::new().maximum(total as f64).value(done as f64),
+                                    )),
+                                    Button::new().grid_column(2).content(tr("Zastavit", "Stop")).on_click(context.callback(|()| Msg::FetchStop)),
+                                )),
+                        )
+                        .into(),
+                );
+            }
             if !bars.is_empty() {
                 parts.push(StackPanel::new().spacing(6.0).children(bars).into());
             }
@@ -3147,33 +3472,53 @@ impl Component for RenameWindow {
 
         // Bottom: language codes, summary, buttons
         let (rename, _, _) = self.counts();
-        let language = if self.has_language_codes() {
-            Some(
-                CheckBox::new()
-                    .is_checked(self.remove_language)
-                    .content(tr("Odstranit kód jazyka", "Remove the language code"))
-                    .is_enabled(!self.loading)
-                    .on_is_checked_changed(context.callback(|v: Option<bool>| Msg::LanguageCode(v.unwrap_or(false))))
-                    .tooltip(wrap(tr("Z názvů titulků zmizí kód jazyka: „06 - Název.cs.srt“ → „06 - Název.srt“.", "The language code goes from the subtitles' names: “06 - Title.cs.srt” → “06 - Title.srt”."), 50)),
-            )
-        } else {
-            None
-        };
         let mut left_parts: Vec<View> = Vec::new();
-        // subtitles next to the videos: their timing can be checked (and fixed)
-        let has_subtitles = self.plans.iter().flat_map(|p| &p.items).any(|i| is_video(&i.src) && !i.companions.is_empty());
-        let timing_box: Option<View> = has_subtitles.then(|| {
-            let label = tr("Srovnat časování", "Fix the timing");
-            CheckBox::new()
-                .is_checked(self.config.timing.check)
-                .content(label)
-                .is_enabled(!self.loading)
-                .on_is_checked_changed(context.callback(|v: Option<bool>| Msg::TimingCheck(v.unwrap_or(false))))
-                .tooltip(wrap(tr(
+        // what to do with subtitles, in one button's menu: download the missing ones, fix the
+        // timing, leave out the language code
+        let has_videos = self.plans.iter().flat_map(|p| &p.items).any(|i| is_video(&i.src));
+        let subtitles_menu: Option<View> = has_videos.then(|| {
+            let option = |on: bool, cs: &'static str, en: &'static str, tip_cs: &'static str, tip_en: &'static str, msg: fn(bool) -> Msg| -> View {
+                CheckBox::new()
+                    .is_checked(on)
+                    .content(tr(cs, en))
+                    .on_is_checked_changed(context.callback(move |v: Option<bool>| msg(v.unwrap_or(false))))
+                    .tooltip(wrap(tr(tip_cs, tip_en), 50))
+            };
+            let mut items: Vec<View> = vec![
+                option(
+                    self.config.subtitles.download,
+                    "Stáhnout chybějící",
+                    "Download the missing ones",
+                    "Dílům bez titulků v jazycích z nastavení se najdou titulky na titulky.com; z několika verzí ty, které na video sedí nejlíp.",
+                    "Episodes without subtitles in the languages set in Settings get them from titulky.com; of several versions the one that fits the video best.",
+                    Msg::FetchToggle,
+                ),
+                option(
+                    self.config.timing.check,
+                    "Srovnat časování",
+                    "Fix the timing",
                     "Porovná titulky s titulky uvnitř videa (MKV) a opraví posun, úseky s jiným posunem i jinou snímkovou frekvenci. Titulky, které sedí, zůstanou, jak jsou. Původní půjdou do Koše.",
                     "Compares the subtitles with the video's own (MKV) and fixes a shift, parts with another shift and another frame rate. Subtitles that fit are left as they are. The old ones go to the Recycle Bin.",
-                ), 50))
-                .into()
+                    Msg::TimingCheck,
+                ),
+            ];
+            if self.has_language_codes() || self.config.subtitles.download {
+                items.push(option(
+                    self.remove_language,
+                    "Odstranit kód jazyka",
+                    "Remove the language code",
+                    "Z názvů titulků zmizí kód jazyka: „06 - Název.cs.srt“ → „06 - Název.srt“.",
+                    "The language code goes from the subtitles' names: “06 - Title.cs.srt” → “06 - Title.srt”.",
+                    Msg::LanguageCode,
+                ));
+            }
+            DropDownButton::new()
+                .content(StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
+                    FontIcon::new().glyph("\u{E7F0}").font_size(14.0),
+                    TextBlock::new().text(tr("Titulky", "Subtitles")),
+                )))
+                .is_enabled(!self.loading)
+                .flyout_with(Flyout::rich(StackPanel::new().spacing(4.0).children(items)).placement(FlyoutPlacement::Top))
         });
         if self.moving {
             // the system's own dialog shows the progress when it takes a while
@@ -3210,17 +3555,11 @@ impl Component for RenameWindow {
                     .into(),
             );
         }
-        // in front of "Move into the library": the timing, then (first) the language code; the
-        // more important ones stay next to the button
-        if let Some(t) = timing_box
+        // in front of "Move into the library": the subtitles' menu
+        if let Some(m) = subtitles_menu
             && !self.moving
         {
-            left_parts.insert(0, t);
-        }
-        if let Some(l) = language
-            && !self.moving
-        {
-            left_parts.insert(0, l);
+            left_parts.insert(0, m);
         }
         let left = StackPanel::new()
             .orientation(Orientation::Horizontal)

@@ -23,6 +23,9 @@ pub struct Batch {
     /// Subtitles whose timing was fixed: (the file, where the old one is in the Recycle Bin)
     #[serde(default)]
     pub retimed: Vec<(PathBuf, PathBuf)>,
+    /// Files made (downloaded subtitles): undo puts them in the Recycle Bin
+    #[serde(default)]
+    pub created: Vec<PathBuf>,
 }
 
 pub fn default_path() -> Option<PathBuf> {
@@ -49,13 +52,19 @@ fn save(path: &Path, batches: &[Batch]) -> Result<()> {
 }
 
 /// Keeps a renaming (nothing when nothing was done).
-pub fn record(path: &Path, renames: Vec<(PathBuf, PathBuf)>, trashed: Vec<(PathBuf, PathBuf)>, retimed: Vec<(PathBuf, PathBuf)>) -> Result<()> {
-    if renames.is_empty() && trashed.is_empty() && retimed.is_empty() {
+pub fn record(
+    path: &Path,
+    renames: Vec<(PathBuf, PathBuf)>,
+    trashed: Vec<(PathBuf, PathBuf)>,
+    retimed: Vec<(PathBuf, PathBuf)>,
+    created: Vec<PathBuf>,
+) -> Result<()> {
+    if renames.is_empty() && trashed.is_empty() && retimed.is_empty() && created.is_empty() {
         return Ok(());
     }
     let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let mut batches = load(path);
-    batches.push(Batch { time, renames, trashed, retimed });
+    batches.push(Batch { time, renames, trashed, retimed, created });
     let extra = batches.len().saturating_sub(KEEP);
     batches.drain(..extra);
     save(path, &batches)
@@ -76,6 +85,14 @@ pub fn undo_last(path: &Path, owner: isize, on_conflict: OnConflict) -> Result<(
     let Some(batch) = batches.pop() else { return Ok((0, Vec::new())) };
     let mut errors = Vec::new();
     let mut done = 0;
+    // downloaded subtitles go (to the Recycle Bin), first
+    let made: Vec<Op> = batch.created.iter().filter(|p| p.exists()).map(|p| Op::Trash(p.clone())).collect();
+    for r in fsops::perform(&made, owner).results {
+        match r {
+            Ok(()) => done += 1,
+            Err(e) => errors.push(e),
+        }
+    }
     // subtitles with fixed timing get their old timing back first (then the names)
     let back: Vec<(PathBuf, PathBuf)> = batch.retimed.iter().filter(|(p, bin)| p.exists() && bin.exists()).cloned().collect();
     for (p, bin) in &batch.retimed {
@@ -158,7 +175,7 @@ mod tests {
         std::fs::write(&c, "").unwrap();
         // as if a.mkv had become b.mkv, and x.mkv had become c.mkv but was removed since
         std::fs::remove_file(&c).unwrap();
-        record(&history, vec![(a.clone(), b.clone()), (dir.join("x.mkv"), c.clone())], vec![], vec![]).unwrap();
+        record(&history, vec![(a.clone(), b.clone()), (dir.join("x.mkv"), c.clone())], vec![], vec![], vec![]).unwrap();
         assert_eq!(last(&history).unwrap().renames.len(), 2);
         let (done, errors) = undo_last(&history, 0, OnConflict::KeepBoth).unwrap();
         assert_eq!(done, 1);
@@ -176,7 +193,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let history = dir.join("history.json");
         for i in 0..KEEP + 5 {
-            record(&history, vec![(PathBuf::from(format!("{i}")), PathBuf::from("x"))], vec![], vec![]).unwrap();
+            record(&history, vec![(PathBuf::from(format!("{i}")), PathBuf::from("x"))], vec![], vec![], vec![]).unwrap();
         }
         let batches = load(&history);
         assert_eq!(batches.len(), KEEP);
@@ -199,7 +216,7 @@ mod tests {
         let done = fsops::perform(&ops, 0);
         assert!(done.results[0].is_ok());
         assert_eq!(std::fs::read_to_string(&at).unwrap(), "new");
-        record(&history, vec![(new.clone(), at.clone())], done.trashed, vec![]).unwrap();
+        record(&history, vec![(new.clone(), at.clone())], done.trashed, vec![], vec![]).unwrap();
         // meanwhile another file took the old name
         std::fs::write(&new, "other").unwrap();
         let (n, errors) = undo_last(&history, 0, OnConflict::KeepBoth).unwrap();

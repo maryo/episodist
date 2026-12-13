@@ -493,7 +493,7 @@ fn rename(req: Request, rules: &Rules, config: &mut Config, config_path: &Path) 
         println!("Copies of files already there put in the Recycle Bin: {}", out.trashed);
     }
     if let Some(history) = episodist::history::default_path()
-        && let Err(e) = episodist::history::record(&history, out.moved, out.in_bin, vec![])
+        && let Err(e) = episodist::history::record(&history, out.moved, out.in_bin, vec![], vec![])
     {
         eprintln!("warning: cannot keep the names for undo: {e:#}");
     }
@@ -636,7 +636,7 @@ fn sync(paths: &[PathBuf], tolerance: i64, yes: bool, video: Option<&Path>, refe
     if !retimed.is_empty() {
         println!("To undo: episodist undo");
         if let Some(history) = episodist::history::default_path()
-            && let Err(e) = episodist::history::record(&history, vec![], vec![], retimed)
+            && let Err(e) = episodist::history::record(&history, vec![], vec![], retimed, vec![])
         {
             eprintln!("warning: cannot keep the old timing for undo: {e:#}");
         }
