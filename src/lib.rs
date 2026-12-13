@@ -9,3 +9,4 @@ pub mod naming;
 pub mod parse;
 pub mod plan;
 pub mod tvmaze;
+pub mod sync;

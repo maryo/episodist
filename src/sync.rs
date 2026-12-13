@@ -1,0 +1,369 @@
+//! Subtitle timing: compare subtitles with the video's own (in an MKV) and fix them when they are
+//! off. The alignment is alass (alass-core): one offset, or a few where the timing jumps (a cut
+//! scene, a longer intro), and a different frame rate (25 vs 23.976 fps).
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use alass_core::{TimeDelta, TimePoint, TimeSpan};
+use anyhow::{Context, Result, bail};
+use std::path::Path;
+
+/// One line of subtitles: its times (ms) and where they are written in the file.
+#[derive(Clone, Debug)]
+struct Cue {
+    start: i64,
+    end: i64,
+    /// Byte ranges of the start and end time in the file
+    at: (std::ops::Range<usize>, std::ops::Range<usize>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Format {
+    /// 00:01:02,345 --> 00:01:04,000
+    Srt,
+    /// 00:01:02.345 --> 00:01:04.000 (hours may be left out)
+    Vtt,
+    /// Dialogue: 0,0:01:02.34,0:01:04.00,…
+    Ass,
+}
+
+/// A subtitle file: the bytes as they are (any encoding) and its lines' times.
+pub struct Subtitles {
+    bytes: Vec<u8>,
+    format: Format,
+    cues: Vec<Cue>,
+}
+
+impl Subtitles {
+    pub fn read(path: &Path) -> Result<Subtitles> {
+        let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let format = match ext.as_str() {
+            "srt" => Format::Srt,
+            "vtt" => Format::Vtt,
+            "ass" | "ssa" => Format::Ass,
+            _ => bail!("cannot read the times of .{ext} subtitles"),
+        };
+        let cues = parse(&bytes, format);
+        if cues.is_empty() {
+            bail!("no subtitle lines found");
+        }
+        Ok(Subtitles { bytes, format, cues })
+    }
+
+    fn spans(&self) -> Vec<TimeSpan> {
+        self.cues.iter().map(|c| span(c.start, c.end)).collect()
+    }
+
+    /// The file with every line at its new times (ms); nothing else changes, byte for byte.
+    fn retimed(&self, times: &[(i64, i64)]) -> Vec<u8> {
+        let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+        for (c, &(start, end)) in self.cues.iter().zip(times) {
+            let original = |r: &std::ops::Range<usize>| String::from_utf8_lossy(&self.bytes[r.clone()]).into_owned();
+            edits.push((c.at.0.clone(), format_time(start.max(0), self.format, &original(&c.at.0))));
+            edits.push((c.at.1.clone(), format_time(end.max(0), self.format, &original(&c.at.1))));
+        }
+        edits.sort_by_key(|(r, _)| r.start);
+        let mut out = Vec::with_capacity(self.bytes.len());
+        let mut pos = 0;
+        for (r, text) in edits {
+            out.extend_from_slice(&self.bytes[pos..r.start]);
+            out.extend_from_slice(text.as_bytes());
+            pos = r.end;
+        }
+        out.extend_from_slice(&self.bytes[pos..]);
+        out
+    }
+}
+
+fn span(start: i64, end: i64) -> TimeSpan {
+    TimeSpan::new_safe(TimePoint::from(start), TimePoint::from(end.max(start + 1)))
+}
+
+fn parse(bytes: &[u8], format: Format) -> Vec<Cue> {
+    let mut cues = Vec::new();
+    match format {
+        Format::Srt | Format::Vtt => {
+            // hours optional (VTT), "," or "." before the milliseconds
+            let re = regex::bytes::Regex::new(
+                r"(?m)^[ \t]*((?:\d+:)?\d{1,2}:\d{2}[,.]\d{1,3})[ \t]*-->[ \t]*((?:\d+:)?\d{1,2}:\d{2}[,.]\d{1,3})",
+            )
+            .unwrap();
+            for c in re.captures_iter(bytes) {
+                let (a, b) = (c.get(1).unwrap(), c.get(2).unwrap());
+                if let (Some(s), Some(e)) = (time_ms(a.as_bytes()), time_ms(b.as_bytes())) {
+                    cues.push(Cue { start: s, end: e, at: (a.range(), b.range()) });
+                }
+            }
+        }
+        Format::Ass => {
+            let re = regex::bytes::Regex::new(r"(?m)^Dialogue:[^,\r\n]*,[ \t]*(\d+:\d{2}:\d{2}[.:]\d{1,3})[ \t]*,[ \t]*(\d+:\d{2}:\d{2}[.:]\d{1,3})").unwrap();
+            for c in re.captures_iter(bytes) {
+                let (a, b) = (c.get(1).unwrap(), c.get(2).unwrap());
+                if let (Some(s), Some(e)) = (time_ms(a.as_bytes()), time_ms(b.as_bytes())) {
+                    cues.push(Cue { start: s, end: e, at: (a.range(), b.range()) });
+                }
+            }
+        }
+    }
+    cues
+}
+
+/// "01:02:03,456", "02:03.456", "1:02:03.45" → ms
+fn time_ms(t: &[u8]) -> Option<i64> {
+    let t = std::str::from_utf8(t).ok()?;
+    let (main, frac) = t.rsplit_once([',', '.'])?;
+    let mut secs = 0i64;
+    for part in main.split(':') {
+        secs = secs * 60 + part.parse::<i64>().ok()?;
+    }
+    // "45" in 1:02:03.45 is hundredths
+    let ms = match frac.len() {
+        1 => frac.parse::<i64>().ok()? * 100,
+        2 => frac.parse::<i64>().ok()? * 10,
+        _ => frac[..3].parse::<i64>().ok()?,
+    };
+    Some(secs * 1000 + ms)
+}
+
+/// A time written the way `like` was (hours or not, digits of the fraction).
+fn format_time(ms: i64, format: Format, like: &str) -> String {
+    let (h, m, s, f) = (ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000);
+    match format {
+        Format::Srt => format!("{h:02}:{m:02}:{s:02},{f:03}"),
+        Format::Vtt if like.matches(':').count() == 1 && h == 0 => format!("{m:02}:{s:02}.{f:03}"),
+        Format::Vtt => format!("{h:02}:{m:02}:{s:02}.{f:03}"),
+        Format::Ass => format!("{h}:{m:02}:{s:02}.{:02}", f / 10),
+    }
+}
+
+/// The video's own subtitles to compare with: the times of its longest subtitle track (a track
+/// of forced lines only has a few). Text or pictures (PGS), only the times matter. None: the
+/// video has none (or is no MKV).
+pub fn reference_from_mkv(video: &Path) -> Result<Option<Reference>> {
+    use matroska_demuxer::{Frame, MatroskaFile, TrackType};
+    let ext = video.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if !matches!(ext.as_str(), "mkv" | "mka" | "webm") {
+        return Ok(None);
+    }
+    let file = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(video)?);
+    let mut mkv = MatroskaFile::open(file).map_err(|e| anyhow::anyhow!("{e}")).context("cannot read the video as MKV")?;
+    let scale = mkv.info().timestamp_scale().get() as f64 / 1e6;
+    let tracks: Vec<(u64, String, bool)> = mkv
+        .tracks()
+        .iter()
+        .filter(|t| t.track_type() == TrackType::Subtitle)
+        .map(|t| {
+            let label = [t.language_bcp47().or(t.language()), t.name()].into_iter().flatten().collect::<Vec<_>>().join(", ");
+            (t.track_number().get(), label, t.codec_id().contains("PGS"))
+        })
+        .collect();
+    if tracks.is_empty() {
+        return Ok(None);
+    }
+    let mut frames: std::collections::HashMap<u64, Vec<(i64, Option<i64>, usize)>> = Default::default();
+    let mut frame = Frame::default();
+    while mkv.next_frame(&mut frame).map_err(|e| anyhow::anyhow!("{e}"))? {
+        if tracks.iter().any(|(n, _, _)| *n == frame.track) {
+            let start = (frame.timestamp as f64 * scale) as i64;
+            let duration = frame.duration.map(|d| (d as f64 * scale) as i64);
+            frames.entry(frame.track).or_default().push((start, duration, frame.data.len()));
+        }
+    }
+    let mut best: Option<Reference> = None;
+    for (number, label, pictures) in tracks {
+        let mut list = frames.remove(&number).unwrap_or_default();
+        list.sort_by_key(|f| f.0);
+        let mut spans = Vec::new();
+        for (i, &(start, duration, size)) in list.iter().enumerate() {
+            let end = match duration {
+                Some(d) => start + d,
+                // pictures: shown until the next (often empty, clearing) one
+                None if pictures && size > 64 => list.get(i + 1).map_or(start + 2000, |n| n.0),
+                None if pictures => continue,
+                None => start + 2000,
+            };
+            spans.push(span(start, end));
+        }
+        if best.as_ref().is_none_or(|b| spans.len() > b.spans.len()) {
+            best = Some(Reference { spans, label: format!("track {number} ({label})") });
+        }
+    }
+    Ok(best.filter(|b| b.spans.len() >= 20))
+}
+
+impl Reference {
+    /// Another subtitle file to compare with (one known to fit the video).
+    pub fn from_subtitles(path: &Path) -> Result<Reference> {
+        let subs = Subtitles::read(path)?;
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        Ok(Reference { spans: subs.spans(), label: name })
+    }
+}
+
+/// What the subtitles are compared with.
+pub struct Reference {
+    spans: Vec<TimeSpan>,
+    /// "track 3 (en)"
+    pub label: String,
+}
+
+/// How the subtitles fit the video.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Fit {
+    /// Off by at most the tolerance: left as they are
+    Fine,
+    /// To be fixed: the most common shift (ms), how many parts with their own shift, a frame
+    /// rate change (e.g. 25 → 23.976)
+    Off { shift: i64, parts: usize, speed: Option<f64> },
+    /// The result is not to be trusted (little of it matches the video)
+    Unsure,
+}
+
+/// The fix found for a subtitle file.
+pub struct Sync {
+    pub fit: Fit,
+    /// How much of the subtitles' time overlaps the reference, before and after (0..1)
+    pub before: f64,
+    pub after: f64,
+    /// Each line's new times (ms)
+    times: Vec<(i64, i64)>,
+}
+
+impl Sync {
+    /// The fixed file (bytes).
+    pub fn fixed(&self, subs: &Subtitles) -> Vec<u8> {
+        subs.retimed(&self.times)
+    }
+}
+
+/// Frame rate changes worth trying (subtitles made for another frame rate drift away).
+const SPEEDS: &[f64] = &[1.0, 25.0 / 23.976, 23.976 / 25.0, 25.0 / 24.0, 24.0 / 25.0, 24.0 / 23.976, 23.976 / 24.0];
+
+/// Aligns `subs` to `reference`. `tolerance` (ms): a line moved by at most this much counts as fitting.
+pub fn align(subs: &Subtitles, reference: &Reference, tolerance: i64) -> Sync {
+    let list = subs.spans();
+    let before = overlap(&reference.spans, &list);
+    // a frame rate change first (as alass does): the scale with the best plain overlap
+    let scaled = |k: f64| -> Vec<TimeSpan> {
+        subs.cues.iter().map(|c| span((c.start as f64 * k) as i64, (c.end as f64 * k) as i64)).collect()
+    };
+    let speed = SPEEDS
+        .iter()
+        .copied()
+        .map(|k| {
+            let (_, score) = alass_core::align_nosplit(&reference.spans, &scaled(k), alass_core::overlap_scoring, alass_core::NoProgressHandler);
+            (k, score)
+        })
+        .fold((1.0, f64::MIN), |best, (k, s)| if s > best.1 * 1.01 { (k, s) } else { best })
+        .0;
+    let base = scaled(speed);
+    let (shifts, _) = alass_core::align(&reference.spans, &base, 7.0, Some(1.0), alass_core::standard_scoring, alass_core::NoProgressHandler);
+    // after the frame rate change: the shift of each line (the same within a part)
+    let shifts: Vec<i64> = shifts.iter().map(TimeDelta::as_i64).collect();
+    // each line's new times: rescaled (start and end alike), then shifted
+    let times: Vec<(i64, i64)> = subs
+        .cues
+        .iter()
+        .zip(&shifts)
+        .map(|(c, d)| ((c.start as f64 * speed).round() as i64 + d, (c.end as f64 * speed).round() as i64 + d))
+        .collect();
+    let deltas: Vec<i64> = subs.cues.iter().zip(&times).map(|(c, t)| (t.0 - c.start).abs().max((t.1 - c.end).abs())).collect();
+    let moved: Vec<TimeSpan> = times.iter().map(|&(a, b)| span(a, b)).collect();
+    let after = overlap(&reference.spans, &moved);
+    let worst = deltas.iter().copied().max().unwrap_or(0);
+    let fit = if worst <= tolerance {
+        Fit::Fine
+    } else if after < 0.5 || after < before {
+        Fit::Unsure
+    } else {
+        let shift = most_common(&shifts);
+        let parts = 1 + shifts.windows(2).filter(|w| (w[0] - w[1]).abs() > tolerance).count();
+        let speed = (speed != 1.0).then_some(speed);
+        if std::env::var_os("EPISODIST_DEBUG").is_some() {
+            eprintln!("speed {speed:?} parts {parts} shift {shift} worst {worst}");
+        }
+        if parts > 6 { Fit::Unsure } else { Fit::Off { shift, parts, speed } }
+    };
+    Sync { fit, before, after, times }
+}
+
+/// The share of the subtitles' time that lies within the reference's lines.
+fn overlap(reference: &[TimeSpan], list: &[TimeSpan]) -> f64 {
+    let mut refs: Vec<(i64, i64)> = reference.iter().map(|s| (s.start().as_i64(), s.end().as_i64())).collect();
+    refs.sort();
+    let (mut total, mut shared) = (0i64, 0i64);
+    for s in list {
+        let (a, b) = (s.start().as_i64(), s.end().as_i64());
+        total += b - a;
+        let first = refs.partition_point(|r| r.1 <= a);
+        for r in &refs[first..] {
+            if r.0 >= b {
+                break;
+            }
+            shared += r.1.min(b) - r.0.max(a);
+        }
+    }
+    if total == 0 { 0.0 } else { (shared as f64 / total as f64).min(1.0) }
+}
+
+/// The shift most lines have (rounded to 10 ms).
+fn most_common(deltas: &[i64]) -> i64 {
+    let mut counts: std::collections::HashMap<i64, usize> = Default::default();
+    for d in deltas {
+        *counts.entry((d / 10) * 10).or_default() += 1;
+    }
+    counts.into_iter().max_by_key(|&(d, n)| (n, -d.abs())).map_or(0, |(d, _)| d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SRT: &str = "1\r\n00:00:01,000 --> 00:00:02,500\r\nAhoj\r\n\r\n2\r\n00:01:00,000 --> 00:01:03,000\r\nČau\r\n";
+
+    #[test]
+    fn times_are_read_and_written_back_alike() {
+        let subs = Subtitles { bytes: SRT.as_bytes().to_vec(), format: Format::Srt, cues: parse(SRT.as_bytes(), Format::Srt) };
+        assert_eq!(subs.cues.len(), 2);
+        assert_eq!((subs.cues[1].start, subs.cues[1].end), (60_000, 63_000));
+        let out = String::from_utf8(subs.retimed(&[(2250, 3750), (61_250, 64_250)])).unwrap();
+        assert_eq!(out, SRT.replace("00:00:01,000 --> 00:00:02,500", "00:00:02,250 --> 00:00:03,750").replace("00:01:00,000 --> 00:01:03,000", "00:01:01,250 --> 00:01:04,250"));
+        let ass = "Dialogue: 0,0:00:01.00,0:00:02.50,Default,,0,0,0,,Ahoj\n";
+        let cues = parse(ass.as_bytes(), Format::Ass);
+        assert_eq!((cues[0].start, cues[0].end), (1000, 2500));
+        assert_eq!(format_time(61_250, Format::Ass, ""), "0:01:01.25");
+        assert_eq!(time_ms(b"02:03.456"), Some(123_456));
+    }
+
+    #[test]
+    fn finds_a_shift_and_leaves_what_fits() {
+        // a reference of 300 lines of varying length and gap
+        let mut refs = Vec::new();
+        let mut t = 5_000i64;
+        for i in 0..300 {
+            let len = 900 + (i * 377 % 2100);
+            refs.push((t, t + len));
+            t += len + 300 + (i * 211 % 1700);
+        }
+        let reference = Reference { spans: refs.iter().map(|&(a, b)| span(a, b)).collect(), label: String::new() };
+        let make = |shift: i64| {
+            let mut text = String::new();
+            for (i, (a, b)) in refs.iter().enumerate() {
+                let f = |ms: i64| format_time(ms, Format::Srt, "");
+                text += &format!("{}\n{} --> {}\nx\n\n", i + 1, f(a + shift), f(b + shift));
+            }
+            Subtitles { cues: parse(text.as_bytes(), Format::Srt), bytes: text.into_bytes(), format: Format::Srt }
+        };
+        let fits = align(&make(40), &reference, 150);
+        assert_eq!(fits.fit, Fit::Fine);
+        let off = align(&make(-1700), &reference, 150);
+        match off.fit {
+            Fit::Off { shift, parts, speed } => {
+                assert!((shift - 1700).abs() <= 20, "{shift}");
+                assert_eq!((parts, speed), (1, None));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(off.after > 0.9 && off.before < 0.5, "{} {}", off.before, off.after);
+    }
+}

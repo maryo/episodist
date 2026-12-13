@@ -96,6 +96,24 @@ enum Command {
     Formats,
     /// Give the files of the last renaming their names back
     Undo,
+    /// Check the timing of subtitles against the video's own subtitles (MKV) and fix it
+    Sync {
+        /// Subtitle files (the video is the one they are named after)
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// A line moved by at most this many milliseconds counts as fitting
+        #[arg(long, default_value_t = 150)]
+        tolerance: i64,
+        /// Write the fixed subtitles (the old ones go to the Recycle Bin)
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// The video to compare with (default: the one the subtitles are named after)
+        #[arg(long)]
+        video: Option<PathBuf>,
+        /// Compare with these subtitles instead of the video's (ones known to fit)
+        #[arg(long, conflicts_with = "video")]
+        reference: Option<PathBuf>,
+    },
     /// Add "Rename episodes" to the Explorer context menu (Windows 11; asks for admin once)
     Install,
     /// Take it out of the context menu again
@@ -181,6 +199,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             print_formats(&config);
             Ok(ExitCode::SUCCESS)
         }
+        Command::Sync { paths, tolerance, yes, video, reference } => sync(&paths, tolerance, yes, video.as_deref(), reference.as_deref()),
         Command::Install => install::install().map(|()| ExitCode::SUCCESS),
         Command::Uninstall => install::uninstall().map(|()| ExitCode::SUCCESS),
         Command::Undo => {
@@ -489,6 +508,78 @@ fn print_plan(plan: &GroupPlan, hint_source: &str) {
             Action::Skip(why) => println!("  ! {old}: {why}"),
         }
     }
+}
+
+/// `episodist sync`: how each subtitle file fits its video, fixed with --yes.
+fn sync(paths: &[PathBuf], tolerance: i64, yes: bool, video: Option<&Path>, reference: Option<&Path>) -> Result<ExitCode> {
+    use episodist::sync::{Fit, Subtitles, align, reference_from_mkv};
+    let mut failed = false;
+    // a video is read once for all its subtitles
+    let mut read_videos: std::collections::HashMap<PathBuf, episodist::sync::Reference> = Default::default();
+    for sub in paths {
+        println!("{}", file_name(sub));
+        let video = match reference {
+            Some(r) => Some(r.to_path_buf()),
+            None => video.map(Path::to_path_buf).or_else(|| episodist::plan::video_for_subtitle(sub)),
+        };
+        let Some(video) = video else {
+            println!("  ! no video named like it next to it");
+            failed = true;
+            continue;
+        };
+        let started = std::time::Instant::now();
+        let subs = match Subtitles::read(sub) {
+            Ok(s) => s,
+            Err(e) => {
+                println!("  ! {e:#}");
+                failed = true;
+                continue;
+            }
+        };
+        let read = |v: &Path| if reference.is_some() { episodist::sync::Reference::from_subtitles(v).map(Some) } else { reference_from_mkv(v) };
+        let reference = match read_videos.remove(&video).map(|r| Ok(Some(r))).unwrap_or_else(|| read(&video)) {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                println!("  ! the video has no subtitles of its own to compare with");
+                failed = true;
+                continue;
+            }
+            Err(e) => {
+                println!("  ! {}: {e:#}", file_name(&video));
+                failed = true;
+                continue;
+            }
+        };
+        let read = started.elapsed();
+        let result = align(&subs, &reference, tolerance);
+        let label = reference.label.clone();
+        read_videos.insert(video.clone(), reference);
+        let took = format!("read {:.1} s, aligned {:.1} s", read.as_secs_f64(), (started.elapsed() - read).as_secs_f64());
+        let overlap = format!("overlap {:.0} % → {:.0} %", result.before * 100.0, result.after * 100.0);
+        match &result.fit {
+            Fit::Fine => println!("  ✓ fits ({label}; {overlap}; {took})"),
+            Fit::Unsure => println!("  ? not sure ({label}; {overlap}; {took})"),
+            Fit::Off { shift, parts, speed } => {
+                let speed = speed.map(|s| format!(", frame rate × {s:.4}")).unwrap_or_default();
+                println!("  ⏱ off by {:+.2} s, {parts} part(s){speed} ({label}; {overlap}; {took})", *shift as f64 / 1000.0);
+                if yes {
+                    let fixed = result.fixed(&subs);
+                    let tmp = sub.with_extension("episodist-sync.tmp");
+                    std::fs::write(&tmp, fixed)?;
+                    let ops = [episodist::fsops::Op::Move { from: tmp.clone(), to: sub.clone(), replace: true }];
+                    match episodist::fsops::perform(&ops, 0).results.remove(0) {
+                        Ok(()) => println!("    fixed (the old file is in the Recycle Bin)"),
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&tmp);
+                            println!("    ! {e}");
+                            failed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS })
 }
 
 fn print_clash(clash: &Clash) {

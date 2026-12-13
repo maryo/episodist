@@ -246,7 +246,7 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<()> {
 }
 
 /// The video a subtitle belongs to ("X.mkv" for "X.cs.srt"), if it is in the same folder.
-fn video_for_subtitle(sub: &Path) -> Option<PathBuf> {
+pub fn video_for_subtitle(sub: &Path) -> Option<PathBuf> {
     let name = file_name(sub);
     let dir = sub.parent()?;
     list_dir(dir).ok()?.into_iter().find(|v| {

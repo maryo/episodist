@@ -6,7 +6,9 @@ license = "GPL-3.0-or-later"
 description = "Rename TV episodes and their subtitles using TVmaze"
 
 [dependencies]
+alass-core = "2"
 anyhow = "1"
+matroska-demuxer = "0.8"
 clap = { version = "4", features = ["derive"] }
 deunicode = "1"
 regex = "1"
