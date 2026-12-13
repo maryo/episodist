@@ -263,6 +263,29 @@ fn tip_icon(glyph: &str, size: f64, color: Brush, tip: String) -> View {
         .tooltip(tip)
 }
 
+/// A current name with the icon of what it is in front (a video, subtitles, subtitles to
+/// download), so every name starts in the same place; a name that is no video or subtitles has
+/// the icon's room empty.
+fn kind_name(icon: Option<(&str, Brush, f64)>, text: TextBlock) -> Grid {
+    let icon: View = match icon {
+        Some((glyph, color, opacity)) => glyph_text(glyph, 13.0, color).opacity(opacity).vertical_alignment(VerticalAlignment::Center).into(),
+        None => Border::new().into(),
+    };
+    Grid::new()
+        .columns([GridLength::Pixel(20.0), GridLength::STAR])
+        .vertical_alignment(VerticalAlignment::Center)
+        .children((icon, text.grid_column(1)))
+}
+
+/// The icon of a file's kind: a video, subtitles (grey), none.
+fn kind_icon(name: &str) -> Option<(&'static str, Brush, f64)> {
+    match episodist::plan::media_kind(Path::new(name)) {
+        Some(MediaKind::Video) => Some(("\u{E714}", ThemeBrush::PrimaryText.into(), 0.55)),
+        Some(MediaKind::Subtitle) => Some(("\u{E8A5}", ThemeBrush::PrimaryText.into(), 0.55)),
+        _ => None,
+    }
+}
+
 fn glyph_text(glyph: &str, size: f64, color: Brush) -> TextBlock {
     TextBlock::new().text(glyph).font_family("Segoe Fluent Icons, Segoe MDL2 Assets").font_size(size).foreground(color)
 }
@@ -3012,13 +3035,14 @@ impl Component for RenameWindow {
                 if let Some(Fetch::Found { site, release, ext, .. }) = self.fetched.get(&(item.src.clone(), *code))
                     && let Some(to) = self.fetch_shown(item, code, ext)
                 {
-                    need_old = need_old.max(site.chars().count() + 6 + release.chars().count());
+                    need_old = need_old.max(site.chars().count() + 3 + release.chars().count());
                     need_new = need_new.max(self.new_label(&item.src, &to).0.chars().count() + file_name(&to).chars().count());
                 }
             }
         }
         // never narrower than the column titles (all named right: nothing new to show)
-        let (need_old, need_new) = (need_old.max(16) as f64 * 7.4, need_new.max(12) as f64 * 7.8);
+        // (the current names have their kinds' icons in front: 20 px)
+        let (need_old, need_new) = (need_old.max(16) as f64 * 7.4 + 20.0, need_new.max(12) as f64 * 7.8);
         // first column: ▾ / ▸ to fold a show's section (none with one show)
         // shows with several seasons: one line for the show, its seasons under it (one more fold)
         let mut per_show: HashMap<String, Vec<usize>> = HashMap::new();
@@ -3058,15 +3082,16 @@ impl Component for RenameWindow {
         // A name; the whole of it in a tooltip, as long ones end with "…".
         // `indent`: the files of a season under its show sit a step further right
         let cell = |text: String, r: i32, column: i32, bold: bool, indent: f64| -> View {
-            TextBlock::new()
-                .grid_row(r)
-                .grid_column(column + 1)
-                .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
+            let t = TextBlock::new()
                 .text(text.clone())
                 .font_weight(if bold { FontWeight::SEMI_BOLD } else { FontWeight::NORMAL })
                 .text_trimming(TextTrimming::CharacterEllipsis)
-                .vertical_alignment(VerticalAlignment::Center)
-                .tooltip(text)
+                .vertical_alignment(VerticalAlignment::Center);
+            if column == 1 {
+                // a current name: its kind's icon in front
+                return kind_name(kind_icon(&text), t).grid_row(r).grid_column(2).margin(Thickness::new(indent, 0.0, 0.0, 0.0)).tooltip(text);
+            }
+            t.grid_row(r).grid_column(column + 1).margin(Thickness::new(indent, 0.0, 0.0, 0.0)).tooltip(text)
         };
         // the new name; a file that moves has its folder in front of it, in grey
         let target = |from: &Path, to: &Path, r: i32| -> View {
@@ -3104,28 +3129,22 @@ impl Component for RenameWindow {
         };
         // a name in grey: needs no renaming, or cannot be renamed
         let dim = |text: String, r: i32, indent: f64| -> View {
-            TextBlock::new()
-                .grid_row(r)
-                .grid_column(2)
-                .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
+            let t = TextBlock::new()
                 .text(text.clone())
                 .opacity(0.7)
                 .text_trimming(TextTrimming::CharacterEllipsis)
-                .vertical_alignment(VerticalAlignment::Center)
-                .tooltip(text)
-                .into()
+                .vertical_alignment(VerticalAlignment::Center);
+            kind_name(kind_icon(&text), t).grid_row(r).grid_column(2).margin(Thickness::new(indent, 0.0, 0.0, 0.0)).tooltip(text)
         };
         // a current name with a note under it in its tooltip (why it waits, why it cannot be renamed)
         let noted = |text: String, r: i32, indent: f64, grey: bool, why: &str| -> View {
-            TextBlock::new()
-                .grid_row(r)
-                .grid_column(2)
-                .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
+            let t = TextBlock::new()
                 .text(text.clone())
                 .opacity(if grey { 0.7 } else { 1.0 })
                 .text_trimming(TextTrimming::CharacterEllipsis)
-                .vertical_alignment(VerticalAlignment::Center)
-                .tooltip(format!("{text}\n\n{}", wrap(why, 44)))
+                .vertical_alignment(VerticalAlignment::Center);
+            let tip = format!("{text}\n\n{}", wrap(why, 44));
+            kind_name(kind_icon(&text), t).grid_row(r).grid_column(2).margin(Thickness::new(indent, 0.0, 0.0, 0.0)).tooltip(tip)
         };
         // (i) before the new name, its tooltip says why. Blue: just so you know (no title yet,
         // paired by guess). Amber (!): cannot be renamed.
@@ -3528,18 +3547,18 @@ impl Component for RenameWindow {
                         .margin(Thickness::new(indent + 4.0, 0.0, 0.0, 0.0))
                         .into(),
                 );
+                let t = TextBlock::new()
+                    .text(name.clone())
+                    .opacity(0.7)
+                    .text_trimming(TextTrimming::CharacterEllipsis)
+                    .vertical_alignment(VerticalAlignment::Center);
                 cells.push(
-                    TextBlock::new()
+                    kind_name(kind_icon(&name), t)
                         .grid_row(*row)
                         .grid_column(2)
                         .grid_column_span(3)
                         .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
-                        .text(name.clone())
-                        .opacity(0.7)
-                        .text_trimming(TextTrimming::CharacterEllipsis)
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .tooltip(name)
-                        .into(),
+                        .tooltip(name),
                 );
             };
             for (i, item) in order {
@@ -3645,26 +3664,20 @@ impl Component for RenameWindow {
                                 let on = !self.fetch_unchecked.contains(&key);
                                 cells.push(check(on, row, indent, Box::new(move |v| Msg::CheckFetch(video.clone(), language, v))));
                                 cells.extend(mark(row, vec![(*level, note.clone())], false));
-                                // not a file yet: "titulky.com (release) ⤓", the name in line with the files'
+                                // not a file yet: ⤓ "titulky.com (release)" (the files have their kinds' icons
+                                // there)
                                 let text = format!("{site} ({release})");
                                 let tip = format!("{} {site}, {} {release}", tr("Stáhnout z", "Download from"), tr("verze", "release"));
                                 cells.push(
-                                    StackPanel::new()
-                                        .orientation(Orientation::Horizontal)
-                                        .spacing(6.0)
-                                        .grid_row(row)
-                                        .grid_column(2)
-                                        .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
-                                        .vertical_alignment(VerticalAlignment::Center)
-                                        .children((
-                                            TextBlock::new()
-                                                .text(text)
-                                                .text_trimming(TextTrimming::CharacterEllipsis)
-                                                .vertical_alignment(VerticalAlignment::Center),
-                                            glyph_text("\u{E896}", 13.0, ThemeBrush::AccentText.into()).vertical_alignment(VerticalAlignment::Center),
-                                        ))
-                                        .tooltip(tip)
-                                        .into(),
+                                    kind_name(
+                                        Some(("\u{E896}", ThemeBrush::AccentText.into(), 1.0)),
+                                        TextBlock::new().text(text).text_trimming(TextTrimming::CharacterEllipsis).vertical_alignment(VerticalAlignment::Center),
+                                    )
+                                    .grid_row(row)
+                                    .grid_column(2)
+                                    .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
+                                    .tooltip(tip)
+                                    .into(),
                                 );
                                 if let Some(to) = self.fetch_shown(item, code, ext) {
                                     cells.push(target(&item.src, &to, row));
