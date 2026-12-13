@@ -228,6 +228,9 @@ fn wrap(text: &str, width: usize) -> String {
 }
 
 /// An icon as text in the icon font: unlike an icon element it shows its tooltip.
+/// Subtitle languages offered: code, Czech and English name.
+const SUBTITLE_LANGUAGES: &[(&str, &str, &str)] = &[("cs", "Čeština", "Czech"), ("sk", "Slovenština", "Slovak"), ("en", "Angličtina", "English")];
+
 /// The buttons in Settings are all this wide (the widest of them).
 const SETTINGS_BUTTON: f64 = 120.0;
 
@@ -652,6 +655,14 @@ enum Msg {
     SettingsOpen,
     // empty the cache (Settings)
     CacheClear,
+    // Settings: a subtitle language on or off; the titulky.com login: name, password, log in,
+    // logged in (as whom, or why not), log out
+    SubtitleLanguage(&'static str, bool),
+    LoginUser(String),
+    LoginPassword(String),
+    Login,
+    LoggedIn(Slot<Result<String, String>>),
+    Logout,
     SettingsClosed,
     Language(Option<usize>),
     GenericTitles(bool),
@@ -719,6 +730,12 @@ struct RenameWindow {
     settings: bool,
     /// Bytes in the cache folder (counted when Settings open)
     cache_size: u64,
+    /// The titulky.com login: as typed; logging in; who is logged in (kept), why not
+    login_user: String,
+    login_password: String,
+    login_busy: bool,
+    logged_in: Option<String>,
+    login_error: Option<String>,
     /// Renaming / moving (or undoing) in the background
     moving: bool,
     /// The renaming being undone (its files are shown where they come back)
@@ -1043,6 +1060,64 @@ impl RenameWindow {
         }));
     }
 
+    /// The subtitle languages wanted (none chosen yet: the language of Windows).
+    fn subtitle_languages(&self) -> Vec<String> {
+        if self.config.subtitles.languages.is_empty() {
+            vec![if czech() { "cs" } else { "en" }.to_string()]
+        } else {
+            self.config.subtitles.languages.clone()
+        }
+    }
+
+    /// Settings: who is logged in to titulky.com (and Log out), or the name and password to log in.
+    fn titulky_login(&self, context: &ViewContext<Self>) -> Grid {
+        let grid = Grid::new().columns([GridLength::STAR, GridLength::Auto]).column_spacing(12.0).row_spacing(6.0);
+        if let Some(user) = &self.logged_in {
+            return grid.children((
+                TextBlock::new().text(user.clone()).vertical_alignment(VerticalAlignment::Center),
+                Button::new()
+                    .grid_column(1)
+                    .min_width(SETTINGS_BUTTON)
+                    .content(tr("Odhlásit", "Log out"))
+                    .on_click(context.callback(|()| Msg::Logout)),
+            ));
+        }
+        let mut parts: Vec<View> = vec![
+            TextBox::new()
+                .placeholder_text(tr("Jméno (VIP účet)", "Name (VIP account)"))
+                .text(self.login_user.clone())
+                .on_text_changed(context.callback(|t: std::rc::Rc<str>| Msg::LoginUser(t.to_string())))
+                .into(),
+            PasswordBox::new()
+                .grid_row(1)
+                .placeholder_text(tr("Heslo", "Password"))
+                .on_password_changed(context.callback(|t: std::rc::Rc<str>| Msg::LoginPassword(t.to_string())))
+                .into(),
+            if self.login_busy {
+                ProgressRing::new().grid_column(1).is_active(true).width(20.0).height(20.0).into()
+            } else {
+                Button::new()
+                    .grid_column(1)
+                    .min_width(SETTINGS_BUTTON)
+                    .content(tr("Přihlásit", "Log in"))
+                    .on_click(context.callback(|()| Msg::Login))
+                    .into()
+            },
+        ];
+        if let Some(e) = &self.login_error {
+            parts.push(
+                TextBlock::new()
+                    .grid_row(2)
+                    .grid_column_span(2)
+                    .text(e.clone())
+                    .foreground(ThemeBrush::SystemCritical)
+                    .text_wrapping(TextWrapping::Wrap)
+                    .into(),
+            );
+        }
+        grid.rows([GridLength::Auto, GridLength::Auto, GridLength::Auto]).children(parts)
+    }
+
     /// The subtitle's timing is to be fixed (found off, or not sure: shown as a row to check).
     fn retime(&self, c: &episodist::plan::Companion) -> bool {
         self.config.timing.check && matches!(self.timing.get(&c.from), Some(Timing::Off { .. } | Timing::Unsure { .. }))
@@ -1356,7 +1431,7 @@ impl RenameWindow {
                 // one line each, its name on the left
                 Grid::new()
                     .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
-                    .rows([GridLength::Auto; 7])
+                    .rows([GridLength::Auto; 9])
                     .column_spacing(12.0)
                     .row_spacing(10.0)
                     .children(vec![
@@ -1422,9 +1497,33 @@ impl RenameWindow {
                             ])
                             .selected_index(Some(language))
                             .on_selection_changed(context.callback(Msg::Language)).grid_row(3).grid_column(1).horizontal_alignment(HorizontalAlignment::Stretch).into(),
-                        heading(tr("Tolerance časování", "Timing tolerance")).grid_row(4).vertical_alignment(VerticalAlignment::Center).into(),
-                        Slider::new()
+                        heading(tr("Jazyk titulků", "Subtitles in")).grid_row(4).vertical_alignment(VerticalAlignment::Center).into(),
+                        StackPanel::new()
                             .grid_row(4)
+                            .grid_column(1)
+                            .grid_column_span(2)
+                            .orientation(Orientation::Horizontal)
+                            .spacing(16.0)
+                            .children(
+                                SUBTITLE_LANGUAGES
+                                    .iter()
+                                    .map(|&(code, cs, en)| -> View {
+                                        CheckBox::new()
+                                            // a checkbox is 120 wide at least, three do not fit
+                                            .min_width(0.0)
+                                            .is_checked(self.subtitle_languages().iter().any(|l| l == code))
+                                            .content(tr(cs, en))
+                                            .on_is_checked_changed(context.callback(move |v: Option<bool>| Msg::SubtitleLanguage(code, v.unwrap_or(false))))
+                                            .into()
+                                    })
+                                    .collect::<Vec<View>>(),
+                            )
+                            .into(),
+                        heading("titulky.com").grid_row(5).vertical_alignment(VerticalAlignment::Top).margin(Thickness::new(0.0, 6.0, 0.0, 0.0)).into(),
+                        self.titulky_login(context).grid_row(5).grid_column(1).grid_column_span(2).into(),
+                        heading(tr("Tolerance časování", "Timing tolerance")).grid_row(6).vertical_alignment(VerticalAlignment::Center).into(),
+                        Slider::new()
+                            .grid_row(6)
                             .grid_column(1)
                             .minimum(50.0)
                             .maximum(500.0)
@@ -1433,7 +1532,7 @@ impl RenameWindow {
                             .vertical_alignment(VerticalAlignment::Center)
                             .on_value_changed(context.callback(Msg::Tolerance)).into(),
                         TextBlock::new()
-                            .grid_row(4)
+                            .grid_row(6)
                             .grid_column(2)
                             .text(format!("{} ms", self.config.timing.tolerance_ms))
                             .min_width(SETTINGS_BUTTON)
@@ -1442,9 +1541,9 @@ impl RenameWindow {
                                 "Tolerance: titulky sedí, když se žádná replika neliší o víc. Takové zůstanou, jak jsou.",
                                 "Tolerance: subtitles fit when no line is off by more. Those are left as they are.",
                             ), 50)).into(),
-                        heading(tr("Názvy dílů", "Episode titles")).grid_row(5).vertical_alignment(VerticalAlignment::Center).into(),
+                        heading(tr("Názvy dílů", "Episode titles")).grid_row(7).vertical_alignment(VerticalAlignment::Center).into(),
                         CheckBox::new()
-                            .grid_row(5)
+                            .grid_row(7)
                             .grid_column(1)
                             .grid_column_span(2)
                             .is_checked(!self.config.naming.keep_generic_titles)
@@ -1454,9 +1553,9 @@ impl RenameWindow {
                                 "Díl s názvem jako „Díl 3“ nebo „Odcinek 3“ dostane jen číslo; z „Kapitola 1: Kostky“ zbude „Kostky“.",
                                 "An episode called “Episode 3” or “Odcinek 3” gets only its number; “Chapter 1: Cubes” becomes “Cubes”.",
                             ), 50)).into(),
-                        heading(tr("Mezipaměť", "Cache")).grid_row(6).vertical_alignment(VerticalAlignment::Center).into(),
+                        heading(tr("Mezipaměť", "Cache")).grid_row(8).vertical_alignment(VerticalAlignment::Center).into(),
                         TextBlock::new()
-                            .grid_row(6)
+                            .grid_row(8)
                             .grid_column(1)
                             .text(format!("{} {}", tr("zabírá", "takes"), {
                                 let mb = self.cache_size as f64 / 1_048_576.0;
@@ -1469,7 +1568,7 @@ impl RenameWindow {
                                 "TVmaze answers, the videos' subtitle times and timing checks, so they need not be found again.",
                             ), 50)).into(),
                         Button::new()
-                            .grid_row(6)
+                            .grid_row(8)
                             .grid_column(2)
                             .min_width(SETTINGS_BUTTON)
                             .content(tr("Vymazat", "Empty"))
@@ -1561,6 +1660,11 @@ impl Component for RenameWindow {
             menu_busy: false,
             settings: false,
             cache_size: 0,
+            login_user: String::new(),
+            login_password: String::new(),
+            login_busy: false,
+            logged_in: None,
+            login_error: None,
             moving: false,
             undoing: None,
             menu_task: None,
@@ -1985,7 +2089,52 @@ impl Component for RenameWindow {
             }
             Msg::SettingsOpen => {
                 self.cache_size = episodist::tvmaze::cache_size();
+                self.logged_in = episodist::secrets::load("titulky.com").ok().flatten().map(|(user, _)| user);
+                self.login_error = None;
                 self.settings = true;
+            }
+            Msg::SubtitleLanguage(code, on) => {
+                let mut list = self.subtitle_languages();
+                list.retain(|l| l != code);
+                if on {
+                    list.push(code.to_string());
+                }
+                // in the order offered
+                list.sort_by_key(|l| SUBTITLE_LANGUAGES.iter().position(|(c, _, _)| c == l));
+                self.config.subtitles.languages = list;
+                let _ = self.config.save(&self.config_path);
+            }
+            Msg::LoginUser(t) => self.login_user = t,
+            Msg::LoginPassword(t) => self.login_password = t,
+            Msg::Login => {
+                if self.login_busy || self.login_user.is_empty() || self.login_password.is_empty() {
+                    return;
+                }
+                self.login_busy = true;
+                self.login_error = None;
+                let (user, password) = (self.login_user.clone(), std::mem::take(&mut self.login_password));
+                self.menu_task = Some(context.spawn_background(move |_| {
+                    // tried first, kept only when it works
+                    let done = episodist::titulky::Titulky::new()
+                        .login(&user, &password)
+                        .and_then(|()| episodist::secrets::save("titulky.com", &user, &password))
+                        .map(|()| user)
+                        .map_err(|e| format!("{e:#}"));
+                    Msg::LoggedIn(Arc::new(Mutex::new(Some(done))))
+                }));
+            }
+            Msg::LoggedIn(slot) => {
+                if let Some(done) = take(&slot) {
+                    self.login_busy = false;
+                    match done {
+                        Ok(user) => self.logged_in = Some(user),
+                        Err(e) => self.login_error = Some(e.trim_start_matches("titulky.com: ").to_string()),
+                    }
+                }
+            }
+            Msg::Logout => {
+                let _ = episodist::secrets::delete("titulky.com");
+                self.logged_in = None;
             }
             Msg::CacheClear => {
                 if let Err(e) = episodist::tvmaze::clear_cache() {

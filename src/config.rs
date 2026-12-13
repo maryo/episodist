@@ -21,6 +21,7 @@ pub struct Config {
     pub folders: Folders,
     pub library: Library,
     pub timing: Timing,
+    pub subtitles: SubtitleDownload,
     /// Shows chosen by hand when the name was ambiguous, keyed by the normalized show name.
     pub shows: BTreeMap<String, ShowRef>,
     pub advanced: Advanced,
@@ -35,6 +36,7 @@ impl Default for Config {
             folders: Folders::default(),
             library: Library::default(),
             timing: Timing::default(),
+            subtitles: SubtitleDownload::default(),
             shows: BTreeMap::new(),
             advanced: Advanced::default(),
         }
@@ -83,6 +85,16 @@ pub struct Library {
     pub structure: String,
     /// Move files into these folders (from Downloads, or from a wrong folder)
     pub move_files: bool,
+}
+
+/// Downloading subtitles.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubtitleDownload {
+    /// Download subtitles for episodes that have none (the window's checkbox)
+    pub download: bool,
+    /// The languages wanted ("cs", "sk", "en"); none set yet: the language of Windows
+    pub languages: Vec<String>,
 }
 
 /// Subtitle timing.
