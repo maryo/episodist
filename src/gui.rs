@@ -622,6 +622,8 @@ enum Msg {
     OnConflict(Option<usize>),
     // settings: open, closed, the language (0 as Windows, 1 Czech, 2 English), generic titles left out
     SettingsOpen,
+    // empty the cache (Settings)
+    CacheClear,
     SettingsClosed,
     Language(Option<usize>),
     GenericTitles(bool),
@@ -632,7 +634,7 @@ enum Msg {
     // pick folders with the system's dialog
     Browse,
     // the window got wider or narrower
-    Width(f64),
+    Size(f64, f64),
     // empty the list
     Clear,
     // give the files of the last renaming their names back
@@ -687,6 +689,8 @@ struct RenameWindow {
     menu_busy: bool,
     /// The settings dialog is open
     settings: bool,
+    /// Bytes in the cache folder (counted when Settings open)
+    cache_size: u64,
     /// Renaming / moving (or undoing) in the background
     moving: bool,
     /// The renaming being undone (its files are shown where they come back)
@@ -708,6 +712,8 @@ struct RenameWindow {
     changing: Option<usize>,
     /// The window's width: narrow, the buttons show only their icons
     width: f64,
+    /// … and height (Settings scroll within it)
+    height: f64,
     /// The window keeps a smallest size (set up once it exists)
     minimum_set: bool,
     /// Shows with several seasons folded by hand
@@ -1310,7 +1316,11 @@ impl RenameWindow {
         ContentDialog::new()
             .is_open(true)
             .title(tr("Nastavení", "Settings"))
-            .content(StackPanel::new().spacing(14.0).width(460.0).children((
+            // the sections scroll (a small window is lower than all of them); Close stays under them
+            .content(Grid::new().width(460.0).rows([GridLength::Auto, GridLength::Auto]).children((
+                ScrollViewer::new()
+                    .max_height((self.height - 200.0).max(160.0))
+                    .content(StackPanel::new().spacing(14.0).margin(Thickness::new(0.0, 0.0, 16.0, 0.0)).children((
                 StackPanel::new().spacing(6.0).children((
                     heading(tr("Nabídka po kliknutí pravým tlačítkem", "Right-click menu")),
                     Grid::new().columns([GridLength::STAR, GridLength::Auto]).column_spacing(12.0).children((
@@ -1399,11 +1409,39 @@ impl RenameWindow {
                         ))
                         .on_is_checked_changed(context.callback(|v: Option<bool>| Msg::GenericTitles(v.unwrap_or(false)))),
                 )),
+                StackPanel::new().spacing(6.0).children((
+                    heading(tr("Mezipaměť", "Cache")),
+                    Grid::new().columns([GridLength::STAR, GridLength::Auto]).column_spacing(12.0).children((
+                        TextBlock::new()
+                            .text(format!(
+                                "{} {}. {}",
+                                tr("Zabírá", "It takes"),
+                                {
+                                    let mb = self.cache_size as f64 / 1_048_576.0;
+                                    let s = if mb < 0.1 && self.cache_size > 0 { "< 0.1 MB".to_string() } else { format!("{mb:.1} MB") };
+                                    if czech() { s.replace('.', ",") } else { s }
+                                },
+                                tr(
+                                    "Odpovědi z TVmaze, časy titulků z videí a výsledky kontrol časování, aby se nemusely zjišťovat znovu.",
+                                    "TVmaze answers, the videos' subtitle times and timing checks, so they need not be found again.",
+                                ),
+                            ))
+                            .text_wrapping(TextWrapping::Wrap)
+                            .vertical_alignment(VerticalAlignment::Center),
+                        Button::new()
+                            .grid_column(1)
+                            .content(tr("Vymazat", "Empty"))
+                            .is_enabled(self.cache_size > 0)
+                            .on_click(context.callback(|()| Msg::CacheClear)),
+                    )),
+                )),
+                ))),
                 // its own Close, as wide as the window's Cancel (the dialog's would take half its width)
                 Button::new()
+                    .grid_row(1)
                     .horizontal_alignment(HorizontalAlignment::Right)
                     .min_width(120.0)
-                    .margin(Thickness::new(0.0, 8.0, 0.0, 0.0))
+                    .margin(Thickness::new(0.0, 16.0, 0.0, 0.0))
                     .content(tr("Zavřít", "Close"))
                     .on_click(context.callback(|()| Msg::SettingsClosed)),
             )))
@@ -1481,6 +1519,7 @@ impl Component for RenameWindow {
             menu: None,
             menu_busy: false,
             settings: false,
+            cache_size: 0,
             moving: false,
             undoing: None,
             menu_task: None,
@@ -1501,6 +1540,7 @@ impl Component for RenameWindow {
             error: None,
             changing: None,
             width: 780.0,
+            height: 540.0,
             minimum_set: false,
             show_open: HashMap::new(),
             pending: Vec::new(),
@@ -1576,12 +1616,13 @@ impl Component for RenameWindow {
                 self.open.clear();
                 self.show_open.clear();
             }
-            Msg::Width(w) => {
+            Msg::Size(w, h) => {
                 if !self.minimum_set {
                     self.minimum_set = true;
                     keep_minimum_size();
                 }
                 self.width = w;
+                self.height = h;
             }
             Msg::Browse => {
                 let start = self.paths.last().and_then(|p| if p.is_dir() { p.parent() } else { p.parent().and_then(Path::parent) });
@@ -1901,7 +1942,18 @@ impl Component for RenameWindow {
                 self.config.menu_offer_dismissed = true;
                 let _ = self.config.save(&self.config_path);
             }
-            Msg::SettingsOpen => self.settings = true,
+            Msg::SettingsOpen => {
+                self.cache_size = episodist::tvmaze::cache_size();
+                self.settings = true;
+            }
+            Msg::CacheClear => {
+                if let Err(e) = episodist::tvmaze::clear_cache() {
+                    self.error = Some(format!("{}: {e}", tr("Mezipaměť nejde vymazat", "Cannot empty the cache")));
+                }
+                // what this window keeps in memory goes too
+                self.references.lock().unwrap().clear();
+                self.cache_size = episodist::tvmaze::cache_size();
+            }
             Msg::SettingsClosed => {
                 self.settings = false;
                 let _ = self.config.save(&self.config_path);
@@ -1929,7 +1981,7 @@ impl Component for RenameWindow {
         // (a narrow window: their icons only, the names in tooltips)
         // (with "Undo renaming" there is one button more)
         let narrow = self.width < if self.last_renamed > 0 { 900.0 } else { 720.0 };
-        context.on_window_size(context.callback(|s: WindowSize| Msg::Width(s.width)));
+        context.on_window_size(context.callback(|s: WindowSize| Msg::Size(s.width, s.height)));
         let mut header_parts: Vec<View> = Vec::new();
         // Undo the last renaming (kept between runs).
         if self.last_renamed > 0 {

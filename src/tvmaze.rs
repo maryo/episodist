@@ -275,6 +275,31 @@ impl DiskCache {
     }
 }
 
+/// Bytes kept in the cache folder (TVmaze answers, subtitle times of videos, timing checks).
+pub fn cache_size() -> u64 {
+    fn size(dir: &std::path::Path) -> u64 {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| match e.metadata() {
+                Ok(m) if m.is_dir() => size(&e.path()),
+                Ok(m) => m.len(),
+                Err(_) => 0,
+            })
+            .sum()
+    }
+    DiskCache::default_dir().map_or(0, |d| size(&d))
+}
+
+/// Removes everything kept in the cache folder (it fills again as needed).
+pub fn clear_cache() -> std::io::Result<()> {
+    match DiskCache::default_dir() {
+        Some(d) if d.exists() => std::fs::remove_dir_all(d),
+        _ => Ok(()),
+    }
+}
+
 /// A client with the answers of earlier runs kept on disk (when there is a place for them).
 pub fn new_client(refresh: bool) -> Client {
     let client = Client::new().refresh(refresh);
