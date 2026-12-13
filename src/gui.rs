@@ -1323,7 +1323,10 @@ impl RenameWindow {
 
     /// Settings: the context menu entry, the language, generic titles.
     fn settings_view(&self, context: &ViewContext<Self>) -> ContentDialog {
-        let heading = |t: &'static str| TextBlock::new().text(t).font_weight(FontWeight::SEMI_BOLD);
+        // the names on the left, right-aligned next to what they name
+        let heading = |t: &'static str| {
+            TextBlock::new().text(t).font_weight(FontWeight::SEMI_BOLD).horizontal_alignment(HorizontalAlignment::Right)
+        };
         let (menu_text, menu_button): (&str, View) = match (self.menu, self.menu_busy) {
             (_, true) => (tr("Pracuji…", "Working…"), ProgressRing::new().is_active(true).width(20.0).height(20.0).into()),
             (Some(true), _) => (
@@ -1419,7 +1422,7 @@ impl RenameWindow {
                             ])
                             .selected_index(Some(language))
                             .on_selection_changed(context.callback(Msg::Language)).grid_row(3).grid_column(1).horizontal_alignment(HorizontalAlignment::Stretch).into(),
-                        heading(tr("Časování titulků", "Subtitle timing")).grid_row(4).vertical_alignment(VerticalAlignment::Center).into(),
+                        heading(tr("Tolerance časování", "Timing tolerance")).grid_row(4).vertical_alignment(VerticalAlignment::Center).into(),
                         Slider::new()
                             .grid_row(4)
                             .grid_column(1)
