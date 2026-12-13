@@ -244,8 +244,8 @@ pub fn hash(path: &Path) -> Result<String> {
     for at in [0, size - CHUNK] {
         f.seek(SeekFrom::Start(at))?;
         f.read_exact(&mut buf)?;
-        for w in buf.chunks_exact(8) {
-            sum = sum.wrapping_add(u64::from_le_bytes(w.try_into().unwrap()));
+        for w in buf.as_chunks::<8>().0 {
+            sum = sum.wrapping_add(u64::from_le_bytes(*w));
         }
     }
     Ok(format!("{sum:016x}"))
