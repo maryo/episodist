@@ -5,7 +5,8 @@ cd "$(dirname "$0")/.."
 target="${1:-windows}"; [ $# -gt 0 ] && shift
 docker build -q -t episodist-build build >/dev/null
 # OpenSubtitles' key for this app, built in when build/opensubtitles.key is there (kept out of git)
-key=""; [ -f build/opensubtitles.key ] && key="$(tr -d ' \n\r' < build/opensubtitles.key)"
+# (mixed with "episodist", so that it is not there as readable text; the program unmixes it)
+key=""; [ -f build/opensubtitles.key ] && key="$(python3 -c 'import sys; k=open(sys.argv[1]).read().strip().encode(); m=b"episodist"; print(bytes(c ^ m[i % len(m)] for i, c in enumerate(k)).hex())' build/opensubtitles.key)"
 run() {
     docker run --rm -v "$PWD:/work" \
         -e EPISODIST_OPENSUBTITLES_KEY="$key" \

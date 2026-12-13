@@ -38,11 +38,24 @@ const USER_AGENT: &str = concat!("Episodist v", env!("CARGO_PKG_VERSION"));
 const SEARCH_KEPT: std::time::Duration = std::time::Duration::from_secs(12 * 3600);
 const DOWNLOAD_KEPT: std::time::Duration = std::time::Duration::from_secs(60 * 86_400);
 
-/// The app's key for the API: built in (set when building), else from config.json.
+/// The app's key for the API: built in (set when building, mixed with "episodist" so that it is
+/// not readable text in the program), else from config.json.
 pub fn app_key(configured: &str) -> Option<String> {
-    let built = option_env!("EPISODIST_OPENSUBTITLES_KEY").unwrap_or_default();
-    let key = if built.is_empty() { configured } else { built };
-    (!key.trim().is_empty()).then(|| key.trim().to_string())
+    let built = built_key();
+    let key = if built.is_empty() { configured.trim().to_string() } else { built };
+    (!key.is_empty()).then_some(key)
+}
+
+/// The built-in key, unmixed ("" when none).
+pub fn built_key() -> String {
+    let hex = option_env!("EPISODIST_OPENSUBTITLES_KEY").unwrap_or_default();
+    let mask = b"episodist";
+    let bytes: Vec<u8> = (0..hex.len() / 2)
+        .filter_map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok())
+        .enumerate()
+        .map(|(i, b)| b ^ mask[i % mask.len()])
+        .collect();
+    String::from_utf8(bytes).unwrap_or_default()
 }
 
 impl OpenSubtitles {

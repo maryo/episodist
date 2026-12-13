@@ -1784,7 +1784,7 @@ impl RenameWindow {
                         heading("OpenSubtitles").grid_row(6).vertical_alignment(VerticalAlignment::Top).margin(Thickness::new(0.0, 6.0, 0.0, 0.0)).into(),
                         {
                             // the app's key (until one is built in), then the login (more downloads a day)
-                            let built_in = !option_env!("EPISODIST_OPENSUBTITLES_KEY").unwrap_or_default().is_empty();
+                            let built_in = !episodist::opensubtitles::built_key().is_empty();
                             let mut v: Vec<View> = Vec::new();
                             if !built_in {
                                 v.push(
