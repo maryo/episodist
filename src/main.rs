@@ -704,6 +704,12 @@ fn download_subtitles(paths: &[PathBuf], dry_run: bool, language: &str, rules: &
                 println!("= {name}: has subtitles");
                 continue;
             }
+            if let Ok(e) = episodist::sync::embedded(video)
+                && episodist::subtitles::inside_has(&e, language, config.subtitles.inside)
+            {
+                println!("= {name}: has subtitles inside the video");
+                continue;
+            }
             let reference = episodist::sync::reference_cached(video).ok().flatten();
             let found = sites.find(&mut memo, video, &imdb, ep.season, ep.episodes[0], language, &[language], reference.as_ref(), config.timing.tolerance_ms);
             match found.best {

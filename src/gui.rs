@@ -574,6 +574,8 @@ enum Fetch {
     Found { site: &'static str, release: String, level: Level, note: String, bytes: Arc<Vec<u8>>, fixed: Option<Arc<Vec<u8>>>, ext: String },
     /// None to be had (why)
     Missing(String),
+    /// The video has them inside (enough by the settings): nothing to do
+    Inside,
 }
 
 /// A video's episode to find subtitles for: the video, the show's IMDb id, season, episode.
@@ -588,6 +590,7 @@ struct Wanted {
 /// Looks for subtitles on the sites set up (titulky.com, OpenSubtitles), one result at a time.
 fn fetch_subtitles(
     wanted: Vec<Wanted>,
+    inside: episodist::config::Inside,
     opensubtitles_key: &str,
     tolerance: i64,
     stop: &std::sync::atomic::AtomicBool,
@@ -609,6 +612,13 @@ fn fetch_subtitles(
     for w in &wanted {
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             return;
+        }
+        // inside the video already (read once, then kept)
+        if let Ok(e) = episodist::sync::embedded(&w.video)
+            && episodist::subtitles::inside_has(&e, w.language, inside)
+        {
+            tell(w.video.clone(), w.language, Fetch::Inside);
+            continue;
         }
         // a language no site set up has
         let titulky = sites.titulky.is_some() && matches!(w.language, "cs" | "sk");
@@ -819,8 +829,9 @@ enum Msg {
     SettingsOpen,
     // empty the cache (Settings)
     CacheClear,
-    // Settings: a tab picked (by its name)
+    // Settings: a tab picked (by its name); whether subtitles inside the video are enough
     SettingsTab(String),
+    Inside(Option<usize>),
     // download missing subtitles (remembered); one result; all looked for; one found on or off
     FetchToggle(bool),
     Fetched(Slot<(PathBuf, &'static str, Fetch)>),
@@ -828,6 +839,8 @@ enum Msg {
     CheckFetch(PathBuf, &'static str, bool),
     FetchStop,
     FetchAll,
+    // the videos' insides read (subtitles in them): counted again
+    Inspected,
     // Settings: a subtitle language on or off; the titulky.com login: name, password, log in,
     // logged in (as whom, or why not), log out
     SubtitleLanguage(&'static str, bool),
@@ -920,6 +933,8 @@ struct RenameWindow {
     /// Also for the episodes that stay as they are (asked for); how many of those lack subtitles
     fetch_all: bool,
     fetch_others: usize,
+    /// Reading what subtitles the videos have inside (to count the episodes lacking them)
+    inspect_task: Option<ComponentTask>,
     /// Renaming / moving (or undoing) in the background
     moving: bool,
     /// The renaming being undone (its files are shown where they come back)
@@ -1270,6 +1285,7 @@ impl RenameWindow {
             self.subtitle_languages().iter().filter_map(|l| SUBTITLE_LANGUAGES.iter().map(|(c, _, _)| *c).find(|c| c == l)).collect();
         let mut wanted = Vec::new();
         let mut others = 0;
+        let mut unknown: Vec<PathBuf> = Vec::new();
         for plan in &self.plans {
             let Some(imdb) = plan.show.as_ref().and_then(|s| s.externals.imdb.clone()) else { continue };
             for item in &plan.items {
@@ -1285,7 +1301,13 @@ impl RenameWindow {
                     // the episodes being renamed or moved; the others only when asked for
                     let changes = matches!(&item.action, Action::Rename(d) if *d != item.src);
                     if !changes && !self.fetch_all {
-                        others += 1;
+                        // inside the video? (read before: known; else read in the background, then
+                        // counted)
+                        match episodist::sync::embedded_known(&item.src) {
+                            Some(e) if episodist::subtitles::inside_has(&e, language, self.config.subtitles.inside) => {}
+                            Some(_) => others += 1,
+                            None => unknown.push(item.src.clone()),
+                        }
                         continue;
                     }
                     wanted.push(Wanted { video: item.src.clone(), imdb: imdb.clone(), season: ep.season, episode: ep.episodes[0], language });
@@ -1293,6 +1315,26 @@ impl RenameWindow {
             }
         }
         self.fetch_others = others;
+        // videos not read yet: read (what subtitles they have inside), then counted again
+        unknown.sort();
+        unknown.dedup();
+        if !unknown.is_empty() && self.inspect_task.is_none() {
+            self.inspect_task = Some(context.spawn_background(move |_| {
+                let queue = Mutex::new(unknown.into_iter());
+                std::thread::scope(|scope| {
+                    for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8) {
+                        scope.spawn(|| {
+                            loop {
+                                let next = queue.lock().unwrap().next();
+                                let Some(video) = next else { return };
+                                let _ = episodist::sync::embedded(&video);
+                            }
+                        });
+                    }
+                });
+                Msg::Inspected
+            }));
+        }
         if wanted.is_empty() {
             return;
         }
@@ -1304,12 +1346,13 @@ impl RenameWindow {
         let stop = self.fetch_stop.clone();
         let tolerance = self.config.timing.tolerance_ms;
         let opensubtitles_key = self.config.subtitles.opensubtitles_key.clone();
+        let inside = self.config.subtitles.inside;
         let report = context.completion();
         self.fetch_task = Some(context.spawn_background(move |_| {
             let tell = |video: PathBuf, language: &'static str, f: Fetch| {
                 let _ = report.clone().complete(Msg::Fetched(Arc::new(Mutex::new(Some((video, language, f))))));
             };
-            fetch_subtitles(wanted, &opensubtitles_key, tolerance, &stop, &tell);
+            fetch_subtitles(wanted, inside, &opensubtitles_key, tolerance, &stop, &tell);
             Msg::FetchDone
         }));
     }
@@ -1730,7 +1773,7 @@ impl RenameWindow {
         // the lines of the tab shown (by their place in all of them), and where each goes
         let rows: Vec<i32> = match self.settings_tab {
             1 => vec![1, 2],
-            2 => vec![4, 5, 6, 7],
+            2 => vec![4, 10, 5, 6, 7],
             _ => vec![0, 3, 8, 9],
         };
         let at = |n: i32| rows.iter().position(|r| *r == n).unwrap_or(0) as i32;
@@ -1775,7 +1818,7 @@ impl RenameWindow {
                 // as high on every tab (the tallest one's), the names as wide: nothing moves when
                 // switching tabs
                 Grid::new()
-                    .min_height(300.0)
+                    .min_height(345.0)
                     .vertical_alignment(VerticalAlignment::Top)
                     .columns([GridLength::Pixel(130.0), GridLength::STAR, GridLength::Auto])
                     .rows(vec![GridLength::Auto; rows.len()])
@@ -1867,6 +1910,26 @@ impl RenameWindow {
                                     .collect::<Vec<View>>(),
                             )
                             .into()),
+                        (10, heading(tr("Uvnitř videa", "Inside the video")).grid_row(at(10)).vertical_alignment(VerticalAlignment::Center).into()),
+                        (10, ComboBox::new()
+                            .grid_row(at(10))
+                            .grid_column(1)
+                            .horizontal_alignment(HorizontalAlignment::Stretch)
+                            .items_source(vec![
+                                tr("Stačí", "Are enough").to_string(),
+                                tr("Stačí jen textové", "Only text ones are enough").to_string(),
+                                tr("Nestačí", "Are not enough").to_string(),
+                            ])
+                            .selected_index(Some(match self.config.subtitles.inside {
+                                episodist::config::Inside::Enough => 0,
+                                episodist::config::Inside::TextOnly => 1,
+                                episodist::config::Inside::Never => 2,
+                            }))
+                            .on_selection_changed(context.callback(Msg::Inside))
+                            .tooltip(wrap(tr(
+                                "Titulky uvnitř videa (MKV) ve zvoleném jazyce: když stačí, nic se nestahuje. Obrázkové (PGS) se počítají, jen když mají označený jazyk; některé televize je ale neukážou, pak zvol „jen textové“. „Nestačí“: titulky se stáhnou vedle videa vždy.",
+                                "Subtitles inside the video (MKV) in a wanted language: when they are enough, nothing is downloaded. Picture ones (PGS) count only when they say their language; some TVs do not show them, then pick “only text ones”. “Are not enough”: subtitles are downloaded next to the video all the same.",
+                            ), 50))),
                         (5, heading("titulky.com").grid_row(at(5)).vertical_alignment(VerticalAlignment::Top).margin(Thickness::new(0.0, 6.0, 0.0, 0.0)).into()),
                         (5, self.site_login("titulky.com", tr("Jméno (VIP účet)", "Name (VIP account)"), context).grid_row(at(5)).grid_column(1).grid_column_span(2).into()),
                         (6, heading("OpenSubtitles").grid_row(at(6)).vertical_alignment(VerticalAlignment::Top).margin(Thickness::new(0.0, 6.0, 0.0, 0.0)).into()),
@@ -2039,6 +2102,7 @@ impl Component for RenameWindow {
             fetch_total: 0,
             fetch_all: false,
             fetch_others: 0,
+            inspect_task: None,
             moving: false,
             undoing: None,
             menu_task: None,
@@ -2495,6 +2559,10 @@ impl Component for RenameWindow {
                 self.fetch_stop.store(true, std::sync::atomic::Ordering::Relaxed);
                 self.fetch_all = false;
             }
+            Msg::Inspected => {
+                self.inspect_task = None;
+                self.start_fetch(context);
+            }
             Msg::FetchAll => {
                 self.fetch_all = true;
                 self.start_fetch(context);
@@ -2563,6 +2631,21 @@ impl Component for RenameWindow {
                 self.config.subtitles.opensubtitles_key = k.trim().to_string();
                 let _ = self.config.save(&self.config_path);
             }
+            Msg::Inside(Some(i)) => {
+                let inside = match i {
+                    1 => episodist::config::Inside::TextOnly,
+                    2 => episodist::config::Inside::Never,
+                    _ => episodist::config::Inside::Enough,
+                };
+                if inside != self.config.subtitles.inside {
+                    self.config.subtitles.inside = inside;
+                    let _ = self.config.save(&self.config_path);
+                    // looked for again with the new rule
+                    self.fetched.clear();
+                    self.start_fetch(context);
+                }
+            }
+            Msg::Inside(None) => {}
             Msg::SettingsTab(name) => {
                 if let Some(i) = SETTINGS_TABS.iter().position(|(cs, en)| tr(cs, en) == name) {
                     self.settings_tab = i;
@@ -3285,7 +3368,8 @@ impl Component for RenameWindow {
                 if self.config.subtitles.download {
                     for (code, _, _) in SUBTITLE_LANGUAGES {
                         let key = (item.src.clone(), *code);
-                        let Some(f) = self.fetched.get(&key) else { continue };
+                        // inside the video already: no row
+                        let Some(f) = self.fetched.get(&key).filter(|f| !matches!(f, Fetch::Inside)) else { continue };
                         row += 1;
                         cells.push(line(row));
                         match f {
@@ -3303,6 +3387,7 @@ impl Component for RenameWindow {
                                     cells.push(target(&item.src, &to, row));
                                 }
                             }
+                            Fetch::Inside => {}
                             Fetch::Missing(why) => {
                                 cells.push(warn(row, indent, why.clone()));
                                 cells.push(dim(format!("{} ({code})", tr("titulky nenalezeny", "no subtitles")), row, indent));

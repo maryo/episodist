@@ -19,6 +19,8 @@ ureq = { version = "2", features = ["json", "cookies"] }
 # subtitles sites: their pages, and the archives subtitles come in
 scraper = "0.22"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# the language of subtitles inside a video that do not say it
+whatlang = "0.18"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

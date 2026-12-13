@@ -97,6 +97,21 @@ pub struct SubtitleDownload {
     pub languages: Vec<String>,
     /// OpenSubtitles' key for this app, when it is not built in
     pub opensubtitles_key: String,
+    /// Whether subtitles inside the video are enough (none downloaded then)
+    pub inside: Inside,
+}
+
+/// Subtitles inside a video (MKV), in a language wanted:
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Inside {
+    /// are enough (text, or pictures that say their language)
+    #[default]
+    Enough,
+    /// are enough when they are text (pictures: a TV may not show them)
+    TextOnly,
+    /// are not enough: subtitles are downloaded next to the video all the same
+    Never,
 }
 
 /// Subtitle timing.

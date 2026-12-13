@@ -136,59 +136,177 @@ fn format_time(ms: i64, format: Format, like: &str) -> String {
     }
 }
 
-/// The video's own subtitles to compare with: the times of its longest subtitle track (a track
-/// of forced lines only has a few). Text or pictures (PGS), only the times matter. None: the
-/// video has none (or is no MKV).
-pub fn reference_from_mkv(video: &Path) -> Result<Option<Reference>> {
+/// A subtitle track inside a video.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Track {
+    /// "cs", "en" … (None: not said, and not told by its text)
+    pub language: Option<String>,
+    /// Text (SRT, ASS…), not pictures (PGS, VobSub)
+    pub text: bool,
+    pub forced: bool,
+    /// The language was told from the text (the track did not say it)
+    pub guessed: bool,
+}
+
+/// What a video has inside: its subtitle tracks, and the times to compare subtitles with.
+#[derive(Clone, Default)]
+pub struct Embedded {
+    pub reference: Option<Reference>,
+    pub tracks: Vec<Track>,
+}
+
+/// "cze", "ces", "cs", "cs-CZ" → "cs"; "und", "" → None. Other codes as they are, lowercase.
+pub fn short_language(code: &str) -> Option<String> {
+    let c = code.trim().to_lowercase();
+    let c = c.split(['-', '_']).next().unwrap_or_default().to_string();
+    const TABLE: &[(&str, &str)] = &[
+        ("cze", "cs"), ("ces", "cs"), ("slo", "sk"), ("slk", "sk"), ("eng", "en"), ("ger", "de"), ("deu", "de"),
+        ("fre", "fr"), ("fra", "fr"), ("spa", "es"), ("ita", "it"), ("pol", "pl"), ("rus", "ru"), ("ukr", "uk"),
+        ("hun", "hu"), ("por", "pt"), ("dut", "nl"), ("nld", "nl"), ("swe", "sv"), ("dan", "da"), ("nor", "no"),
+        ("nob", "nb"), ("fin", "fi"), ("gre", "el"), ("ell", "el"), ("tur", "tr"), ("ara", "ar"), ("heb", "he"),
+        ("jpn", "ja"), ("kor", "ko"), ("chi", "zh"), ("zho", "zh"), ("cmn", "zh"), ("hin", "hi"), ("rum", "ro"),
+        ("ron", "ro"), ("bul", "bg"), ("hrv", "hr"), ("srp", "sr"), ("slv", "sl"), ("est", "et"), ("lav", "lv"),
+        ("lit", "lt"), ("tha", "th"), ("vie", "vi"), ("ind", "id"), ("may", "ms"), ("msa", "ms"), ("cat", "ca"),
+        ("ice", "is"), ("isl", "is"), ("per", "fa"), ("fas", "fa"), ("bos", "bs"), ("mac", "mk"), ("mkd", "mk"),
+        ("alb", "sq"), ("sqi", "sq"), ("geo", "ka"), ("kat", "ka"), ("arm", "hy"), ("hye", "hy"), ("baq", "eu"),
+        ("eus", "eu"), ("glg", "gl"), ("bel", "be"), ("aze", "az"), ("kaz", "kk"), ("uzb", "uz"), ("tam", "ta"),
+        ("tel", "te"), ("ben", "bn"), ("urd", "ur"), ("tgl", "tl"), ("fil", "tl"), ("afr", "af"), ("swa", "sw"),
+    ];
+    match c.as_str() {
+        "" | "und" | "mis" | "mul" | "zxx" => None,
+        _ => Some(TABLE.iter().find(|(l, _)| *l == c).map_or(c.clone(), |(_, s)| s.to_string())),
+    }
+}
+
+/// The language of subtitle lines (their text, as in the video: SRT text, or ASS events whose
+/// text is after the 8th comma and has {\tags}), when it can be told.
+fn language_of(lines: &[Vec<u8>], ass: bool) -> Option<String> {
+    let mut text = String::new();
+    for l in lines {
+        let l = String::from_utf8_lossy(l);
+        let t = if ass { l.splitn(9, ',').nth(8).unwrap_or_default().to_string() } else { l.into_owned() };
+        // no styling tags, no line breaks
+        let mut plain = String::new();
+        let mut depth = 0;
+        for c in t.chars() {
+            match c {
+                '{' | '<' => depth += 1,
+                '}' | '>' => depth = (depth - 1).max(0),
+                _ if depth == 0 => plain.push(c),
+                _ => {}
+            }
+        }
+        text.push_str(&plain.replace("\\N", " ").replace("\\n", " "));
+        text.push(' ');
+        if text.len() > 20_000 {
+            break;
+        }
+    }
+    let info = whatlang::detect(&text)?;
+    if std::env::var_os("EPISODIST_DEBUG").is_some() {
+        eprintln!("language: {:?} confidence {:.2} reliable {}", info.lang(), info.confidence(), info.is_reliable());
+    }
+    // close languages (Czech, Slovak) are told apart with less confidence; with a lot of text
+    // that is still right
+    if !info.is_reliable() && !(info.confidence() >= 0.5 && text.len() > 2000) {
+        return None;
+    }
+    short_language(info.lang().code())
+}
+
+/// The subtitle tracks of an MKV, and the times of its longest track to compare with (a track of
+/// forced lines only has a few). Text or pictures (PGS), only the times matter. A text track that
+/// does not say its language: told from its text.
+pub fn embedded_from_mkv(video: &Path) -> Result<Embedded> {
     use matroska_demuxer::{MatroskaFile, TrackType};
     let ext = video.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     if !matches!(ext.as_str(), "mkv" | "mka" | "webm") {
-        return Ok(None);
+        return Ok(Embedded::default());
     }
     let file = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(video)?);
     let mkv = MatroskaFile::open(file).map_err(|e| anyhow::anyhow!("{e}")).context("cannot read the video as MKV")?;
     let scale = mkv.info().timestamp_scale().get() as f64 / 1e6;
-    let tracks: Vec<(u64, String, bool)> = mkv
+    struct T {
+        number: u64,
+        label: String,
+        pictures: bool,
+        text: bool,
+        ass: bool,
+        forced: bool,
+        language: Option<String>,
+    }
+    let tracks: Vec<T> = mkv
         .tracks()
         .iter()
         .filter(|t| t.track_type() == TrackType::Subtitle)
         .map(|t| {
             let label = [t.language_bcp47().or(t.language()), t.name()].into_iter().flatten().collect::<Vec<_>>().join(", ");
-            (t.track_number().get(), label, t.codec_id().contains("PGS"))
+            let codec = t.codec_id();
+            T {
+                number: t.track_number().get(),
+                label,
+                pictures: codec.contains("PGS"),
+                text: codec.starts_with("S_TEXT"),
+                ass: codec.contains("ASS") || codec.contains("SSA"),
+                forced: t.flag_forced(),
+                language: t.language_bcp47().or(t.language()).and_then(short_language),
+            }
         })
         .collect();
     if tracks.is_empty() {
-        return Ok(None);
+        return Ok(Embedded::default());
     }
     drop(mkv);
-    // only the subtitle blocks are read; video and sound are skipped over without reading them
-    let wanted: Vec<u64> = tracks.iter().map(|(n, _, _)| *n).collect();
+    // only the subtitle blocks are read; video and sound are skipped over without reading them;
+    // of text tracks that do not say their language, also the text
+    let wanted: Vec<u64> = tracks.iter().map(|t| t.number).collect();
+    let keep: Vec<u64> = tracks.iter().filter(|t| t.text && t.language.is_none()).map(|t| t.number).collect();
     let mut frames: std::collections::HashMap<u64, Vec<(i64, Option<i64>, usize)>> = Default::default();
-    for b in subtitle_blocks(video, &wanted)? {
+    let mut texts: std::collections::HashMap<u64, Vec<Vec<u8>>> = Default::default();
+    for b in subtitle_blocks(video, &wanted, &keep)? {
         let start = (b.time as f64 * scale) as i64;
         let duration = b.duration.map(|d| (d as f64 * scale) as i64);
         frames.entry(b.track).or_default().push((start, duration, b.size));
+        if !b.data.is_empty() {
+            texts.entry(b.track).or_default().push(b.data);
+        }
     }
     let mut best: Option<Reference> = None;
-    for (number, label, pictures) in tracks {
-        let mut list = frames.remove(&number).unwrap_or_default();
+    let mut out = Vec::new();
+    for t in tracks {
+        let mut list = frames.remove(&t.number).unwrap_or_default();
         list.sort_by_key(|f| f.0);
         let mut spans = Vec::new();
         for (i, &(start, duration, size)) in list.iter().enumerate() {
             let end = match duration {
                 Some(d) => start + d,
                 // pictures: shown until the next (often empty, clearing) one
-                None if pictures && size > 64 => list.get(i + 1).map_or(start + 2000, |n| n.0),
-                None if pictures => continue,
+                None if t.pictures && size > 64 => list.get(i + 1).map_or(start + 2000, |n| n.0),
+                None if t.pictures => continue,
                 None => start + 2000,
             };
             spans.push(span(start, end));
         }
+        let (language, guessed) = match t.language {
+            Some(l) => (Some(l), false),
+            None if t.text => {
+                let l = texts.get(&t.number).and_then(|lines| language_of(lines, t.ass));
+                let g = l.is_some();
+                (l, g)
+            }
+            None => (None, false),
+        };
+        out.push(Track { language, text: t.text, forced: t.forced, guessed });
         if best.as_ref().is_none_or(|b| spans.len() > b.spans.len()) {
-            best = Some(Reference { spans, label: format!("track {number} ({label})") });
+            best = Some(Reference { spans, label: format!("track {} ({})", t.number, t.label) });
         }
     }
-    Ok(best.filter(|b| b.spans.len() >= 20))
+    Ok(Embedded { reference: best.filter(|b| b.spans.len() >= 20), tracks: out })
+}
+
+/// The times to compare subtitles with: the video's longest subtitle track (None: it has none).
+pub fn reference_from_mkv(video: &Path) -> Result<Option<Reference>> {
+    Ok(embedded_from_mkv(video)?.reference)
 }
 
 impl Reference {
@@ -200,55 +318,61 @@ impl Reference {
     }
 }
 
-/// The video's own subtitle times, kept on disk: a video is read only once (it takes a while),
-/// until it changes. Kept for half a year since last used.
-pub fn reference_cached(video: &Path) -> Result<Option<Reference>> {
-    let meta = std::fs::metadata(video).with_context(|| format!("cannot read {}", video.display()))?;
-    let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
-    let name = video.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    // the name, size and time tell the video (also after it was moved or renamed: then read again)
-    let key = format!("{}|{}|{modified}", name.to_lowercase(), meta.len());
-    let dir = crate::tvmaze::DiskCache::default_dir().map(|d| d.join("subtitle-times"));
-    let file = dir.as_ref().map(|d| {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in key.bytes() {
-            h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
-        }
-        d.join(format!("{h:016x}.json"))
-    });
-    if let Some(f) = &file
-        && let Ok(text) = std::fs::read_to_string(f)
-        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
-        && v["key"] == key.as_str()
-    {
-        // used: kept longer
-        let _ = std::fs::File::options().write(true).open(f).and_then(|h| h.set_modified(std::time::SystemTime::now()));
-        if v["none"].as_bool() == Some(true) {
-            return Ok(None);
-        }
-        let spans = v["spans"].as_array().map(|a| {
-            a.iter().filter_map(|p| Some(span(p[0].as_i64()?, p[1].as_i64()?))).collect::<Vec<_>>()
-        });
-        if let Some(spans) = spans {
-            return Ok(Some(Reference { spans, label: v["label"].as_str().unwrap_or_default().to_string() }));
-        }
+/// What a video has inside (subtitle tracks, their times), kept on disk: a video is read only
+/// once (it takes a while), until it changes. Kept for half a year since last used.
+pub fn embedded(video: &Path) -> Result<Embedded> {
+    if let Some(e) = embedded_known(video) {
+        return Ok(e);
     }
-    let found = reference_from_mkv(video)?;
-    if let (Some(dir), Some(f)) = (&dir, &file) {
-        let value = match &found {
-            Some(r) => serde_json::json!({
-                "key": key,
-                "label": r.label,
-                "spans": r.spans.iter().map(|s| [s.start().as_i64(), s.end().as_i64()]).collect::<Vec<_>>(),
-            }),
-            None => serde_json::json!({ "key": key, "none": true }),
-        };
+    let found = embedded_from_mkv(video)?;
+    if let Some((key, f)) = embedded_file(video) {
+        let value = serde_json::json!({
+            "key": key,
+            "label": found.reference.as_ref().map(|r| r.label.clone()),
+            "spans": found.reference.as_ref().map(|r| r.spans.iter().map(|s| [s.start().as_i64(), s.end().as_i64()]).collect::<Vec<_>>()),
+            "tracks": found.tracks,
+        });
         // a cache that cannot be written is no cache, not an error
-        let _ = std::fs::create_dir_all(dir);
-        let _ = std::fs::write(f, value.to_string());
-        forget_old(dir);
+        if let Some(dir) = f.parent() {
+            let _ = std::fs::create_dir_all(dir);
+            let _ = std::fs::write(&f, value.to_string());
+            forget_old(dir);
+        }
     }
     Ok(found)
+}
+
+/// What a video has inside, when it was read before (nothing is read now).
+pub fn embedded_known(video: &Path) -> Option<Embedded> {
+    let (key, f) = embedded_file(video)?;
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&f).ok()?).ok()?;
+    if v["key"] != key.as_str() {
+        return None;
+    }
+    // used: kept longer
+    let _ = std::fs::File::options().write(true).open(&f).and_then(|h| h.set_modified(std::time::SystemTime::now()));
+    let reference = v["spans"].as_array().map(|a| Reference {
+        spans: a.iter().filter_map(|p| Some(span(p[0].as_i64()?, p[1].as_i64()?))).collect(),
+        label: v["label"].as_str().unwrap_or_default().to_string(),
+    });
+    let tracks = serde_json::from_value(v["tracks"].clone()).unwrap_or_default();
+    Some(Embedded { reference, tracks })
+}
+
+/// The video's kept file: its key (name, size, time; "v2": with the tracks) and where.
+fn embedded_file(video: &Path) -> Option<(String, std::path::PathBuf)> {
+    let key = format!("v2|{}", file_key(video));
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key.bytes() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+    }
+    let dir = crate::tvmaze::DiskCache::default_dir()?.join("subtitle-times");
+    Some((key, dir.join(format!("{h:016x}.json"))))
+}
+
+/// The video's own subtitle times (kept on disk, see `embedded`).
+pub fn reference_cached(video: &Path) -> Result<Option<Reference>> {
+    Ok(embedded(video)?.reference)
 }
 
 /// What tells a file apart for the kept results: name, size, time.
@@ -308,12 +432,14 @@ struct Block {
     time: i64,
     duration: Option<i64>,
     size: usize,
+    /// The block's content, for the tracks asked for (else empty)
+    data: Vec<u8>,
 }
 
 /// The blocks of `tracks` in an MKV, read straight from the file: of every other block only its
 /// first bytes (the track number) are read, the rest is skipped. Reading a whole video through a
 /// demuxer copies every frame and takes ~15 s for 4 GB; this reads a few MB.
-fn subtitle_blocks(path: &Path, tracks: &[u64]) -> Result<Vec<Block>> {
+fn subtitle_blocks(path: &Path, tracks: &[u64], keep: &[u64]) -> Result<Vec<Block>> {
     use std::io::{BufRead, BufReader, Read};
     const SEGMENT: u32 = 0x1853_8067;
     const CLUSTER: u32 = 0x1F43_B675;
@@ -377,14 +503,24 @@ fn subtitle_blocks(path: &Path, tracks: &[u64]) -> Result<Vec<Block>> {
             self.pos += n;
             Ok(())
         }
-        /// A block's header: track, time relative to its cluster; the rest skipped.
-        fn block(&mut self, size: u64) -> std::io::Result<(u64, i64)> {
+        /// A block's header: track, time relative to its cluster; its content when its track is
+        /// in `keep` (a subtitle line, short), else skipped.
+        fn block(&mut self, size: u64, keep: &[u64]) -> std::io::Result<(u64, i64, Vec<u8>)> {
             let start = self.pos;
             let (track, _) = self.vint(false)?;
             let rel = i16::from_be_bytes([self.byte()?, self.byte()?]);
-            let used = self.pos - start;
-            self.skip(size.saturating_sub(used))?;
-            Ok((track, i64::from(rel)))
+            let mut data = Vec::new();
+            if keep.contains(&track) && size < 64 * 1024 {
+                let _flags = self.byte()?;
+                let n = size.saturating_sub(self.pos - start) as usize;
+                data = vec![0; n];
+                self.r.read_exact(&mut data)?;
+                self.pos += n as u64;
+            } else {
+                let used = self.pos - start;
+                self.skip(size.saturating_sub(used))?;
+            }
+            Ok((track, i64::from(rel), data))
         }
     }
 
@@ -427,9 +563,9 @@ fn subtitle_blocks(path: &Path, tracks: &[u64]) -> Result<Vec<Block>> {
                 match child {
                     TIMESTAMP => cluster_time = r.uint(n)? as i64,
                     SIMPLE_BLOCK => {
-                        let (track, rel) = r.block(n)?;
+                        let (track, rel, data) = r.block(n, keep)?;
                         if tracks.contains(&track) {
-                            out.push(Block { track, time: cluster_time + rel, duration: None, size: n as usize });
+                            out.push(Block { track, time: cluster_time + rel, duration: None, size: n as usize, data });
                         }
                     }
                     BLOCK_GROUP => {
@@ -440,17 +576,17 @@ fn subtitle_blocks(path: &Path, tracks: &[u64]) -> Result<Vec<Block>> {
                             let Some(gn) = r.size()? else { break };
                             match gid {
                                 BLOCK => {
-                                    let (track, rel) = r.block(gn)?;
-                                    found = Some((track, rel, gn));
+                                    let (track, rel, data) = r.block(gn, keep)?;
+                                    found = Some((track, rel, gn, data));
                                 }
                                 BLOCK_DURATION => duration = Some(r.uint(gn)? as i64),
                                 _ => r.skip(gn)?,
                             }
                         }
-                        if let Some((track, rel, gn)) = found
+                        if let Some((track, rel, gn, data)) = found
                             && tracks.contains(&track)
                         {
-                            out.push(Block { track, time: cluster_time + rel, duration, size: gn as usize });
+                            out.push(Block { track, time: cluster_time + rel, duration, size: gn as usize, data });
                         }
                     }
                     _ => r.skip(n)?,
@@ -674,12 +810,22 @@ mod mkv_tests {
         }
         let slow_took = t.elapsed();
         let t = std::time::Instant::now();
-        let quick: Vec<(u64, i64, Option<i64>)> = super::subtitle_blocks(&path, &tracks).unwrap().into_iter().map(|b| (b.track, b.time, b.duration)).collect();
+        let quick: Vec<(u64, i64, Option<i64>)> = super::subtitle_blocks(&path, &tracks, &[]).unwrap().into_iter().map(|b| (b.track, b.time, b.duration)).collect();
         eprintln!("demuxer {} blocks in {slow_took:?}, quick {} blocks in {:?}", slow.len(), quick.len(), t.elapsed());
         let mut a = slow.clone();
         let mut b = quick.clone();
         a.sort();
         b.sort();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    #[ignore]
+    fn tracks_and_languages() {
+        let Some(path) = std::env::var_os("EPISODIST_MKV") else { return };
+        let e = super::embedded_from_mkv(std::path::Path::new(&path)).unwrap();
+        for t in &e.tracks {
+            eprintln!("{t:?}");
+        }
     }
 }

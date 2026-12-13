@@ -377,6 +377,16 @@ pub fn has_subtitles(video: &Path, language: &str) -> bool {
     })
 }
 
+/// The video has subtitles in `language` inside (forced ones, a few lines, do not count) that
+/// are enough by `inside`.
+pub fn inside_has(e: &crate::sync::Embedded, language: &str, inside: crate::config::Inside) -> bool {
+    use crate::config::Inside;
+    inside != Inside::Never
+        && e.tracks.iter().any(|t| {
+            !t.forced && t.language.as_deref() == Some(language) && (t.text || inside == Inside::Enough)
+        })
+}
+
 /// Saves the picked subtitles next to the video.
 pub fn save(video: &Path, language: &str, t: &Tried) -> Result<PathBuf> {
     let Some(p) = target(video, language, &t.file) else { bail!("subtitles in that language are there already") };
