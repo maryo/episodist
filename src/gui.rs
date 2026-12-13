@@ -2923,7 +2923,7 @@ impl Component for RenameWindow {
                 .tooltip(wrap(tr(
                     "Porovná titulky s titulky uvnitř videa (MKV) a opraví posun, úseky s jiným posunem i jinou snímkovou frekvenci. Titulky, které sedí, zůstanou, jak jsou. Původní půjdou do Koše.",
                     "Compares the subtitles with the video's own (MKV) and fixes a shift, parts with another shift and another frame rate. Subtitles that fit are left as they are. The old ones go to the Recycle Bin.",
-                )), 50)
+                ), 50))
                 .into()
         });
         if self.moving {
@@ -2957,7 +2957,7 @@ impl Component for RenameWindow {
                     .tooltip(wrap(tr(
                         "Vybere se složka se seriály (třeba E:\\TV Shows) a soubory se do ní přesunou do složek seriálu a série. Změnit jde v nastavení.",
                         "Pick the folder with your shows (e.g. E:\\TV Shows); files are moved into its show and season folders. It can be changed in Settings.",
-                    )), 50)
+                    ), 50))
                     .into(),
             );
         }
