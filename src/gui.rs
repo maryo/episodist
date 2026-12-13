@@ -251,6 +251,9 @@ const SETTINGS_TABS: &[(&str, &str)] = &[("Obecné", "General"), ("Knihovna", "L
 /// The buttons in Settings are all this wide (the widest of them).
 const SETTINGS_BUTTON: f64 = 120.0;
 
+/// The footer's buttons, all as high (a drop-down with an icon comes out higher)
+const BUTTON_HEIGHT: f64 = 32.0;
+
 /// An icon with a tooltip: in a see-through box (the icon alone does not catch the mouse).
 fn tip_icon(glyph: &str, size: f64, color: Brush, tip: String) -> View {
     Border::new()
@@ -3148,7 +3151,7 @@ impl Component for RenameWindow {
                 .width(20.0)
                 .min_height(24.0)
                 .margin(Thickness::new(0.0, 2.0, 0.0, 2.0))
-                .is_enabled(!self.loading && self.counts().0 + self.counts().2 > 0)
+                .is_enabled(!self.loading && self.counts().0 + self.counts().2 + self.fetch_writes().len() + self.retimes().len() > 0)
                 .min_width(0.0)
                 .vertical_alignment(VerticalAlignment::Center)
                 .on_is_checked_changed(context.callback(|v: Option<bool>| Msg::CheckAll(None, v != Some(false))))
@@ -3983,6 +3986,7 @@ impl Component for RenameWindow {
                 ));
             }
             DropDownButton::new()
+                .height(BUTTON_HEIGHT)
                 .content(StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
                     FontIcon::new().glyph("\u{E7F0}").font_size(14.0),
                     TextBlock::new().text(tr("Titulky", "Subtitles")),
@@ -4001,6 +4005,7 @@ impl Component for RenameWindow {
                 CheckBox::new()
                     .is_checked(self.config.library.move_files)
                     .content(tr("Přesunout do knihovny", "Move into the library"))
+                    .margin(Thickness::new(0.0, 4.0, 0.0, 0.0))
                     .is_enabled(!self.loading)
                     .on_is_checked_changed(context.callback(|v: Option<bool>| Msg::MoveFiles(v.unwrap_or(false))))
                     .tooltip(root.display().to_string())
@@ -4016,6 +4021,7 @@ impl Component for RenameWindow {
                 CheckBox::new()
                     .is_checked(false)
                     .content(tr("Přesunout do knihovny", "Move into the library"))
+                    .margin(Thickness::new(0.0, 4.0, 0.0, 0.0))
                     .is_enabled(!self.loading)
                     .on_is_checked_changed(context.callback(|v: Option<bool>| if v == Some(true) { Msg::LibraryPick } else { Msg::MoveFiles(false) }))
                     .tooltip(wrap(tr(
@@ -4036,8 +4042,7 @@ impl Component for RenameWindow {
             .spacing(16.0)
             .vertical_alignment(VerticalAlignment::Center)
             .horizontal_alignment(HorizontalAlignment::Right)
-            // a checkbox's text sits a little high next to a button's
-            .margin(Thickness::new(0.0, 4.0, 8.0, 0.0))
+            .margin(Thickness::new(0.0, 0.0, 8.0, 0.0))
             .children(left_parts);
         // Two buttons, each doing its own part to the checked rows: the subtitles (found ones
         // saved, timings fixed) and the renaming; either first, or only one of them.
@@ -4055,6 +4060,7 @@ impl Component for RenameWindow {
                     .min_width(120.0)
                     .style(if rename > 0 { ButtonStyle::Accent } else { ButtonStyle::Default })
                     .content(count(tr("Přejmenovat", "Rename"), rename))
+                    .height(BUTTON_HEIGHT)
                     .is_enabled(!self.loading && !self.moving && rename > 0)
                     .on_click(context.callback(|()| Msg::Rename))
                     .tooltip("Ctrl+Enter"),
@@ -4063,6 +4069,7 @@ impl Component for RenameWindow {
                     .min_width(120.0)
                     .style(if rename == 0 && subtitles > 0 { ButtonStyle::Accent } else { ButtonStyle::Default })
                     .content(count(tr("Uložit titulky", "Save subtitles"), subtitles))
+                    .height(BUTTON_HEIGHT)
                     .is_enabled(!self.loading && !self.moving && subtitles > 0)
                     .on_click(context.callback(|()| Msg::SaveSubtitles))
                     .tooltip("Ctrl+S"),
