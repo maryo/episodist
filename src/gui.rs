@@ -1145,8 +1145,14 @@ impl RenameWindow {
                         ))
                         .on_is_checked_changed(context.callback(|v: Option<bool>| Msg::GenericTitles(v.unwrap_or(false)))),
                 )),
+                // its own Close, as wide as the window's Cancel (the dialog's would take half its width)
+                Button::new()
+                    .horizontal_alignment(HorizontalAlignment::Right)
+                    .min_width(120.0)
+                    .margin(Thickness::new(0.0, 8.0, 0.0, 0.0))
+                    .content(tr("Zavřít", "Close"))
+                    .on_click(context.callback(|()| Msg::SettingsClosed)),
             )))
-            .close_button_text(tr("Zavřít", "Close"))
             .on_closed(context.callback(|_: ContentDialogResult| Msg::SettingsClosed))
     }
 
