@@ -17,6 +17,7 @@ pub struct Sibling {
     pub stem_norm: String,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum Detection {
     Found {
         show: Show,

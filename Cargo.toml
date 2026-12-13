@@ -10,11 +10,15 @@ alass-core = "2"
 anyhow = "1"
 matroska-demuxer = "0.8"
 clap = { version = "4", features = ["derive"] }
+rpassword = "7"
 deunicode = "1"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-ureq = { version = "2", features = ["json"] }
+ureq = { version = "2", features = ["json", "cookies"] }
+# subtitles sites: their pages, and the archives subtitles come in
+scraper = "0.22"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -30,7 +34,7 @@ panic = "abort"
 windows-reactor = "0.101"
 # the system's dialog to pick folders and files (windows-core: for its event handler)
 windows-core = "0.101"
-windows = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse"] }
+windows = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_Security_Credentials"] }
 
 # shell: the Explorer context menu (a DLL loaded by Explorer)
 [workspace]

@@ -10,3 +10,6 @@ pub mod parse;
 pub mod plan;
 pub mod tvmaze;
 pub mod sync;
+pub mod titulky;
+pub mod secrets;
+pub mod subtitles;

@@ -36,6 +36,16 @@ pub struct Show {
     /// "Drama", "Thriller"…
     #[serde(default)]
     pub genres: Vec<String>,
+    /// Its ids elsewhere (IMDb: subtitles sites look shows up by it)
+    #[serde(default)]
+    pub externals: Externals,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Externals {
+    /// "tt1234567"
+    #[serde(default)]
+    pub imdb: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

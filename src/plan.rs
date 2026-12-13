@@ -881,7 +881,7 @@ mod tests {
     }
 
     fn with_ctx(episodes: &[Episode], f: impl FnOnce(&FileCtx)) {
-        let show = Show { id: 1, name: "Show".into(), premiered: None, network: None, web_channel: None, summary: None, image: None, genres: vec![] };
+        let show = Show { id: 1, name: "Show".into(), premiered: None, network: None, web_channel: None, summary: None, image: None, genres: vec![], externals: Default::default() };
         let hint = ShowHint::default();
         let by_number: HashMap<(u32, u32), &Episode> =
             episodes.iter().map(|e| ((e.season, e.number.unwrap()), e)).collect();

@@ -37,6 +37,20 @@ enum LangArg {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum SubLangArg {
+    Cs,
+    Sk,
+}
+
+#[derive(Subcommand)]
+enum TitulkyAction {
+    /// Keep the login to a VIP account (asks for it; kept in the Credential Manager)
+    Login,
+    /// Forget the login
+    Logout,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum GenericArg {
     Omit,
     Keep,
@@ -96,6 +110,23 @@ enum Command {
     Formats,
     /// Give the files of the last renaming their names back
     Undo,
+    /// Download subtitles from titulky.com (VIP) for episodes that have none; with the video's
+    /// own subtitles to compare with, the ones that fit best
+    Subtitles {
+        /// Episode files or folders
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// Only show what would be downloaded (the site is still asked, and candidates downloaded)
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+        #[arg(long, value_enum, default_value = "cs")]
+        language: SubLangArg,
+    },
+    /// The titulky.com login
+    Titulky {
+        #[command(subcommand)]
+        action: TitulkyAction,
+    },
     /// Check the timing of subtitles against the video's own subtitles (MKV) and fix it
     Sync {
         /// Subtitle files (the video is the one they are named after)
@@ -202,6 +233,30 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Sync { paths, tolerance, yes, video, reference } => sync(&paths, tolerance, yes, video.as_deref(), reference.as_deref()),
         Command::Install => install::install().map(|()| ExitCode::SUCCESS),
         Command::Uninstall => install::uninstall().map(|()| ExitCode::SUCCESS),
+        Command::Titulky { action: TitulkyAction::Login } => {
+            print!("titulky.com user: ");
+            std::io::stdout().flush()?;
+            let user = read_line()?;
+            let password = rpassword::prompt_password("password: ")?;
+            // tried before kept
+            episodist::titulky::Titulky::new().login(&user, &password)?;
+            episodist::secrets::save("titulky.com", &user, &password)?;
+            println!("Logged in; the login is kept in the Credential Manager.");
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Titulky { action: TitulkyAction::Logout } => {
+            episodist::secrets::delete("titulky.com")?;
+            println!("The titulky.com login is forgotten.");
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Subtitles { paths, dry_run, language } => {
+            let rules = Rules::new(&config.advanced.episode_patterns, &config.folders.season_patterns).map_err(anyhow::Error::msg)?;
+            let language = match language {
+                SubLangArg::Cs => episodist::titulky::Language::Czech,
+                SubLangArg::Sk => episodist::titulky::Language::Slovak,
+            };
+            download_subtitles(&paths, dry_run, language, &rules, &config)
+        }
         Command::Undo => {
             let Some(history) = episodist::history::default_path() else {
                 anyhow::bail!("no place for the history (LOCALAPPDATA / HOME not set)");
@@ -584,6 +639,97 @@ fn sync(paths: &[PathBuf], tolerance: i64, yes: bool, video: Option<&Path>, refe
             && let Err(e) = episodist::history::record(&history, vec![], vec![], retimed)
         {
             eprintln!("warning: cannot keep the old timing for undo: {e:#}");
+        }
+    }
+    Ok(if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+}
+
+/// `episodist subtitles`: for each episode without subtitles in `language`, the best ones from
+/// titulky.com, saved next to it ("05 - Title.cs.srt").
+fn download_subtitles(paths: &[PathBuf], dry_run: bool, language: episodist::titulky::Language, rules: &Rules, config: &Config) -> Result<ExitCode> {
+    use episodist::subtitles::{candidates, has_subtitles, pick, save};
+    let Some((user, password)) = episodist::secrets::load("titulky.com")? else {
+        bail!("no titulky.com login kept: run `episodist titulky login` first");
+    };
+    let (groups, _) = collect(paths, rules)?;
+    let client = episodist::tvmaze::new_client(false);
+    let shows = config.shows.clone();
+    let remembered = |name: &str| shows.get(&episodist::naming::norm(name)).map(|s| s.id);
+    let mut choose = |_: &Path, _: &ShowHint, _: &[Show]| None;
+    let mut opts = Options {
+        rules,
+        template: config.naming.template.clone(),
+        windows_compatible: config.naming.windows_compatible,
+        subtitle_language: config.naming.subtitle_language,
+        allow_placeholder: true,
+        keep_generic_titles: config.naming.keep_generic_titles,
+        ignore_minor_differences: true,
+        show_name: None,
+        show_id: None,
+        library: None,
+        on_conflict: config.naming.on_conflict,
+        taken: Default::default(),
+        remembered: &remembered,
+        choose: &mut choose,
+    };
+    let site = episodist::titulky::Titulky::new();
+    site.login(&user, &password)?;
+    let mut seasons: std::collections::HashMap<(String, u32), Vec<episodist::titulky::Entry>> = Default::default();
+    let mut failed = false;
+    for g in &groups {
+        let plan = plan_group(&client, g, &mut opts)?;
+        let Some(show) = &plan.show else {
+            println!("{}: {}", g.dir.display(), plan.error.as_deref().unwrap_or("show not found"));
+            failed = true;
+            continue;
+        };
+        let Some(imdb) = show.externals.imdb.clone() else {
+            println!("{}: TVmaze has no IMDb id for it", show.label());
+            failed = true;
+            continue;
+        };
+        for item in &plan.items {
+            let video = &item.src;
+            if episodist::plan::media_kind(video) != Some(episodist::plan::MediaKind::Video) {
+                continue;
+            }
+            let Some(ep) = &item.episode else { continue };
+            let name = file_name(video);
+            if has_subtitles(video, language) {
+                println!("= {name}: has subtitles");
+                continue;
+            }
+            let key = (imdb.clone(), ep.season);
+            if !seasons.contains_key(&key) {
+                let list = site.season(&imdb, ep.season)?;
+                seasons.insert(key.clone(), list);
+            }
+            let list = candidates(&seasons[&key], ep.episodes[0], language, &name);
+            if list.is_empty() {
+                println!("  {name}: none on titulky.com");
+                continue;
+            }
+            let reference = episodist::sync::reference_cached(video).ok().flatten();
+            match pick(&site, &list, reference.as_ref(), config.timing.tolerance_ms, 3)? {
+                Some(t) => {
+                    let how = match &t.fit {
+                        Some(episodist::sync::Fit::Fine) => format!("fit ({:.0} %)", t.overlap * 100.0),
+                        Some(episodist::sync::Fit::Off { .. }) => format!("timing to fix ({:.0} % once aligned)", t.overlap * 100.0),
+                        _ => "not checked (nothing to compare with)".to_string(),
+                    };
+                    let release = if t.entry.release.is_empty() { "?".to_string() } else { t.entry.release.clone() };
+                    if dry_run {
+                        println!("  {name}: would take \"{release}\" – {how} ({} offered)", list.len());
+                    } else {
+                        let at = save(video, language, &t)?;
+                        println!("+ {name}: \"{release}\" – {how} → {}", file_name(&at));
+                    }
+                }
+                None => {
+                    println!("  {name}: {} offered, none fits the video", list.len());
+                    failed = true;
+                }
+            }
         }
     }
     Ok(if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS })
