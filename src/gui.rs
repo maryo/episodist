@@ -2044,12 +2044,10 @@ impl Component for RenameWindow {
                 .grid_column(1)
                 .grid_column_span(2)
                 .horizontal_alignment(HorizontalAlignment::Left)
-                .margin(Thickness::new(indent + 2.0, 0.0, 0.0, 0.0))
-                .padding(Thickness::new(2.0, 4.0, 2.0, 4.0))
-                .background(Color::transparent())
+                .margin(Thickness::new(indent + 4.0, 0.0, 0.0, 0.0))
                 .vertical_alignment(VerticalAlignment::Center)
-                .content(glyph_text("\u{E7BA}", 14.0, Color::rgb(0xD2, 0x92, 0x00).into()))
-                .tooltip(why)
+                .content(tip_icon("\u{E7BA}", 14.0, Color::rgb(0xD2, 0x92, 0x00).into(), why))
+                .into()
         };
         // a name in grey: needs no renaming, or cannot be renamed
         let dim = |text: String, r: i32, indent: f64| -> View {
