@@ -194,16 +194,47 @@ pub fn pick(
     Ok(tried.into_iter().find(|t| !matches!(t.fit, Some(Fit::Unsure))))
 }
 
+/// Looking again (F5): lists and searches younger than this are still used.
+pub const LOOK_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Removes the sites' kept files that are no longer used: lists and searches older than they are
+/// kept, downloads older than theirs. Once a run (asks no site).
+pub fn clean_cache() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let Some(base) = crate::tvmaze::DiskCache::default_dir() else { return };
+        for (dir, list_prefix, list_kept) in [
+            ("titulky", "season-", crate::titulky::SEASON_KEPT),
+            ("opensubtitles", "search-", crate::opensubtitles::SEARCH_KEPT),
+        ] {
+            let download_kept = crate::titulky::DOWNLOAD_KEPT.max(crate::opensubtitles::DOWNLOAD_KEPT);
+            let Ok(entries) = std::fs::read_dir(base.join(dir)) else { continue };
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let kept = if name.starts_with(list_prefix) { list_kept } else { download_kept };
+                let old = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > kept);
+                if old && e.path().is_file() {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+    });
+}
+
 /// The sites set up: titulky.com with its login kept, OpenSubtitles with the app's key (and its
-/// login, if kept). Logging in waits for the first request that needs it.
-pub fn set_up(opensubtitles_key: &str) -> Sites {
+/// login, if kept). Logging in waits for the first request that needs it. `look_again`: lists
+/// and searches older than an hour are asked for again (F5).
+pub fn set_up(opensubtitles_key: &str, look_again: bool) -> Sites {
+    clean_cache();
     let titulky = crate::secrets::load("titulky.com").ok().flatten().map(|(user, password)| {
         let site = crate::titulky::Titulky::new();
+        let site = if look_again { site.look_again() } else { site };
         site.login_when_needed(&user, &password);
         site
     });
     let opensubtitles = crate::opensubtitles::app_key(opensubtitles_key).map(|key| {
         let site = crate::opensubtitles::OpenSubtitles::new(&key);
+        let site = if look_again { site.look_again() } else { site };
         if let Some((user, password)) = crate::secrets::load("opensubtitles.com").ok().flatten() {
             site.login_when_needed(&user, &password);
         }

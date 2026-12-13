@@ -29,14 +29,16 @@ pub struct OpenSubtitles {
     token: std::sync::Mutex<Option<String>>,
     /// To log in with before the first download (searching needs no login)
     later: std::sync::Mutex<Option<(String, String)>>,
+    /// How old a kept search may be (shorter when asked to look again)
+    searches_kept: std::time::Duration,
     cache: Option<std::path::PathBuf>,
     /// Requests in the current burst and when it began (the API allows a few a second)
     pace: std::sync::Mutex<(u32, std::time::Instant)>,
 }
 
 const USER_AGENT: &str = concat!("Episodist v", env!("CARGO_PKG_VERSION"));
-const SEARCH_KEPT: std::time::Duration = std::time::Duration::from_secs(12 * 3600);
-const DOWNLOAD_KEPT: std::time::Duration = std::time::Duration::from_secs(60 * 86_400);
+pub(crate) const SEARCH_KEPT: std::time::Duration = std::time::Duration::from_secs(12 * 3600);
+pub(crate) const DOWNLOAD_KEPT: std::time::Duration = std::time::Duration::from_secs(60 * 86_400);
 
 /// The app's key for the API: built in (set when building, mixed with "episodist" so that it is
 /// not readable text in the program), else from config.json.
@@ -69,7 +71,14 @@ impl OpenSubtitles {
             later: Default::default(),
             cache: crate::tvmaze::DiskCache::default_dir().map(|d| d.join("opensubtitles")),
             pace: std::sync::Mutex::new((0, std::time::Instant::now())),
+            searches_kept: SEARCH_KEPT,
         }
+    }
+
+    /// Asks again for searches older than an hour (see `Titulky::look_again`).
+    pub fn look_again(mut self) -> Self {
+        self.searches_kept = crate::subtitles::LOOK_AGAIN_AFTER;
+        self
     }
 
     /// At most 5 requests a second.
@@ -153,7 +162,7 @@ impl OpenSubtitles {
         params.sort();
         let query: String = params.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&");
         let name = format!("search-{:016x}.json", fnv(&query));
-        let body = match self.kept(&name, SEARCH_KEPT) {
+        let body = match self.kept(&name, self.searches_kept) {
             Some(b) => b,
             None => {
                 self.wait_turn();

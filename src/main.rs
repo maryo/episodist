@@ -652,7 +652,7 @@ fn sync(paths: &[PathBuf], tolerance: i64, yes: bool, video: Option<&Path>, refe
 /// titulky.com, saved next to it ("05 - Title.cs.srt").
 fn download_subtitles(paths: &[PathBuf], dry_run: bool, language: &str, rules: &Rules, config: &Config) -> Result<ExitCode> {
     use episodist::subtitles::{Memo, has_subtitles, save, set_up};
-    let sites = set_up(&config.subtitles.opensubtitles_key);
+    let sites = set_up(&config.subtitles.opensubtitles_key, false);
     if sites.titulky.is_none() && sites.opensubtitles.is_none() {
         bail!("no subtitles site set up: `episodist titulky login`, or OpenSubtitles' key in config.json");
     }

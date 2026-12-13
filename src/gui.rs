@@ -615,12 +615,13 @@ fn fetch_subtitles(
     wanted: Vec<Wanted>,
     inside: episodist::config::Inside,
     opensubtitles_key: &str,
+    look_again: bool,
     tolerance: i64,
     stop: &std::sync::atomic::AtomicBool,
     tell: &dyn Fn(PathBuf, &'static str, Fetch),
 ) {
     use episodist::sync::Fit;
-    let sites = episodist::subtitles::set_up(opensubtitles_key);
+    let sites = episodist::subtitles::set_up(opensubtitles_key, look_again);
     let mut memo = episodist::subtitles::Memo::default();
     let languages: Vec<&str> = {
         let mut l: Vec<&str> = wanted.iter().map(|w| w.language).collect();
@@ -946,6 +947,8 @@ struct RenameWindow {
     ignored: Vec<episodist::plan::Ignored>,
     /// Next load asks TVmaze again instead of the answers kept from earlier runs
     refresh: bool,
+    /// F5: the sites are asked again for the episodes nothing was found for (lists older than an hour)
+    look_again: bool,
     /// Sections whose files already named right are shown
     open: HashMap<usize, bool>,
     /// Where the renamings are kept for undo
@@ -1421,12 +1424,13 @@ impl RenameWindow {
         let tolerance = self.config.timing.tolerance_ms;
         let opensubtitles_key = self.config.subtitles.opensubtitles_key.clone();
         let inside = self.config.subtitles.inside;
+        let look_again = std::mem::take(&mut self.look_again);
         let report = context.completion();
         self.fetch_task = Some(context.spawn_background(move |_| {
             let tell = |video: PathBuf, language: &'static str, f: Fetch| {
                 let _ = report.clone().complete(Msg::Fetched(Arc::new(Mutex::new(Some((video, language, f))))));
             };
-            fetch_subtitles(wanted, inside, &opensubtitles_key, tolerance, &stop, &tell);
+            fetch_subtitles(wanted, inside, &opensubtitles_key, look_again, tolerance, &stop, &tell);
             Msg::FetchDone
         }));
     }
@@ -2285,6 +2289,7 @@ impl Component for RenameWindow {
             unchecked: Vec::new(),
             ignored: Vec::new(),
             refresh: false,
+            look_again: false,
             open: HashMap::new(),
             progress: None,
             custom_timer: None,
@@ -2498,6 +2503,11 @@ impl Component for RenameWindow {
                 if !self.loading {
                     self.unchecked = self.unchecked_now();
                     self.refresh = true;
+                    // nothing found: looked for again (found ones stay, the sites are spared)
+                    if self.fetch_task.is_none() {
+                        self.fetched.retain(|_, f| !matches!(f, Fetch::Missing(_)));
+                        self.look_again = true;
+                    }
                     self.load(context);
                 }
             }

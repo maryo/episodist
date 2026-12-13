@@ -50,12 +50,14 @@ pub struct Titulky {
     cache: Option<std::path::PathBuf>,
     /// To log in with before the first request that needs it (nothing kept: no login needed)
     later: std::sync::Mutex<Option<(String, String)>>,
+    /// How old a kept season's list may be (shorter when asked to look again)
+    lists_kept: std::time::Duration,
 }
 
 /// A season's list is asked for again after this long (new subtitles come).
-const SEASON_KEPT: std::time::Duration = std::time::Duration::from_secs(12 * 3600);
+pub(crate) const SEASON_KEPT: std::time::Duration = std::time::Duration::from_secs(12 * 3600);
 /// Downloads are kept this long (they do not change).
-const DOWNLOAD_KEPT: std::time::Duration = std::time::Duration::from_secs(60 * 86_400);
+pub(crate) const DOWNLOAD_KEPT: std::time::Duration = std::time::Duration::from_secs(60 * 86_400);
 /// Requests in one burst, and the pause after it.
 const BURST: u32 = 10;
 const PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
@@ -125,7 +127,14 @@ impl Titulky {
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) episodist")
             .build();
         let cache = crate::tvmaze::DiskCache::default_dir().map(|d| d.join("titulky"));
-        Titulky { agent, pace: std::sync::Mutex::new((0, std::time::Instant::now())), cache, later: Default::default() }
+        Titulky { agent, pace: std::sync::Mutex::new((0, std::time::Instant::now())), cache, later: Default::default(), lists_kept: SEASON_KEPT }
+    }
+
+    /// Asks again for seasons' lists older than an hour (an hour's lists are still used: the
+    /// site is spared repeated asking).
+    pub fn look_again(mut self) -> Self {
+        self.lists_kept = crate::subtitles::LOOK_AGAIN_AFTER;
+        self
     }
 
     /// Logs in only when the site has to be asked (what is kept needs no login).
@@ -239,7 +248,7 @@ impl Titulky {
     pub fn season(&self, imdb: &str, season: u32) -> Result<Vec<Entry>> {
         let id = imdb.trim_start_matches("tt");
         let name = format!("season-{id}-{season}.json");
-        if let Some(list) = self.kept(&name, SEASON_KEPT).and_then(|b| serde_json::from_slice(&b).ok()) {
+        if let Some(list) = self.kept(&name, self.lists_kept).and_then(|b| serde_json::from_slice(&b).ok()) {
             return Ok(list);
         }
         let url = format!("{SERVER}/?action=serial&step={season}&id={id}");
