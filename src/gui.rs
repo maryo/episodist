@@ -524,10 +524,11 @@ fn fetch_subtitles(wanted: Vec<Wanted>, tolerance: i64, stop: &std::sync::atomic
         return fail_all(tr("Pro stahování se přihlas k titulky.com v nastavení.", "To download, log in to titulky.com in Settings.").into());
     };
     let site = Titulky::new();
-    if let Err(e) = site.login(&user, &password) {
-        return fail_all(format!("{e:#}"));
-    }
+    // what is kept from before needs no login
+    site.login_when_needed(&user, &password);
     let mut seasons: HashMap<(String, u32), Result<Vec<episodist::titulky::Entry>, String>> = HashMap::new();
+    // the release that fitted an episode: the season's others try it first
+    let mut fitted: HashMap<(String, u32), String> = HashMap::new();
     let seconds = |ms: i64| {
         let s = format!("{:+.1} s", ms as f64 / 1000.0);
         if czech() { s.replace('.', ",") } else { s }
@@ -548,8 +549,11 @@ fn fetch_subtitles(wanted: Vec<Wanted>, tolerance: i64, stop: &std::sync::atomic
                 continue;
             }
         };
-        let name = file_name(&w.video);
-        let list = candidates(&entries, w.episode, language, &name);
+        let name = episodist::subtitles::released_as(&w.video);
+        let mut list = candidates(&entries, w.episode, language, &name);
+        if let Some(r) = fitted.get(&(w.imdb.clone(), w.season)) {
+            episodist::subtitles::prefer(&mut list, r);
+        }
         if list.is_empty() {
             tell(w.video.clone(), w.language, Fetch::Missing(tr("Na titulky.com k tomuhle dílu nejsou.", "titulky.com has none for this episode.").into()));
             continue;
@@ -557,6 +561,9 @@ fn fetch_subtitles(wanted: Vec<Wanted>, tolerance: i64, stop: &std::sync::atomic
         let reference = episodist::sync::reference_cached(&w.video).ok().flatten();
         let fetch = match pick(&site, &list, reference.as_ref(), tolerance, 3) {
             Ok(Some(t)) => {
+                if matches!(t.fit, Some(Fit::Fine)) {
+                    fitted.insert((w.imdb.clone(), w.season), t.entry.release.clone());
+                }
                 let release = if t.entry.release.is_empty() { "?".to_string() } else { t.entry.release.clone() };
                 let from = format!("{} „{release}“.", tr("Z titulky.com, pro", "From titulky.com, for"));
                 let (level, note) = match &t.fit {
@@ -745,6 +752,7 @@ enum Msg {
     FetchDone,
     CheckFetch(PathBuf, &'static str, bool),
     FetchStop,
+    FetchAll,
     // Settings: a subtitle language on or off; the titulky.com login: name, password, log in,
     // logged in (as whom, or why not), log out
     SubtitleLanguage(&'static str, bool),
@@ -832,6 +840,9 @@ struct RenameWindow {
     fetch_task: Option<ComponentTask>,
     fetch_stop: Arc<std::sync::atomic::AtomicBool>,
     fetch_total: usize,
+    /// Also for the episodes that stay as they are (asked for); how many of those lack subtitles
+    fetch_all: bool,
+    fetch_others: usize,
     /// Renaming / moving (or undoing) in the background
     moving: bool,
     /// The renaming being undone (its files are shown where they come back)
@@ -1042,6 +1053,7 @@ impl RenameWindow {
             episodes: &ep.episodes,
             title: &ep.title,
             airdate: ep.airdate.as_deref(),
+            release: "1080p.WEB.H264-CAKES",
         };
         render(template, &vars, self.config.naming.windows_compatible).unwrap_or_else(|e| e)
     }
@@ -1170,6 +1182,8 @@ impl RenameWindow {
         if !self.config.subtitles.download {
             self.fetch_stop.store(true, std::sync::atomic::Ordering::Relaxed);
             self.fetched.clear();
+            self.fetch_all = false;
+            self.fetch_others = 0;
             return;
         }
         if self.fetch_task.is_some() {
@@ -1183,6 +1197,7 @@ impl RenameWindow {
             .filter(|c| *c != "en")
             .collect();
         let mut wanted = Vec::new();
+        let mut others = 0;
         for plan in &self.plans {
             let Some(imdb) = plan.show.as_ref().and_then(|s| s.externals.imdb.clone()) else { continue };
             for item in &plan.items {
@@ -1196,10 +1211,17 @@ impl RenameWindow {
                     if self.fetched.contains_key(&key) || episodist::subtitles::has_subtitles(&item.src, lang) {
                         continue;
                     }
+                    // the episodes being renamed or moved; the others only when asked for
+                    let changes = matches!(&item.action, Action::Rename(d) if *d != item.src);
+                    if !changes && !self.fetch_all {
+                        others += 1;
+                        continue;
+                    }
                     wanted.push(Wanted { video: item.src.clone(), imdb: imdb.clone(), season: ep.season, episode: ep.episodes[0], language });
                 }
             }
         }
+        self.fetch_others = others;
         if wanted.is_empty() {
             return;
         }
@@ -1830,9 +1852,9 @@ impl RenameWindow {
             Err(e) => format!("{}: ⚠ {e}", tr("Vlastní formát", "Own format")),
         };
         let help = tr(
-            "Proměnné: {show} {year} {season} {episode} {title} {airdate}\n\
+            "Proměnné: {show} {year} {season} {episode} {title} {airdate} {release}\n\
              Čísla s nulami: {episode:2} = 05. Prázdná proměnná vezme s sebou i oddělovač před sebou.",
-            "Placeholders: {show} {year} {season} {episode} {title} {airdate}\n\
+            "Placeholders: {show} {year} {season} {episode} {title} {airdate} {release}\n\
              Padded numbers: {episode:2} = 05. An empty value takes the separator in front of it along.",
         );
         // the label above, the box with ✓ (done, back to the list) inside at its right end; what
@@ -1903,6 +1925,8 @@ impl Component for RenameWindow {
             fetch_task: None,
             fetch_stop: Arc::default(),
             fetch_total: 0,
+            fetch_all: false,
+            fetch_others: 0,
             moving: false,
             undoing: None,
             menu_task: None,
@@ -2352,7 +2376,14 @@ impl Component for RenameWindow {
                     self.start_fetch(context);
                 }
             }
-            Msg::FetchStop => self.fetch_stop.store(true, std::sync::atomic::Ordering::Relaxed),
+            Msg::FetchStop => {
+                self.fetch_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.fetch_all = false;
+            }
+            Msg::FetchAll => {
+                self.fetch_all = true;
+                self.start_fetch(context);
+            }
             Msg::CheckFetch(video, language, on) => {
                 if on {
                     self.fetch_unchecked.remove(&(video, language));
@@ -3428,6 +3459,32 @@ impl Component for RenameWindow {
                             .into(),
                     ));
                 }
+            }
+            // episodes staying as they are that lack subtitles: looked for only when asked
+            if self.config.subtitles.download && self.fetch_others > 0 && self.fetch_task.is_none() {
+                let what = match self.fetch_others {
+                    1 => tr("dílu beze změny chybí titulky, nehledají se", "episode staying as it is lacks subtitles; not looked for"),
+                    _ => tr("dílům beze změny chybí titulky, nehledají se", "episodes staying as they are lack subtitles; not looked for"),
+                };
+                bars.push(
+                    Border::new()
+                        .background(Color::argb(0x26, 0x00, 0x78, 0xD4))
+                        .border_brush(ThemeBrush::CardStroke)
+                        .border_thickness(Thickness::uniform(1.0))
+                        .corner_radius(CornerRadius::uniform(6.0))
+                        .padding(Thickness::new(10.0, 6.0, 8.0, 6.0))
+                        .content(
+                            Grid::new()
+                                .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+                                .column_spacing(10.0)
+                                .children((
+                                    glyph_text("\u{E896}", 16.0, ThemeBrush::AccentText.into()).vertical_alignment(VerticalAlignment::Center),
+                                    TextBlock::new().grid_column(1).text(format!("{} {what}", self.fetch_others)).vertical_alignment(VerticalAlignment::Center),
+                                    Button::new().grid_column(2).content(tr("Najít i pro ostatní", "Look for them too")).on_click(context.callback(|()| Msg::FetchAll)),
+                                )),
+                        )
+                        .into(),
+                );
             }
             // looking for subtitles on titulky.com
             let searching = self.fetched.values().filter(|f| matches!(f, Fetch::Searching)).count();

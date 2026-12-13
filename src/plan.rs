@@ -146,7 +146,7 @@ pub struct Library {
 /// already is used even when named differently ("Nocturne" for "{show} ({year})", "S01" for
 /// "Season {season}"), so a library is not split in two.
 pub fn library_dir(library: &Library, show: &Show, season: u32, rules: &Rules, windows: bool) -> Option<PathBuf> {
-    let vars = Vars { show: &show.name, year: show.year(), season, episodes: &[], title: "", airdate: None };
+    let vars = Vars { show: &show.name, year: show.year(), season, episodes: &[], title: "", airdate: None, release: "" };
     let mut path = library.root.clone();
     for part in library.structure.split(['\\', '/']).filter(|p| !p.trim().is_empty()) {
         let name = render(part, &vars, windows).ok()?;
@@ -576,6 +576,15 @@ fn plan_file(src: &Path, kind: MediaKind, ctx: &FileCtx, opts: &Options, taken: 
         }
     }
 
+    // what it was released as: from its first name (before Episodist renamed it), or this one
+    // (of subtitles without their tags: ".cs", ".forced")
+    let first_name = crate::origins::original(src).map(|n| n.rsplit_once('.').map_or(n.clone(), |(s, _)| s.to_string()));
+    let named = match (&first_name, kind) {
+        (Some(n), MediaKind::Subtitle) => split_subtitle_tags(n).0.to_string(),
+        (Some(n), MediaKind::Video) => n.clone(),
+        (None, _) => base.to_string(),
+    };
+    let release = crate::naming::release_part(&named).to_string();
     let vars = Vars {
         show: &ctx.show.name,
         year: ctx.show.year(),
@@ -583,6 +592,7 @@ fn plan_file(src: &Path, kind: MediaKind, ctx: &FileCtx, opts: &Options, taken: 
         episodes: &found.episodes,
         title: &join_titles(&titles),
         airdate,
+        release: &release,
     };
     let info = EpisodeInfo {
         season,
@@ -810,6 +820,16 @@ pub fn apply_ops(ops: &[Op], rules: &Rules, owner: isize) -> Outcome {
     let mut left: Vec<PathBuf> = Vec::new();
     let performed = fsops::perform(ops, owner);
     out.in_bin = performed.trashed;
+    let moved: Vec<(PathBuf, PathBuf)> = ops
+        .iter()
+        .zip(&performed.results)
+        .filter_map(|(op, r)| match (op, r) {
+            (Op::Move { from, to, .. }, Ok(())) => Some((from.clone(), to.clone())),
+            _ => None,
+        })
+        .collect();
+    // the first names, for {release} and for finding subtitles later
+    crate::origins::remember(&moved);
     for (op, result) in ops.iter().zip(performed.results) {
         let from = match op {
             Op::Move { from, .. } | Op::Trash(from) => from,

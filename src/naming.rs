@@ -24,9 +24,41 @@ pub struct Vars<'a> {
     pub episodes: &'a [u32],
     pub title: &'a str,
     pub airdate: Option<&'a str>,
+    /// What the file was released as: "1080p.WEB.H264-CAKES" (may be empty)
+    pub release: &'a str,
 }
 
-const PLACEHOLDERS: &[&str] = &["show", "year", "season", "episode", "episode_last", "title", "airdate"];
+const PLACEHOLDERS: &[&str] = &["show", "year", "season", "episode", "episode_last", "title", "airdate", "release"];
+
+/// Words that tell a release apart: resolution, source, codec, service.
+pub const RELEASE_WORDS: &[&str] = &[
+    "2160p", "1080p", "1080i", "720p", "576p", "480p", "4k", "uhd", "web", "webdl", "webrip", "bluray", "bdrip", "brrip", "remux",
+    "hdtv", "dvdrip", "x264", "x265", "h264", "h265", "hevc", "avc", "av1", "hdr", "hdr10", "dv", "atvp", "nf", "amzn", "dsnp",
+    "hmax", "max", "hulu", "pcok", "pmtp", "sky", "ddp5", "dd5", "aac", "dts", "atmos",
+];
+
+/// The release part of a file name: from its first release word on
+/// ("Show.S01E06.Title.1080p.WEB.H264-CAKES" → "1080p.WEB.H264-CAKES"; none: "").
+pub fn release_part(stem: &str) -> &str {
+    let mut start = None;
+    let mut word_start = 0;
+    let mut chars = stem.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let ends = chars.peek().is_none_or(|(_, n)| !n.is_alphanumeric());
+        if !c.is_alphanumeric() {
+            word_start = i + c.len_utf8();
+            continue;
+        }
+        if ends {
+            let word = stem[word_start..i + c.len_utf8()].to_lowercase();
+            if RELEASE_WORDS.contains(&word.as_str()) {
+                start = Some(word_start);
+                break;
+            }
+        }
+    }
+    start.map_or("", |s| &stem[s..])
+}
 
 enum Piece {
     Text(String),
@@ -126,6 +158,7 @@ fn value(name: &str, format: Option<&str>, v: &Vars, windows: bool) -> String {
         "title" => text(v.title),
         "year" => v.year.map(|y| y.to_string()).unwrap_or_default(),
         "airdate" => v.airdate.unwrap_or_default().to_string(),
+        "release" => sanitize(v.release, windows),
         "season" => num(v.season),
         "episode" => v.episodes.first().map(|&e| num(e)).unwrap_or_default(),
         "episode_last" if v.episodes.len() > 1 => num(*v.episodes.last().unwrap()),
@@ -452,7 +485,7 @@ mod tests {
     use super::*;
 
     fn vars<'a>(eps: &'a [u32], title: &'a str) -> Vars<'a> {
-        Vars { show: "Nocturne", year: Some(2026), season: 1, episodes: eps, title, airdate: Some("2026-11-20") }
+        Vars { show: "Nocturne", year: Some(2026), season: 1, episodes: eps, title, airdate: Some("2026-11-20"), release: "" }
     }
     fn r(t: &str, v: &Vars) -> String {
         render(t, v, true).unwrap()
@@ -528,7 +561,7 @@ mod tests {
 
     #[test]
     fn separators_without_brackets() {
-        let one = Vars { show: "Nocturne", year: None, season: 1, episodes: &[10], title: "", airdate: None };
+        let one = Vars { show: "Nocturne", year: None, season: 1, episodes: &[10], title: "", airdate: None, release: "" };
         let two = Vars { episodes: &[5, 6], title: "Solitude", year: Some(2026), ..one };
         let cases = [
             ("{episode:2} - {title}", "10", "05-06 - Solitude"),
@@ -548,7 +581,7 @@ mod tests {
 
     #[test]
     fn literal_brackets() {
-        let v = Vars { show: "Nocturne", year: None, season: 1, episodes: &[5], title: "Solitude", airdate: None };
+        let v = Vars { show: "Nocturne", year: None, season: 1, episodes: &[5], title: "Solitude", airdate: None, release: "" };
         assert_eq!(render("{episode:2} [[{show}]][ - {title}]", &v, true).unwrap(), "05 [Nocturne] - Solitude");
         assert_eq!(render("S{season}E{episode:3}", &v, true).unwrap(), "S1E005");
         let v = Vars { episodes: &[123], ..v };
@@ -557,7 +590,7 @@ mod tests {
 
     #[test]
     fn empty_title_leaves_no_separator() {
-        let v = Vars { show: "Nocturne", year: None, season: 1, episodes: &[10], title: "", airdate: None };
+        let v = Vars { show: "Nocturne", year: None, season: 1, episodes: &[10], title: "", airdate: None, release: "" };
         assert_eq!(render("{episode:2} - {title}", &v, true).unwrap(), "10");
         assert_eq!(render(DEFAULT_TEMPLATE, &v, true).unwrap(), "10");
     }
@@ -614,5 +647,17 @@ mod tests {
         assert_eq!(subtitle_name("05 - Solitude", &["cs"], "srt", k), "05 - Solitude.cs.srt");
         assert_eq!(subtitle_name("05 - Solitude", &["cs"], "srt", rm), "05 - Solitude.srt");
         assert_eq!(subtitle_name("05 - Solitude", &["cs", "forced"], "srt", rm), "05 - Solitude.forced.srt");
+    }
+
+    #[test]
+    fn release_part_of_names() {
+        assert_eq!(release_part("Nocturne.S01E06.Only.Connect.1080p.WEB.H264-CAKES"), "1080p.WEB.H264-CAKES");
+        assert_eq!(release_part("nocturne.2026.s01e06.1080p.web.h264-cakes"), "1080p.web.h264-cakes");
+        assert_eq!(release_part("Severance.S02E01.Hello.Ms.Cobel.2160p.ATVP.WEB-DL"), "2160p.ATVP.WEB-DL");
+        assert_eq!(release_part("06 - Only Connect"), "");
+        let v = Vars { show: "Nocturne", year: None, season: 1, episodes: &[6], title: "Only Connect", airdate: None, release: "1080p.WEB.H264-CAKES" };
+        assert_eq!(render("{episode:2} - {title}[ [[{release}]]]", &v, true).unwrap(), "06 - Only Connect [1080p.WEB.H264-CAKES]");
+        let v = Vars { release: "", ..v };
+        assert_eq!(render("{episode:2} - {title}[ [[{release}]]]", &v, true).unwrap(), "06 - Only Connect");
     }
 }

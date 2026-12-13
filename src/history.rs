@@ -127,6 +127,15 @@ pub fn undo_last(path: &Path, owner: isize, on_conflict: OnConflict) -> Result<(
     }
     // back into their folders (made again if they were removed), as the system moves files
     let performed = fsops::perform(&ops, owner);
+    let back_moves: Vec<(PathBuf, PathBuf)> = ops
+        .iter()
+        .zip(&performed.results)
+        .filter_map(|(op, r)| match (op, r) {
+            (Op::Move { from, to, .. }, Ok(())) => Some((from.clone(), to.clone())),
+            _ => None,
+        })
+        .collect();
+    crate::origins::remember(&back_moves);
     for (op, result) in ops.iter().zip(performed.results) {
         let (Op::Move { from: at, .. } | Op::Trash(at)) = op;
         match result {

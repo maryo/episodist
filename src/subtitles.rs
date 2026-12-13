@@ -66,6 +66,19 @@ pub fn candidates(entries: &[Entry], episode: u32, language: Language, video_nam
     list
 }
 
+/// Subtitles made for `release` first (the one that fitted another episode of the season: a
+/// season is mostly one release).
+pub fn prefer(list: &mut [Entry], release: &str) {
+    if !release.is_empty() {
+        list.sort_by_key(|e| !e.release.eq_ignore_ascii_case(release));
+    }
+}
+
+/// The name a video was released under: its first name (before Episodist renamed it) or its own.
+pub fn released_as(video: &Path) -> String {
+    crate::origins::original(video).unwrap_or_else(|| video.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+}
+
 /// Downloads up to `tries` of the candidates and picks the one that fits best: with something to
 /// compare with, the best fitting (fitting as it is before needing a fix, then the overlap after
 /// aligning; "not sure" never wins); without, the first (best by release).

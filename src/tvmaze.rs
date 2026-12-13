@@ -304,6 +304,7 @@ pub fn cache_size() -> u64 {
 
 /// Removes everything kept in the cache folder (it fills again as needed).
 pub fn clear_cache() -> std::io::Result<()> {
+    crate::origins::forget();
     match DiskCache::default_dir() {
         Some(d) if d.exists() => std::fs::remove_dir_all(d),
         _ => Ok(()),

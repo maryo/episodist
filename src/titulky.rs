@@ -8,7 +8,7 @@ use std::io::Read;
 
 const SERVER: &str = "https://premium.titulky.com";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Language {
     Czech,
     Slovak,
@@ -25,7 +25,7 @@ impl Language {
 }
 
 /// Subtitles of one episode on the site.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Entry {
     pub id: String,
     pub episode: u32,
@@ -44,7 +44,21 @@ pub struct File {
 
 pub struct Titulky {
     agent: ureq::Agent,
+    /// Requests in the current burst and when it began: at most 10, then a second's pause
+    pace: std::sync::Mutex<(u32, std::time::Instant)>,
+    /// Where seasons' lists and downloads are kept (None: no cache)
+    cache: Option<std::path::PathBuf>,
+    /// To log in with before the first request that needs it (nothing kept: no login needed)
+    later: std::sync::Mutex<Option<(String, String)>>,
 }
+
+/// A season's list is asked for again after this long (new subtitles come).
+const SEASON_KEPT: std::time::Duration = std::time::Duration::from_secs(12 * 3600);
+/// Downloads are kept this long (they do not change).
+const DOWNLOAD_KEPT: std::time::Duration = std::time::Duration::from_secs(60 * 86_400);
+/// Requests in one burst, and the pause after it.
+const BURST: u32 = 10;
+const PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl Default for Titulky {
     fn default() -> Self {
@@ -110,11 +124,51 @@ impl Titulky {
             .timeout(std::time::Duration::from_secs(30))
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) episodist")
             .build();
-        Titulky { agent }
+        let cache = crate::tvmaze::DiskCache::default_dir().map(|d| d.join("titulky"));
+        Titulky { agent, pace: std::sync::Mutex::new((0, std::time::Instant::now())), cache, later: Default::default() }
+    }
+
+    /// Logs in only when the site has to be asked (what is kept needs no login).
+    pub fn login_when_needed(&self, user: &str, password: &str) {
+        *self.later.lock().unwrap() = Some((user.to_string(), password.to_string()));
+    }
+
+    /// Not too many requests at once: after a burst of them, a pause.
+    fn wait_turn(&self) {
+        let mut pace = self.pace.lock().unwrap();
+        let (count, since) = *pace;
+        if count >= BURST {
+            if let Some(left) = PAUSE.checked_sub(since.elapsed()) {
+                std::thread::sleep(left);
+            }
+            *pace = (0, std::time::Instant::now());
+        }
+        if pace.0 == 0 {
+            pace.1 = std::time::Instant::now();
+        }
+        pace.0 += 1;
+    }
+
+    /// A kept file not older than `kept`.
+    fn kept(&self, name: &str, kept: std::time::Duration) -> Option<Vec<u8>> {
+        let p = self.cache.as_ref()?.join(name);
+        let age = std::fs::metadata(&p).ok()?.modified().ok()?.elapsed().ok()?;
+        if age > kept {
+            return None;
+        }
+        std::fs::read(p).ok()
+    }
+
+    fn keep(&self, name: &str, bytes: &[u8]) {
+        if let Some(dir) = &self.cache {
+            let _ = std::fs::create_dir_all(dir);
+            let _ = std::fs::write(dir.join(name), bytes);
+        }
     }
 
     /// Logs in (the session lasts while this lives). A free account is not enough.
     pub fn login(&self, user: &str, password: &str) -> Result<()> {
+        self.wait_turn();
         let r = self
             .agent
             .post(SERVER)
@@ -142,9 +196,14 @@ impl Titulky {
 
     /// A page, following redirects unless they lead to an error message.
     fn get(&self, url: &str) -> Result<ureq::Response> {
+        let pending = self.later.lock().unwrap().take();
+        if let Some((user, password)) = pending {
+            self.login(&user, &password)?;
+        }
         let mut url = url.to_string();
         let mut referer = SERVER.to_string();
         for _ in 0..10 {
+            self.wait_turn();
             let r = match self.agent.get(&url).set("Referer", &referer).call() {
                 Ok(r) => r,
                 Err(ureq::Error::Status(429, _)) => bail!("titulky.com: too many requests, try again in a minute"),
@@ -179,6 +238,10 @@ impl Titulky {
     /// The subtitles of a season (all its episodes) of the show with this IMDb id ("tt…").
     pub fn season(&self, imdb: &str, season: u32) -> Result<Vec<Entry>> {
         let id = imdb.trim_start_matches("tt");
+        let name = format!("season-{id}-{season}.json");
+        if let Some(list) = self.kept(&name, SEASON_KEPT).and_then(|b| serde_json::from_slice(&b).ok()) {
+            return Ok(list);
+        }
         let url = format!("{SERVER}/?action=serial&step={season}&id={id}");
         let html = self.get(&url)?.into_string().context("titulky.com: cannot read the page")?;
         // not logged in (or no VIP): a page that sends the browser to a message
@@ -192,16 +255,25 @@ impl Titulky {
                 bail!("titulky.com: {msg}");
             }
         }
-        Ok(parse_season(&html))
+        let list = parse_season(&html);
+        self.keep(&name, &serde_json::to_vec(&list).unwrap_or_default());
+        Ok(list)
     }
 
     /// Downloads subtitles: the subtitle files in what came (a ZIP, or one file).
     pub fn download(&self, id: &str) -> Result<Vec<File>> {
+        let name = format!("download-{id}");
+        if let Some(bytes) = self.kept(&name, DOWNLOAD_KEPT) {
+            return unpack(&bytes);
+        }
         let r = self.get(&format!("{SERVER}/download.php?id={id}"))?;
         let mut bytes = Vec::new();
         r.into_reader().take(50 << 20).read_to_end(&mut bytes).context("titulky.com: download cut off")?;
-        unpack(&bytes)
+        let files = unpack(&bytes)?;
+        self.keep(&name, &bytes);
+        Ok(files)
     }
+
 }
 
 /// The subtitle files in a download: a ZIP's subtitle files, or the file itself.

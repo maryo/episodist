@@ -13,3 +13,4 @@ pub mod sync;
 pub mod titulky;
 pub mod secrets;
 pub mod subtitles;
+pub mod origins;

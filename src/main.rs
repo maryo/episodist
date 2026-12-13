@@ -390,6 +390,7 @@ fn print_formats(config: &Config) {
         episodes: &[5],
         title: "Solitude",
         airdate: Some("2026-11-20"),
+        release: "1080p.WEB.H264-CAKES",
     };
     let labels = PRESETS.iter().map(|(l, _)| *l).chain(config.naming.custom_templates.iter().map(|_| "Own"));
     for (i, (label, t)) in labels.zip(all_formats(config)).enumerate() {
@@ -397,7 +398,7 @@ fn print_formats(config: &Config) {
         let last = if t == config.naming.template { "  ← last used" } else { "" };
         println!("{:>2}) {sample}{last}\n    {label}: {t}", i + 1);
     }
-    println!("\nPlaceholders: {{show}} {{year}} {{season}} {{episode}} {{episode_last}} {{title}} {{airdate}}");
+    println!("\nPlaceholders: {{show}} {{year}} {{season}} {{episode}} {{episode_last}} {{title}} {{airdate}} {{release}}");
     println!("Numbers can be padded ({{episode:2}} = 05), text can use dots ({{title:dots}}).");
     println!("An empty value takes the separator in front of it along: \"{{episode:2}} - {{title}}\" → \"10\".");
     println!("A file with two episodes gets a range: \"S{{season:2}}E{{episode:2}}\" → \"S01E05-E06\".");
@@ -673,8 +674,10 @@ fn download_subtitles(paths: &[PathBuf], dry_run: bool, language: episodist::tit
         choose: &mut choose,
     };
     let site = episodist::titulky::Titulky::new();
-    site.login(&user, &password)?;
+    site.login_when_needed(&user, &password);
     let mut seasons: std::collections::HashMap<(String, u32), Vec<episodist::titulky::Entry>> = Default::default();
+    // the release that fitted an episode: the season's others try it first
+    let mut fitted: std::collections::HashMap<(String, u32), String> = Default::default();
     let mut failed = false;
     for g in &groups {
         let plan = plan_group(&client, g, &mut opts)?;
@@ -704,7 +707,10 @@ fn download_subtitles(paths: &[PathBuf], dry_run: bool, language: episodist::tit
                 let list = site.season(&imdb, ep.season)?;
                 seasons.insert(key.clone(), list);
             }
-            let list = candidates(&seasons[&key], ep.episodes[0], language, &name);
+            let mut list = candidates(&seasons[&key], ep.episodes[0], language, &episodist::subtitles::released_as(video));
+            if let Some(r) = fitted.get(&key) {
+                episodist::subtitles::prefer(&mut list, r);
+            }
             if list.is_empty() {
                 println!("  {name}: none on titulky.com");
                 continue;
@@ -712,6 +718,9 @@ fn download_subtitles(paths: &[PathBuf], dry_run: bool, language: episodist::tit
             let reference = episodist::sync::reference_cached(video).ok().flatten();
             match pick(&site, &list, reference.as_ref(), config.timing.tolerance_ms, 3)? {
                 Some(t) => {
+                    if matches!(t.fit, Some(episodist::sync::Fit::Fine)) {
+                        fitted.insert(key.clone(), t.entry.release.clone());
+                    }
                     let shift = format!("{:+.1} s", t.shift as f64 / 1000.0);
                     let how = match &t.fit {
                         Some(episodist::sync::Fit::Fine) => format!("fit (shift {shift})"),
