@@ -229,7 +229,7 @@ fn wrap(text: &str, width: usize) -> String {
 
 /// An icon as text in the icon font: unlike an icon element it shows its tooltip.
 /// The buttons in Settings are all this wide (the widest of them).
-const SETTINGS_BUTTON: f64 = 96.0;
+const SETTINGS_BUTTON: f64 = 120.0;
 
 /// An icon with a tooltip: in a see-through box (the icon alone does not catch the mouse).
 fn tip_icon(glyph: &str, size: f64, color: Brush, tip: String) -> View {
@@ -1327,11 +1327,11 @@ impl RenameWindow {
         let (menu_text, menu_button): (&str, View) = match (self.menu, self.menu_busy) {
             (_, true) => (tr("Pracuji…", "Working…"), ProgressRing::new().is_active(true).width(20.0).height(20.0).into()),
             (Some(true), _) => (
-                tr("„Přejmenovat epizody“ v ní je", "“Rename episodes” is in it"),
+                tr("Přidaná", "Added"),
                 Button::new().min_width(SETTINGS_BUTTON).content(tr("Odebrat", "Take out")).on_click(context.callback(|()| Msg::MenuRemove)).into(),
             ),
             (Some(false), _) => (
-                tr("„Přejmenovat epizody“ v ní není", "“Rename episodes” is not in it"),
+                tr("Není přidaná", "Not added"),
                 Button::new()
                     .min_width(SETTINGS_BUTTON)
                     .style(ButtonStyle::Accent)
@@ -1358,7 +1358,15 @@ impl RenameWindow {
                     .row_spacing(10.0)
                     .children(vec![
                         heading(tr("Místní nabídka", "Context menu")).grid_row(0).vertical_alignment(VerticalAlignment::Center).into(),
-                        TextBlock::new().grid_row(0).grid_column(1).text(menu_text).text_wrapping(TextWrapping::Wrap).vertical_alignment(VerticalAlignment::Center).into(),
+                        TextBlock::new()
+                            .grid_row(0)
+                            .grid_column(1)
+                            .text(menu_text)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .tooltip(wrap(tr(
+                                "Položka „Přejmenovat epizody“ v nabídce, která se ukáže po kliknutí pravým tlačítkem na videa, titulky nebo složky s nimi.",
+                                "“Rename episodes” in the menu shown on right-clicking videos, subtitles or folders with them.",
+                            ), 50)),
                         Border::new().grid_row(0).grid_column(2).content(menu_button).into(),
                         heading(tr("Knihovna", "Library")).grid_row(1).vertical_alignment(VerticalAlignment::Center).into(),
                         // the path in a box with ✕ inside at its right end (as the own format's ✓)
@@ -1397,6 +1405,7 @@ impl RenameWindow {
                         ComboBox::new()
                             .grid_row(2)
                             .grid_column(1)
+                            .horizontal_alignment(HorizontalAlignment::Stretch)
                             .items_source(STRUCTURES.iter().map(|(label, _)| format!("{label}\\")).collect::<Vec<_>>())
                             .selected_index(STRUCTURES.iter().position(|(_, t)| *t == self.config.library.structure))
                             .is_enabled(self.config.library.root.is_some())
@@ -1409,7 +1418,7 @@ impl RenameWindow {
                                 "English".to_string(),
                             ])
                             .selected_index(Some(language))
-                            .on_selection_changed(context.callback(Msg::Language)).grid_row(3).grid_column(1).grid_column_span(2).into(),
+                            .on_selection_changed(context.callback(Msg::Language)).grid_row(3).grid_column(1).horizontal_alignment(HorizontalAlignment::Stretch).into(),
                         heading(tr("Časování titulků", "Subtitle timing")).grid_row(4).vertical_alignment(VerticalAlignment::Center).into(),
                         Slider::new()
                             .grid_row(4)
@@ -1469,8 +1478,9 @@ impl RenameWindow {
                 Button::new()
                     .grid_row(1)
                     .horizontal_alignment(HorizontalAlignment::Right)
-                    .min_width(120.0)
-                    .margin(Thickness::new(0.0, 16.0, 0.0, 0.0))
+                    .min_width(SETTINGS_BUTTON)
+                    // in line with the buttons above (they leave room for the scroll bar)
+                    .margin(Thickness::new(0.0, 16.0, 16.0, 0.0))
                     .content(tr("Zavřít", "Close"))
                     .on_click(context.callback(|()| Msg::SettingsClosed)),
             )))
