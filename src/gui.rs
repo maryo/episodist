@@ -281,25 +281,25 @@ fn kind_name(icon: Option<(&str, Brush, f64)>, text: TextBlock) -> Grid {
 /// A subtitle's language after its name: its code ("CS") in a small grey box, the same
 /// width for every code.
 fn language_badge(code: &str) -> View {
+    // like the sites' icons: a grey square, the code white in it
     Border::new()
-        .border_brush(Color::rgb(0x8a, 0x8a, 0x8a))
-        .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
+        .background(Color::rgb(0x8a, 0x8a, 0x8a))
         .corner_radius(CornerRadius::new(3.0, 3.0, 3.0, 3.0))
-        // a square like the sites' icons; the letters in its middle
+        // 15 wide (two capitals are 11, the same room either side), 16 high (they are 6)
         .width(15.0)
-        .height(15.0)
-        .margin(Thickness::new(8.0, 0.0, 0.0, 0.0))
+        .height(16.0)
         .vertical_alignment(VerticalAlignment::Center)
         .content(
             TextBlock::new()
                 .text(code.to_uppercase())
-                .font_size(7.0)
+                .font_size(9.0)
                 .font_weight(FontWeight::SEMI_BOLD)
-                .foreground(Color::rgb(0x6e, 0x6e, 0x6e))
+                .foreground(Color::rgb(0xff, 0xff, 0xff))
                 .horizontal_alignment(HorizontalAlignment::Center)
                 .vertical_alignment(VerticalAlignment::Center)
-                // capitals sit low in their line: a pixel up, to the middle
-                .margin(Thickness::new(0.0, -1.0, 0.0, 0.0)),
+                // the capitals in the middle of the square (measured on screen: the line's
+                // middle is lower than theirs)
+                .margin(Thickness::new(0.0, -1.0, 0.0, 1.0)),
         )
         .into()
 }
@@ -311,12 +311,13 @@ fn with_language(name: Grid, language: Option<&str>) -> Grid {
         Some(l) => Grid::new()
             .columns([GridLength::Auto, GridLength::Auto])
             .vertical_alignment(VerticalAlignment::Center)
-            .children((name, Border::new().grid_column(1).content(language_badge(l)))),
+            .children((name, Border::new().grid_column(1).margin(Thickness::new(8.0, 0.0, 0.0, 0.0)).content(language_badge(l)))),
     }
 }
 
-/// The site's own small icon, by its name: grey, drawn on a 16 px grid after the sites' own
-/// (titulky.com's favicon; OpenSubtitles' logo from opensubtitles/vlsub-opensubtitles-com, GPL-3.0).
+/// The site's own small icon, by its name: 16 px, grey, drawn on its pixel grid after the
+/// sites' own (titulky.com's favicon; OpenSubtitles' logo from
+/// opensubtitles/vlsub-opensubtitles-com, GPL-3.0). SVG, so it stays sharp when scaled.
 fn site_icon(site: &str) -> &'static [u8] {
     match site {
         "titulky.com" => include_bytes!("../assets/titulky.svg"),
@@ -3833,10 +3834,10 @@ impl Component for RenameWindow {
                                     // drawn on a 16 px grid: one to one, so it stays sharp
                                     .width(16.0)
                                     .height(16.0)
-                                    .margin(Thickness::new(8.0, 0.0, 0.0, 0.0))
+                                    .margin(Thickness::new(6.0, 0.0, 0.0, 0.0))
                                     .vertical_alignment(VerticalAlignment::Center);
                                 let name = StackPanel::new().orientation(Orientation::Horizontal).children((
-                                    TextBlock::new().text(text.clone()).vertical_alignment(VerticalAlignment::Center),
+                                    TextBlock::new().text(text.clone()).vertical_alignment(VerticalAlignment::Center).margin(Thickness::new(0.0, 0.0, 8.0, 0.0)),
                                     language_badge(code),
                                     source,
                                 ));
