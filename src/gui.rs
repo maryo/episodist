@@ -2558,7 +2558,8 @@ impl Component for RenameWindow {
         if let Some(l) = language
             && !self.moving
         {
-            left_parts.push(l.into());
+            // first: the more important "Move into the library" stays next to the button
+            left_parts.insert(0, l.into());
         }
         let left = StackPanel::new()
             .orientation(Orientation::Horizontal)
