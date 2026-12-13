@@ -1780,6 +1780,39 @@ impl RenameWindow {
         }
     }
 
+    /// The subtitles' icon in the icons' column of a video that has them inside (which ones in
+    /// its tooltip).
+    fn inside_icon(&self, item: &episodist::plan::Item, row: i32) -> Option<View> {
+        let names: Vec<&str> = self
+            .inside_languages(item)
+            .iter()
+            .filter_map(|l| SUBTITLE_LANGUAGES.iter().find(|(c, _, _)| c == l))
+            .map(|(_, cs, en)| if czech() { *cs } else { *en })
+            .collect();
+        (!names.is_empty()).then(|| {
+            Border::new()
+                .grid_row(row)
+                .grid_column(3)
+                .vertical_alignment(VerticalAlignment::Center)
+                .content(tip_icon(
+                    "\u{E7F0}",
+                    14.0,
+                    ThemeBrush::AccentText.into(),
+                    format!("{} {}", tr("Titulky uvnitř videa:", "Subtitles inside the video:"), names.join(", ")),
+                ))
+                .into()
+        })
+    }
+
+    /// The languages wanted whose subtitles the video has inside (none next to it).
+    fn inside_languages(&self, item: &episodist::plan::Item) -> Vec<&'static str> {
+        SUBTITLE_LANGUAGES
+            .iter()
+            .map(|(c, _, _)| *c)
+            .filter(|c| matches!(self.fetched.get(&(item.src.clone(), *c)), Some(Fetch::Inside)))
+            .collect()
+    }
+
     /// The subtitles found to save for the videos of section `g` (their keys).
     fn found_in(&self, g: usize) -> Vec<(PathBuf, &'static str)> {
         let Some(plan) = self.plans.get(g) else { return Vec::new() };
@@ -2979,7 +3012,7 @@ impl Component for RenameWindow {
                 if let Some(Fetch::Found { site, release, ext, .. }) = self.fetched.get(&(item.src.clone(), *code))
                     && let Some(to) = self.fetch_shown(item, code, ext)
                 {
-                    need_old = need_old.max(site.chars().count() + 2 + release.chars().count());
+                    need_old = need_old.max(site.chars().count() + 16 + release.chars().count());
                     need_new = need_new.max(self.new_label(&item.src, &to).0.chars().count() + file_name(&to).chars().count());
                 }
             }
@@ -3543,6 +3576,7 @@ impl Component for RenameWindow {
                                         .vertical_alignment(VerticalAlignment::Center)
                                         .tooltip(why),
                                 ),
+                                _ if notes.is_empty() => cells.extend(self.inside_icon(item, row)),
                                 _ => cells.extend(mark(row, notes, false)),
                             }
                         } else {
@@ -3576,7 +3610,8 @@ impl Component for RenameWindow {
                                     .tooltip(why),
                             ),
                             Status::Missing(why) => cells.extend(mark(row, vec![(Level::Warning, note_text(&why))], false)),
-                            Status::Done | Status::Open => {}
+                            // subtitles inside the video: the subtitles' icon, which ones in its tooltip
+                            Status::Done | Status::Open => cells.extend(self.inside_icon(item, row)),
                         }
                     }
                 }
@@ -3610,7 +3645,26 @@ impl Component for RenameWindow {
                                 let on = !self.fetch_unchecked.contains(&key);
                                 cells.push(check(on, row, indent, Box::new(move |v| Msg::CheckFetch(video.clone(), language, v))));
                                 cells.extend(mark(row, vec![(*level, note.clone())], false));
-                                cells.push(cell(format!("{site}: {release}"), row, 1, false, indent));
+                                // not a file yet: ⤓ "Download from titulky.com · release"
+                                let text = format!("{} {site} · {release}", tr("Stáhnout z", "Download from"));
+                                cells.push(
+                                    StackPanel::new()
+                                        .orientation(Orientation::Horizontal)
+                                        .spacing(6.0)
+                                        .grid_row(row)
+                                        .grid_column(2)
+                                        .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .children((
+                                            glyph_text("\u{E896}", 13.0, ThemeBrush::AccentText.into()).vertical_alignment(VerticalAlignment::Center),
+                                            TextBlock::new()
+                                                .text(text.clone())
+                                                .text_trimming(TextTrimming::CharacterEllipsis)
+                                                .vertical_alignment(VerticalAlignment::Center),
+                                        ))
+                                        .tooltip(text)
+                                        .into(),
+                                );
                                 if let Some(to) = self.fetch_shown(item, code, ext) {
                                     cells.push(target(&item.src, &to, row));
                                 }
