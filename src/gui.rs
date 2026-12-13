@@ -263,27 +263,19 @@ fn tip_icon(glyph: &str, size: f64, color: Brush, tip: String) -> View {
         .tooltip(tip)
 }
 
-/// A current name with the icon of what it is in front (a video, subtitles, subtitles to
-/// download), so every name starts in the same place; a name that is no video or subtitles has
-/// the icon's room empty.
+/// A current name, with an icon in front for subtitles to download (files have none: the
+/// download icon stands right after the checkbox, its text a step further right).
 fn kind_name(icon: Option<(&str, Brush, f64)>, text: TextBlock) -> Grid {
+    let has_icon = icon.is_some();
     let icon: View = match icon {
         Some((glyph, color, opacity)) => glyph_text(glyph, 13.0, color).opacity(opacity).vertical_alignment(VerticalAlignment::Center).into(),
         None => Border::new().into(),
     };
+    let room = if has_icon { 20.0 } else { 0.0 };
     Grid::new()
-        .columns([GridLength::Pixel(20.0), GridLength::STAR])
+        .columns([GridLength::Pixel(room), GridLength::STAR])
         .vertical_alignment(VerticalAlignment::Center)
         .children((icon, text.grid_column(1)))
-}
-
-/// The icon of a file's kind: a video, subtitles (grey), none.
-fn kind_icon(name: &str) -> Option<(&'static str, Brush, f64)> {
-    match episodist::plan::media_kind(Path::new(name)) {
-        Some(MediaKind::Video) => Some(("\u{E714}", ThemeBrush::PrimaryText.into(), 0.55)),
-        Some(MediaKind::Subtitle) => Some(("\u{E8A5}", ThemeBrush::PrimaryText.into(), 0.55)),
-        _ => None,
-    }
 }
 
 fn glyph_text(glyph: &str, size: f64, color: Brush) -> TextBlock {
@@ -3041,7 +3033,7 @@ impl Component for RenameWindow {
             }
         }
         // never narrower than the column titles (all named right: nothing new to show)
-        // (the current names have their kinds' icons in front: 20 px)
+        // (found subtitles have the download icon in front: 20 px)
         let (need_old, need_new) = (need_old.max(16) as f64 * 7.4 + 20.0, need_new.max(12) as f64 * 7.8);
         // first column: ▾ / ▸ to fold a show's section (none with one show)
         // shows with several seasons: one line for the show, its seasons under it (one more fold)
@@ -3089,7 +3081,7 @@ impl Component for RenameWindow {
                 .vertical_alignment(VerticalAlignment::Center);
             if column == 1 {
                 // a current name: its kind's icon in front
-                return kind_name(kind_icon(&text), t).grid_row(r).grid_column(2).margin(Thickness::new(indent, 0.0, 0.0, 0.0)).tooltip(text);
+                return kind_name(None, t).grid_row(r).grid_column(2).margin(Thickness::new(indent, 0.0, 0.0, 0.0)).tooltip(text);
             }
             t.grid_row(r).grid_column(column + 1).margin(Thickness::new(indent, 0.0, 0.0, 0.0)).tooltip(text)
         };
@@ -3134,7 +3126,7 @@ impl Component for RenameWindow {
                 .opacity(0.7)
                 .text_trimming(TextTrimming::CharacterEllipsis)
                 .vertical_alignment(VerticalAlignment::Center);
-            kind_name(kind_icon(&text), t).grid_row(r).grid_column(2).margin(Thickness::new(indent, 0.0, 0.0, 0.0)).tooltip(text)
+            kind_name(None, t).grid_row(r).grid_column(2).margin(Thickness::new(indent, 0.0, 0.0, 0.0)).tooltip(text)
         };
         // a current name with a note under it in its tooltip (why it waits, why it cannot be renamed)
         let noted = |text: String, r: i32, indent: f64, grey: bool, why: &str| -> View {
@@ -3144,7 +3136,7 @@ impl Component for RenameWindow {
                 .text_trimming(TextTrimming::CharacterEllipsis)
                 .vertical_alignment(VerticalAlignment::Center);
             let tip = format!("{text}\n\n{}", wrap(why, 44));
-            kind_name(kind_icon(&text), t).grid_row(r).grid_column(2).margin(Thickness::new(indent, 0.0, 0.0, 0.0)).tooltip(tip)
+            kind_name(None, t).grid_row(r).grid_column(2).margin(Thickness::new(indent, 0.0, 0.0, 0.0)).tooltip(tip)
         };
         // (i) before the new name, its tooltip says why. Blue: just so you know (no title yet,
         // paired by guess). Amber (!): cannot be renamed.
@@ -3553,7 +3545,7 @@ impl Component for RenameWindow {
                     .text_trimming(TextTrimming::CharacterEllipsis)
                     .vertical_alignment(VerticalAlignment::Center);
                 cells.push(
-                    kind_name(kind_icon(&name), t)
+                    kind_name(None, t)
                         .grid_row(*row)
                         .grid_column(2)
                         .grid_column_span(3)
@@ -3664,8 +3656,7 @@ impl Component for RenameWindow {
                                 let on = !self.fetch_unchecked.contains(&key);
                                 cells.push(check(on, row, indent, Box::new(move |v| Msg::CheckFetch(video.clone(), language, v))));
                                 cells.extend(mark(row, vec![(*level, note.clone())], false));
-                                // not a file yet: ⤓ "titulky.com (release)" (the files have their kinds' icons
-                                // there)
+                                // not a file yet: ⤓ "titulky.com (release)", the icon right after the checkbox
                                 let text = format!("{site} ({release})");
                                 let tip = format!("{} {site}, {} {release}", tr("Stáhnout z", "Download from"), tr("verze", "release"));
                                 cells.push(
