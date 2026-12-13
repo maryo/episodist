@@ -1071,7 +1071,7 @@ impl RenameWindow {
         ContentDialog::new()
             .is_open(true)
             .title(tr("Nastavení", "Settings"))
-            .content(StackPanel::new().spacing(14.0).min_width(420.0).children((
+            .content(StackPanel::new().spacing(14.0).width(460.0).children((
                 StackPanel::new().spacing(6.0).children((
                     heading(tr("Nabídka po kliknutí pravým tlačítkem", "Right-click menu")),
                     Grid::new().columns([GridLength::STAR, GridLength::Auto]).column_spacing(12.0).children((
@@ -1081,34 +1081,38 @@ impl RenameWindow {
                 )),
                 StackPanel::new().spacing(6.0).children((
                     heading(tr("Knihovna seriálů", "Library of shows")),
-                    Grid::new().columns([GridLength::STAR, GridLength::Auto]).column_spacing(12.0).children((
-                        TextBlock::new()
-                            .text(self.config.library.root.as_ref().map_or_else(
-                                || tr("Nenastavena: soubory zůstanou, kde jsou.", "Not set: files stay where they are.").to_string(),
-                                |r| r.display().to_string(),
-                            ))
-                            .text_trimming(TextTrimming::CharacterEllipsis)
-                            .vertical_alignment(VerticalAlignment::Center),
-                        StackPanel::new().grid_column(1).orientation(Orientation::Horizontal).spacing(6.0).children({
-                            let mut b: Vec<View> = vec![Button::new()
-                                .content(tr("Vybrat…", "Choose…"))
-                                .on_click(context.callback(|()| Msg::LibraryPick))
+                    // the path in a box with ✕ inside at its right end (as the own format's ✓), "Choose…" next to it
+                    Grid::new().columns([GridLength::STAR, GridLength::Auto]).column_spacing(8.0).children((
+                        Grid::new().children({
+                            let set = self.config.library.root.is_some();
+                            let mut v: Vec<View> = vec![TextBox::new()
+                                .is_read_only(true)
+                                .text(self.config.library.root.as_ref().map_or(String::new(), |r| r.display().to_string()))
+                                .placeholder_text(tr("Nenastavena: soubory zůstanou, kde jsou", "Not set: files stay where they are"))
+                                .padding(Thickness::new(10.0, 5.0, if set { 36.0 } else { 10.0 }, 6.0))
                                 .into()];
-                            // set: it can be taken away again
-                            if self.config.library.root.is_some() {
-                                b.push(
+                            if set {
+                                v.push(
                                     Button::new()
-                                        // an empty line of text: as high as the button with text
-                                        .content(StackPanel::new().orientation(Orientation::Horizontal).children((
-                                            FontIcon::new().glyph("\u{E711}").font_size(12.0),
-                                            TextBlock::new().text(""),
-                                        )))
+                                        .horizontal_alignment(HorizontalAlignment::Right)
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .margin(Thickness::new(0.0, 0.0, 4.0, 0.0))
+                                        .style(ButtonStyle::Subtle)
+                                        .width(28.0)
+                                        .height(24.0)
+                                        .padding(Thickness::uniform(0.0))
+                                        .content(FontIcon::new().glyph("\u{E711}").font_size(12.0))
                                         .on_click(context.callback(|()| Msg::LibraryClear))
-                                        .tooltip(tr("Zrušit knihovnu (soubory zůstanou, kde jsou)", "No library (files stay where they are)")),
+                                        .tooltip(tr("Zrušit knihovnu (soubory zůstanou, kde jsou)", "No library (files stay where they are)"))
+                                        .into(),
                                 );
                             }
-                            b
+                            v
                         }),
+                        Button::new()
+                            .grid_column(1)
+                            .content(tr("Vybrat…", "Choose…"))
+                            .on_click(context.callback(|()| Msg::LibraryPick)),
                     )),
                     ComboBox::new()
                         .items_source(STRUCTURES.iter().map(|(label, _)| format!("{label}\\")).collect::<Vec<_>>())
@@ -2530,14 +2534,17 @@ impl Component for RenameWindow {
             && !self.plans.is_empty()
             && self.engine.as_ref().is_some_and(|e| e.groups.iter().any(|g| g.hint_source != "folder"))
         {
-            // no library yet, and files from Downloads or a release folder: they could go there
+            // no library yet, and files from Downloads or a release folder: the same checkbox,
+            // checking it asks for the library's folder first
             left_parts.push(
-                HyperlinkButton::new()
-                    .content(tr("Přesouvat do knihovny…", "Move into a library…"))
-                    .on_click(context.callback(|()| Msg::LibraryPick))
+                CheckBox::new()
+                    .is_checked(false)
+                    .content(tr("Přesunout do knihovny", "Move into the library"))
+                    .is_enabled(!self.loading)
+                    .on_is_checked_changed(context.callback(|v: Option<bool>| if v == Some(true) { Msg::LibraryPick } else { Msg::MoveFiles(false) }))
                     .tooltip(tr(
-                        "Vyber složku se seriály (třeba E:\\TV Shows). Soubory se do ní přesunou do složek seriálu a série. Změnit jde v nastavení.",
-                        "Pick the folder with your shows (e.g. E:\\TV Shows). Files are moved into its show and season folders. It can be changed in Settings.",
+                        "Vybere se složka se seriály (třeba E:\\TV Shows) a soubory se do ní přesunou do složek seriálu a série. Změnit jde v nastavení.",
+                        "Pick the folder with your shows (e.g. E:\\TV Shows); files are moved into its show and season folders. It can be changed in Settings.",
                     ))
                     .into(),
             );
