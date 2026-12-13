@@ -266,6 +266,8 @@ impl Sites {
         reference: Option<&Reference>,
         tolerance: i64,
     ) -> Search {
+        // titulky.com first for Czech and Slovak (the better source for them), OpenSubtitles after
+        let mut first: Vec<Candidate> = Vec::new();
         let mut list: Vec<Candidate> = Vec::new();
         let mut problems: Vec<String> = Vec::new();
         if let Some(site) = &self.titulky
@@ -277,7 +279,7 @@ impl Sites {
         {
             let entries = memo.seasons.entry((imdb.to_string(), season)).or_insert_with(|| site.season(imdb, season).map_err(|e| format!("{e:#}")));
             match entries {
-                Ok(e) => list.extend(from_titulky(e, episode, lang)),
+                Ok(e) => first.extend(from_titulky(e, episode, lang)),
                 Err(e) => problems.push(e.clone()),
             }
         }
@@ -291,19 +293,27 @@ impl Sites {
                 Err(e) => problems.push(e.clone()),
             }
         }
-        let offered = list.len();
-        rank(&mut list, &released_as(video));
-        if let Some(r) = memo.fitted.get(&(imdb.to_string(), season)) {
-            prefer(&mut list, r);
-        }
+        let offered = first.len() + list.len();
+        let name = released_as(video);
+        let fitted = memo.fitted.get(&(imdb.to_string(), season)).cloned();
         let download = |c: &Candidate| self.download(c);
-        let best = match pick(&download, &list, reference, tolerance, 3) {
-            Ok(b) => b,
-            Err(e) => {
-                problems.push(format!("{e:#}"));
-                None
+        let mut best = None;
+        // the first source's subtitles are taken also when their timing needs fixing; the
+        // others only when none of them can be used
+        for list in [first, list] {
+            if list.is_empty() || best.is_some() {
+                continue;
             }
-        };
+            let mut list = list;
+            rank(&mut list, &name);
+            if let Some(r) = &fitted {
+                prefer(&mut list, r);
+            }
+            match pick(&download, &list, reference, tolerance, 3) {
+                Ok(b) => best = b,
+                Err(e) => problems.push(format!("{e:#}")),
+            }
+        }
         if let Some(t) = &best
             && matches!(t.fit, Some(Fit::Fine))
         {
