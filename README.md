@@ -2,6 +2,14 @@
 
 Renames TV episodes (and their subtitles) using [TVmaze](https://www.tvmaze.com) – no API key needed.
 
+![Episodist on Windows: a season from Downloads, renamed and moved into the library](docs/screenshot.png)
+
+On Windows it is a window (WinUI 3), also opened from Explorer's context menu on videos,
+subtitles or folders: the new names side by side with the current ones, moving into the library
+(`Show\Season N\`), the languages of subtitles inside the videos, missing subtitles found on
+titulky.com and OpenSubtitles, and their timing checked and fixed against the video's own.
+It is also a command line tool (Windows and Linux):
+
 ```
 episodist rename "E:\TV Shows\Nocturne"        # preview, then asks
 episodist rename -n <paths>                    # preview only

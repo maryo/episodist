@@ -314,6 +314,24 @@ fn language_badge(code: &str) -> View {
         .into()
 }
 
+/// A file's name with its status icon after it (when there is one): what there is to say about
+/// the file stands next to it.
+fn with_icon(name: Grid, icon: Option<View>) -> Grid {
+    match icon {
+        None => name,
+        Some(icon) => Grid::new()
+            .horizontal_alignment(HorizontalAlignment::Left)
+            .columns([GridLength::STAR, GridLength::Auto])
+            .vertical_alignment(VerticalAlignment::Center)
+            .children((name, Border::new().grid_column(1).margin(Thickness::new(8.0, 0.0, 0.0, 0.0)).content(icon))),
+    }
+}
+
+/// A small ring: something about the file is still being found out (`why` in its tooltip).
+fn ring(why: &str) -> View {
+    ProgressRing::new().is_active(true).width(14.0).height(14.0).vertical_alignment(VerticalAlignment::Center).tip(why)
+}
+
 /// A subtitle file's name with its language after it (when it is known).
 fn with_language(name: Grid, language: Option<&str>) -> Grid {
     with_languages(name, &language.into_iter().collect::<Vec<_>>(), None)
@@ -3410,7 +3428,8 @@ impl Component for RenameWindow {
         }
         // never narrower than the column titles (all named right: nothing new to show)
         // (found subtitles have the download icon in front: 20 px)
-        let (mut need_old, need_new) = (need_old.max(16) as f64 * 7.4 + 20.0, need_new.max(12) as f64 * 7.8);
+        // (a status icon after a name: 24 px more)
+        let (mut need_old, need_new) = (need_old.max(16) as f64 * 7.4 + 20.0 + 24.0, need_new.max(12) as f64 * 7.8);
         // a show's line (its name, its season, ✎ and ⟳) stays within the first column too
         for p in self.plans.iter().filter(|p| p.show.is_some() && !merged_away(p)) {
             let name = p.show.as_ref().map_or(0, |s| s.label().chars().count());
@@ -3438,7 +3457,7 @@ impl Component for RenameWindow {
         // more than half.
         // (the table: the window less its margins, the card's edge, the other columns, the gaps
         // between columns and the scroll bar)
-        let room = (self.width - 24.0 - 2.0 - 12.0 - fold_width - 20.0 - 18.0 - 5.0 * 8.0 - 12.0).max(200.0);
+        let room = (self.width - 24.0 - 2.0 - 12.0 - fold_width - 20.0 - 5.0 * 8.0 - 12.0).max(200.0);
         let half = room / 2.0;
         let old_width = if need_old <= half && need_new <= half {
             half
@@ -3456,7 +3475,8 @@ impl Component for RenameWindow {
                 GridLength::Pixel(fold_width),
                 GridLength::Pixel(20.0),
                 GridLength::Pixel(old_width),
-                GridLength::Pixel(18.0),
+                // (the icons stand after the names now: no column of their own)
+                GridLength::Pixel(0.0),
                 GridLength::STAR,
                 GridLength::Pixel(0.0),
             ]
@@ -3551,19 +3571,11 @@ impl Component for RenameWindow {
         // everything in its tooltip. Amber ⚠ (a file in the way, timing not sure), blue ⏱ (timing
         // gets fixed), blue ⓘ (just so you know), green ⏱ (timing fits); a ring while the timing
         // is checked and there is nothing else.
-        let mark = |r: i32, mut notes: Vec<(Level, String)>, checking: bool| -> Option<View> {
+        // (after the file's name, see `with_icon`)
+        let mark = |mut notes: Vec<(Level, String)>, checking: bool| -> Option<View> {
             notes.sort_by_key(|(level, _)| *level);
             let Some((top, _)) = notes.first() else {
-                return checking.then(|| {
-                    ProgressRing::new()
-                        .is_active(true)
-                        .width(14.0)
-                        .height(14.0)
-                        .grid_row(r)
-                        .grid_column(3)
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .tip(tr("Kontroluji časování…", "Checking the timing…"))
-                });
+                return checking.then(|| ring(tr("Kontroluji časování…", "Checking the timing…")));
             };
             let (glyph, size, color): (&str, f64, Brush) = match top {
                 Level::Warning => ("\u{E7BA}", 16.0, Color::rgb(0xD2, 0x92, 0x00).into()),
@@ -3572,7 +3584,7 @@ impl Component for RenameWindow {
                 Level::Fine => ("\u{E916}", 14.0, Color::rgb(0x2E, 0x9E, 0x44).into()),
             };
             let tip = notes.iter().map(|(_, t)| wrap(t, 44)).collect::<Vec<_>>().join("\n\n");
-            Some(Border::new().grid_row(r).grid_column(3).vertical_alignment(VerticalAlignment::Center).content(tip_icon(glyph, size, color, tip)).into())
+            Some(Border::new().vertical_alignment(VerticalAlignment::Center).content(tip_icon(glyph, size, color, tip)).into())
         };
         let line = |r: i32| -> View {
             Border::new()
@@ -4011,7 +4023,7 @@ impl Component for RenameWindow {
             });
             // the files already named right: in their place among the others, with a tick
             // the files already named right: a tick in front
-            let fine_row = |cells: &mut Vec<View>, row: &mut i32, name: String, languages: Vec<&str>, tip: Option<String>| {
+            let fine_row = |cells: &mut Vec<View>, row: &mut i32, name: String, languages: Vec<&str>, tip: Option<String>, icon: Option<View>| {
                 *row += 1;
                 cells.push(line(*row));
                 cells.push(
@@ -4027,7 +4039,7 @@ impl Component for RenameWindow {
                     .text_trimming(TextTrimming::CharacterEllipsis)
                     .vertical_alignment(VerticalAlignment::Center);
                 cells.push(
-                    with_languages(kind_name(None, t), &languages, tip)
+                    with_icon(with_languages(kind_name(None, t), &languages, tip), icon)
                         .grid_row(*row)
                         .grid_column(2)
                         .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
@@ -4051,7 +4063,7 @@ impl Component for RenameWindow {
                     && copy_done(item)
                 {
                     let (codes, tip) = self.inside_badges(item);
-                    fine_row(&mut cells, &mut row, old.clone(), codes, tip);
+                    fine_row(&mut cells, &mut row, old.clone(), codes, tip, None);
                     cells.pop();
                     let (folder, name) = self.new_label(&item.src, dst);
                     let at = format!("{folder}{name}");
@@ -4072,6 +4084,7 @@ impl Component for RenameWindow {
                     Some(new) => {
                         row += 1;
                         cells.push(line(row));
+                        let mut icon: Option<View> = None;
                         if checkable {
                             cells.push(check(item.checked, row, indent, Box::new(move |on| Msg::Check(g, i, on))));
                             // ran into another file: amber; just so you know: blue
@@ -4082,20 +4095,11 @@ impl Component for RenameWindow {
                             if let Status::Missing(why) = &status {
                                 notes.push((Level::Warning, note_text(why)));
                             }
-                            match status {
-                                Status::Busy(why) if notes.is_empty() => cells.push(
-                                    ProgressRing::new()
-                                        .is_active(true)
-                                        .width(14.0)
-                                        .height(14.0)
-                                        .grid_row(row)
-                                        .grid_column(3)
-                                        .vertical_alignment(VerticalAlignment::Center)
-                                        .tip(why),
-                                ),
-                                _ if notes.is_empty() => {}
-                                _ => cells.extend(mark(row, notes, false)),
-                            }
+                            icon = match status {
+                                Status::Busy(why) if notes.is_empty() => Some(ring(why)),
+                                _ if notes.is_empty() => None,
+                                _ => mark(notes, false),
+                            };
                         } else {
                             cells.push(warn(row, indent, note.as_deref().map(note_text).unwrap_or_default()));
                         }
@@ -4107,7 +4111,7 @@ impl Component for RenameWindow {
                             (None, true) => {
                                 let (codes, tip) = self.inside_badges(item);
                                 let t = TextBlock::new().text(old.clone()).text_trimming(TextTrimming::CharacterEllipsis).vertical_alignment(VerticalAlignment::Center);
-                                with_languages(kind_name(None, t), &codes, tip)
+                                with_icon(with_languages(kind_name(None, t), &codes, tip), icon.take())
                                     .grid_row(row)
                                     .grid_column(2)
                                     .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
@@ -4124,23 +4128,13 @@ impl Component for RenameWindow {
                         // the name is right: a tick; its subtitles in the icons' column (still
                         // being found out: a ring; none to be had: ⚠; found: their own row)
                         let (codes, tip) = self.inside_badges(item);
-                        fine_row(&mut cells, &mut row, old, codes, tip);
-                        match self.video_status(item) {
-                            Status::Busy(why) => cells.push(
-                                ProgressRing::new()
-                                    .is_active(true)
-                                    .width(14.0)
-                                    .height(14.0)
-                                    .grid_row(row)
-                                    .grid_column(3)
-                                    .vertical_alignment(VerticalAlignment::Center)
-                                    .tip(why),
-                            ),
-                            Status::Missing(why) => cells.extend(mark(row, vec![(Level::Warning, note_text(&why))], false)),
-                            // subtitles inside the video: the subtitles' icon, which ones in its tooltip
-                            // subtitles inside the video: badges after its name
-                            Status::Done | Status::Open => {}
-                        }
+                        // (subtitles inside the video: badges after its name)
+                        let icon = match self.video_status(item) {
+                            Status::Busy(why) => Some(ring(why)),
+                            Status::Missing(why) => mark(vec![(Level::Warning, note_text(&why))], false),
+                            Status::Done | Status::Open => None,
+                        };
+                        fine_row(&mut cells, &mut row, old, codes, tip, icon);
                     }
                 }
                 for (c, sub) in item.companions.iter().enumerate() {
@@ -4148,19 +4142,19 @@ impl Component for RenameWindow {
                     let retime = matches!(timing, Some(Timing::Off { .. } | Timing::Unsure { .. }));
                     if sub.from == sub.to && !retime {
                         let language = episodist::subtitles::subtitle_language(&sub.from);
-                        fine_row(&mut cells, &mut row, file_name(&sub.from), language.as_deref().into_iter().collect(), None);
-                        cells.extend(mark(row, timing_note(timing).into_iter().collect(), matches!(timing, Some(Timing::Checking))));
+                        let icon = mark(timing_note(timing).into_iter().collect(), matches!(timing, Some(Timing::Checking)));
+                        fine_row(&mut cells, &mut row, file_name(&sub.from), language.as_deref().into_iter().collect(), None, icon);
                         continue;
                     }
                     row += 1;
                     cells.push(line(row));
                     cells.push(check(sub.checked, row, indent, Box::new(move |on| Msg::CheckSubtitle(g, i, c, on))));
                     let notes: Vec<(Level, String)> = clash_note(&sub.clash).into_iter().chain(timing_note(timing)).collect();
-                    cells.extend(mark(row, notes, matches!(timing, Some(Timing::Checking))));
+                    let icon = mark(notes, matches!(timing, Some(Timing::Checking)));
                     let name = file_name(&sub.from);
                     let t = TextBlock::new().text(name.clone()).text_trimming(TextTrimming::CharacterEllipsis).vertical_alignment(VerticalAlignment::Center);
                     cells.push(
-                        with_language(kind_name(None, t), episodist::subtitles::subtitle_language(&sub.from).as_deref())
+                        with_icon(with_language(kind_name(None, t), episodist::subtitles::subtitle_language(&sub.from).as_deref()), icon)
                             .grid_row(row)
                             .grid_column(2)
                             .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
@@ -4181,7 +4175,7 @@ impl Component for RenameWindow {
                                 let (video, language) = (item.src.clone(), *code);
                                 let on = !self.fetch_unchecked.contains(&key);
                                 cells.push(check(on, row, indent, Box::new(move |v| Msg::CheckFetch(video.clone(), language, v))));
-                                cells.extend(mark(row, vec![(*level, note.clone())], false));
+                                let icon = mark(vec![(*level, note.clone())], false);
                                 // not a file yet: ⤓ the name they get next to the video as it is now (the
                                 // site and release in the tooltip), the icon right after the checkbox;
                                 // on the right the name after renaming, when that differs
@@ -4214,6 +4208,7 @@ impl Component for RenameWindow {
                                         Border::new().grid_column(1).content(language_badge(code)),
                                         Border::new().grid_column(2).content(source),
                                     ));
+                                let name = with_icon(name, icon);
                                 cells.push(
                                     Grid::new()
                                         .columns([GridLength::Pixel(20.0), GridLength::STAR])
