@@ -318,8 +318,10 @@ fn language_badge(code: &str) -> View {
 fn with_language(name: Grid, language: Option<&str>) -> Grid {
     match language {
         None => name,
+        // the name shortened (…) when the column is narrow, the badge kept whole after it
         Some(l) => Grid::new()
-            .columns([GridLength::Auto, GridLength::Auto])
+            .horizontal_alignment(HorizontalAlignment::Left)
+            .columns([GridLength::STAR, GridLength::Auto])
             .vertical_alignment(VerticalAlignment::Center)
             .children((name, Border::new().grid_column(1).margin(Thickness::new(8.0, 0.0, 0.0, 0.0)).content(language_badge(l)))),
     }
@@ -360,9 +362,9 @@ fn short_release(release: &str) -> String {
 }
 
 /// ⟳ by a show's name: its episodes and missing subtitles asked for again.
-fn look_again_button(g: usize, enabled: bool, context: &ViewContext<RenameWindow>) -> View {
+fn look_again_button(g: usize, column: i32, enabled: bool, context: &ViewContext<RenameWindow>) -> View {
     Button::new()
-        .grid_column(2)
+        .grid_column(column)
         .horizontal_alignment(HorizontalAlignment::Left)
         .style(ButtonStyle::Subtle)
         .padding(Thickness::new(6.0, 4.0, 6.0, 4.0))
@@ -2541,6 +2543,10 @@ impl Component for RenameWindow {
                 if !self.minimum_set {
                     self.minimum_set = true;
                     keep_minimum_size();
+                    // started again by Explorer (from the context menu): in front, over Explorer
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(own_window());
+                    }
                 }
                 self.width = w;
                 self.height = h;
@@ -3179,15 +3185,19 @@ impl Component for RenameWindow {
                 Action::Skip(_) | Action::Unchanged => need_old = need_old.max(file_name(&item.src).chars().count()),
             }
             for c in &item.companions {
-                need_old = need_old.max(file_name(&c.from).chars().count());
+                // (its language badge after it: about 3 characters)
+                let badge = if episodist::subtitles::subtitle_language(&c.from).is_some() { 3 } else { 0 };
+                need_old = need_old.max(file_name(&c.from).chars().count() + badge);
                 need_new = need_new.max(self.new_label(&c.from, &c.to).0.chars().count() + file_name(&c.to).chars().count());
             }
-            // subtitles found: "titulky.com: release" and where they end up
+            // subtitles found: their name, the language badge and the site's icon (about 6
+            // characters), and where they end up
             for (code, _, _) in SUBTITLE_LANGUAGES {
-                if let Some(Fetch::Found { site, release, ext, .. }) = self.fetched.get(&(item.src.clone(), *code))
+                if let Some(Fetch::Found { ext, .. }) = self.fetched.get(&(item.src.clone(), *code))
                     && let Some(to) = self.fetch_shown(item, code, ext)
                 {
-                    need_old = need_old.max(site.chars().count() + 3 + release.chars().count());
+                    let now = self.fetch_target(item, code, ext).map_or(0, |p| file_name(&p).chars().count());
+                    need_old = need_old.max(now + 6);
                     need_new = need_new.max(self.new_label(&item.src, &to).0.chars().count() + file_name(&to).chars().count());
                 }
             }
@@ -3532,7 +3542,7 @@ impl Component for RenameWindow {
                                                 .is_enabled(!self.loading)
                                                 .on_click(context.callback(move |()| Msg::OtherOpen(first)))
                                                 .tip(tr("Jiný seriál…", "Other show…")),
-                                            look_again_button(first, !self.loading, context),
+                                            look_again_button(first, 2, !self.loading, context),
                                         )),
                                 )
                                 .into(),
@@ -3613,32 +3623,29 @@ impl Component for RenameWindow {
                         .grid_column_span(3)
                         .background(Color::transparent())
                         .content(Grid::new()
-                        // name, ✎ right after it
-                        .columns([GridLength::Auto, GridLength::Auto, GridLength::STAR])
+                        // name, its folder (shortened with … when long: a release's folder
+                        // name can be), ✎ and ⟳ right after; as wide as that, at most all there is
+                        .horizontal_alignment(HorizontalAlignment::Left)
+                        .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto, GridLength::Auto])
                         .column_spacing(4.0)
                         .vertical_alignment(VerticalAlignment::Center)
                         .children((
-                            StackPanel::new()
-                                .orientation(Orientation::Horizontal)
-                                .spacing(8.0)
-                                .children(
-                                    std::iter::once(
-                                        TextBlock::new()
-                                            .text(name)
-                                            .font_weight(FontWeight::SEMI_BOLD)
-                                            .text_trimming(TextTrimming::CharacterEllipsis)
-                                            .vertical_alignment(VerticalAlignment::Center)
-                                            .into(),
-                                    )
-                                    .chain(subfolder.map(|f| {
-                                        TextBlock::new().text(f).opacity(0.7).vertical_alignment(VerticalAlignment::Center).into()
-                                    }))
-                                    .collect::<Vec<View>>(),
-                                )
+                            TextBlock::new()
+                                .text(name)
+                                .font_weight(FontWeight::SEMI_BOLD)
+                                .text_trimming(TextTrimming::CharacterEllipsis)
+                                .vertical_alignment(VerticalAlignment::Center)
                                 .tip(show_tip(plan)),
-
-                            Button::new()
+                            TextBlock::new()
                                 .grid_column(1)
+                                .text(subfolder.unwrap_or_default())
+                                .opacity(0.7)
+                                .margin(Thickness::new(4.0, 0.0, 0.0, 0.0))
+                                .text_trimming(TextTrimming::CharacterEllipsis)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .tip(show_tip(plan)),
+                            Button::new()
+                                .grid_column(2)
                                 .style(ButtonStyle::Subtle)
                                 .padding(Thickness::new(6.0, 4.0, 6.0, 4.0))
                                 .content(FontIcon::new().glyph("\u{E70F}").font_size(12.0))
@@ -3646,7 +3653,7 @@ impl Component for RenameWindow {
                                 .is_enabled(!self.loading)
                                 .on_click(context.callback(move |()| Msg::OtherOpen(g)))
                                 .tip(tr("Jiný seriál…", "Other show…")),
-                            look_again_button(g, !self.loading, context),
+                            look_again_button(g, 3, !self.loading, context),
                         )))
                         .into(),
                 );
@@ -3857,11 +3864,19 @@ impl Component for RenameWindow {
                                     .height(16.0)
                                     .margin(Thickness::new(6.0, 0.0, 0.0, 0.0))
                                     .vertical_alignment(VerticalAlignment::Center);
-                                let name = StackPanel::new().orientation(Orientation::Horizontal).children((
-                                    TextBlock::new().text(text.clone()).vertical_alignment(VerticalAlignment::Center).margin(Thickness::new(0.0, 0.0, 8.0, 0.0)),
-                                    language_badge(code),
-                                    source,
-                                ));
+                                // the name shortened (…) when the column is narrow, badge and icon whole
+                                let name = Grid::new()
+                                    .horizontal_alignment(HorizontalAlignment::Left)
+                                    .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
+                                    .children((
+                                        TextBlock::new()
+                                            .text(text.clone())
+                                            .text_trimming(TextTrimming::CharacterEllipsis)
+                                            .vertical_alignment(VerticalAlignment::Center)
+                                            .margin(Thickness::new(0.0, 0.0, 8.0, 0.0)),
+                                        Border::new().grid_column(1).content(language_badge(code)),
+                                        Border::new().grid_column(2).content(source),
+                                    ));
                                 cells.push(
                                     Grid::new()
                                         .columns([GridLength::Pixel(20.0), GridLength::STAR])

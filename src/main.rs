@@ -302,6 +302,12 @@ fn main() -> ExitCode {
         }
         if has_package_identity() && !again {
             log("package identity: Explorer starts it again");
+            // the click on the menu let this process come to the front: the new one may too
+            #[link(name = "user32")]
+            unsafe extern "system" {
+                fn AllowSetForegroundWindow(process: u32) -> i32;
+            }
+            unsafe { AllowSetForegroundWindow(u32::MAX) }; // ASFW_ANY
             if start_from_explorer() {
                 return ExitCode::SUCCESS;
             }
