@@ -3716,8 +3716,10 @@ impl Component for RenameWindow {
                                 .grid_column_span(3)
                                 .background(Color::transparent())
                                 .content(
+                                    // the name shortened (…) when there is no room, ✎ and ⟳ always there
                                     Grid::new()
-                                        .columns([GridLength::Auto, GridLength::Auto, GridLength::STAR])
+                                        .horizontal_alignment(HorizontalAlignment::Left)
+                                        .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
                                         .column_spacing(4.0)
                                         .vertical_alignment(VerticalAlignment::Center)
                                         .children((
@@ -3816,10 +3818,10 @@ impl Component for RenameWindow {
                         .grid_column_span(3)
                         .background(Color::transparent())
                         .content(Grid::new()
-                        // name, its folder (shortened with … when long: a release's folder
-                        // name can be), ✎ and ⟳ right after; as wide as that, at most all there is
+                        // name, ✎ and ⟳ right after; as wide as that, at most all there is (then
+                        // the name is shortened with …, ✎ and ⟳ stay)
                         .horizontal_alignment(HorizontalAlignment::Left)
-                        .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto, GridLength::Auto])
+                        .columns([GridLength::STAR, GridLength::Pixel(0.0), GridLength::Auto, GridLength::Auto])
                         .column_spacing(4.0)
                         .vertical_alignment(VerticalAlignment::Center)
                         .children((
