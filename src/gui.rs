@@ -3246,9 +3246,12 @@ impl Component for RenameWindow {
                 }
             }
         }
-        // the files of shows still to be picked (in grey under their line) as well
+        // the files of shows still to be picked (in grey under their line) as well, and their
+        // line: the name and the box to pick it (340 px) in this column, not over the new names
         if let Some(engine) = &self.engine {
             for a in &self.pending {
+                let line = (a.hint.name.chars().count() as f64 * 7.8 + 12.0 + 340.0 - 20.0) / 7.4;
+                need_old = need_old.max(line.ceil() as usize);
                 for (path, _) in engine.groups.get(a.group).map(|g| g.files.as_slice()).unwrap_or_default() {
                     need_old = need_old.max(file_name(path).chars().count());
                 }
