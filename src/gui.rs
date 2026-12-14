@@ -3293,7 +3293,7 @@ impl Component for RenameWindow {
             }
             for c in &item.companions {
                 // (its language badge after it: about 3 characters)
-                let badge = if episodist::subtitles::subtitle_language(&c.from).is_some() { 3 } else { 0 };
+                let badge = if episodist::subtitles::subtitle_language(&c.from).is_some() { 4 } else { 0 };
                 need_old = need_old.max(file_name(&c.from).chars().count() + badge);
                 need_new = need_new.max(self.new_label(&c.from, &c.to).0.chars().count() + file_name(&c.to).chars().count());
             }
@@ -3304,7 +3304,7 @@ impl Component for RenameWindow {
                     && let Some(to) = self.fetch_shown(item, code, ext)
                 {
                     let now = self.fetch_target(item, code, ext).map_or(0, |p| file_name(&p).chars().count());
-                    need_old = need_old.max(now + 6);
+                    need_old = need_old.max(now + 9);
                     need_new = need_new.max(self.new_label(&item.src, &to).0.chars().count() + file_name(&to).chars().count());
                 }
             }
@@ -3322,7 +3322,12 @@ impl Component for RenameWindow {
         }
         // never narrower than the column titles (all named right: nothing new to show)
         // (found subtitles have the download icon in front: 20 px)
-        let (need_old, need_new) = (need_old.max(16) as f64 * 7.4 + 20.0, need_new.max(12) as f64 * 7.8);
+        let (mut need_old, need_new) = (need_old.max(16) as f64 * 7.4 + 20.0, need_new.max(12) as f64 * 7.8);
+        // a show's line (its name, ✎ and ⟳) stays within the first column too
+        for p in self.plans.iter().filter(|p| p.show.is_some() && !merged_away(p)) {
+            let name = p.show.as_ref().map_or(0, |s| s.label().chars().count());
+            need_old = need_old.max(name as f64 * 8.2 + 64.0);
+        }
         // first column: ▾ / ▸ to fold a show's section (none with one show)
         // shows with several seasons: one line for the show, its seasons under it (one more fold)
         let mut per_show: HashMap<String, Vec<usize>> = HashMap::new();
@@ -3339,18 +3344,33 @@ impl Component for RenameWindow {
         } else {
             16.0
         };
-        // The two columns share the width equally, but neither takes more than it needs; what one
-        // does not need goes to the other. So a short column stays whole and only the long one
-        // shortens (ending with "…", the whole name in its tooltip).
+        // The two name columns share the table's width half and half. One that needs more takes
+        // what the other does not need; only when both together do not fit, the longer one is
+        // shortened (ending with "…", the whole name in its tooltip) — or both, when each needs
+        // more than half.
+        // (the table: the window less its margins, the card's edge, the other columns, the gaps
+        // between columns and the scroll bar)
+        let room = (self.width - 24.0 - 2.0 - 12.0 - fold_width - 20.0 - 18.0 - 5.0 * 8.0 - 12.0).max(200.0);
+        let half = room / 2.0;
+        let old_width = if need_old <= half && need_new <= half {
+            half
+        } else if need_old + need_new <= room {
+            if need_old > half { need_old } else { room - need_new }
+        } else if need_old < half {
+            need_old
+        } else if need_new < half {
+            room - need_new
+        } else {
+            half
+        };
         let columns = move || {
             [
                 GridLength::Pixel(fold_width),
                 GridLength::Pixel(20.0),
-                GridLength::STAR.max(need_old),
+                GridLength::Pixel(old_width),
                 GridLength::Pixel(18.0),
-                GridLength::STAR.max(need_new),
-                // what the names do not need: the lines and tints still go to the right edge
-                GridLength::Star(0.001),
+                GridLength::STAR,
+                GridLength::Pixel(0.0),
             ]
         };
         // One grid for all the rows, so the columns line up in every row; the header is a grid of
