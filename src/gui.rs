@@ -3611,10 +3611,9 @@ impl Component for RenameWindow {
                 } else if plan.error.is_none() && section_done {
                     cells.push(tick(row).into());
                 }
-                // "Nocturne (2026, Apple TV) · Season 1", the whole folder in the tooltip
+                // "Nocturne (2026, Apple TV)", the whole folder in the tooltip
                 let folder = file_name(&target_dir(plan));
                 let name = plan.show.as_ref().map_or_else(|| plan.hint.name.clone(), |s| s.label());
-                let subfolder = (norm(&folder) != norm(&plan.hint.name) && folder != name).then_some(folder.clone());
 
                 cells.push(
                     Border::new()
@@ -3636,14 +3635,8 @@ impl Component for RenameWindow {
                                 .text_trimming(TextTrimming::CharacterEllipsis)
                                 .vertical_alignment(VerticalAlignment::Center)
                                 .tip(show_tip(plan)),
-                            TextBlock::new()
-                                .grid_column(1)
-                                .text(subfolder.unwrap_or_default())
-                                .opacity(0.7)
-                                .margin(Thickness::new(4.0, 0.0, 0.0, 0.0))
-                                .text_trimming(TextTrimming::CharacterEllipsis)
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .tip(show_tip(plan)),
+                            // (the folder only in the tooltip: where files go shows in their new names)
+                            Border::new().grid_column(1),
                             Button::new()
                                 .grid_column(2)
                                 .style(ButtonStyle::Subtle)
