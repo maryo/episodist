@@ -1003,6 +1003,8 @@ enum Msg {
     FetchAll,
     // the videos' insides read (subtitles in them): counted again
     Inspected,
+    /// The subtitle languages read from the videos' headers (subtitles not looked for)
+    Headers(Slot<Vec<(PathBuf, Vec<String>)>>),
     // Settings: a subtitle language on or off; the titulky.com login: name, password, log in,
     // logged in (as whom, or why not), log out
     SubtitleLanguage(&'static str, bool),
@@ -1122,6 +1124,9 @@ struct RenameWindow {
     inspect_task: Option<ComponentTask>,
     /// Videos read for that (one that cannot be read has none inside: not read again)
     inspected: std::collections::HashSet<PathBuf>,
+    /// With subtitles not looked for: the languages the videos' headers say their subtitles are in
+    header_languages: HashMap<PathBuf, Vec<String>>,
+    header_task: Option<ComponentTask>,
     /// Files renamed or moved in this window: where they are now (results of searches and
     /// checks started before arrive under the old names)
     moved_to: HashMap<PathBuf, PathBuf>,
@@ -1963,10 +1968,53 @@ impl RenameWindow {
 
     /// The subtitles' icon in the icons' column of a video that has them inside (which ones in
     /// its tooltip).
+    /// With subtitles not looked for: the languages the videos' subtitles are in, from their
+    /// headers only (quick), in the background, once per video.
+    fn read_headers(&mut self, context: &ComponentContext<Self>) {
+        if self.config.subtitles.download || self.header_task.is_some() {
+            return;
+        }
+        let videos: Vec<PathBuf> = self
+            .plans
+            .iter()
+            .flat_map(|p| &p.items)
+            .map(|i| i.src.clone())
+            .filter(|v| is_video(v) && !self.header_languages.contains_key(v))
+            .collect();
+        if videos.is_empty() {
+            return;
+        }
+        self.header_task = Some(context.spawn_background(move |_| {
+            let queue = Mutex::new(videos.into_iter());
+            let found = Mutex::new(Vec::new());
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        loop {
+                            let next = queue.lock().unwrap().next();
+                            let Some(v) = next else { return };
+                            let l = episodist::sync::header_languages(&v);
+                            found.lock().unwrap().push((v, l));
+                        }
+                    });
+                }
+            });
+            Msg::Headers(Arc::new(Mutex::new(Some(found.into_inner().unwrap()))))
+        }));
+    }
+
     /// The wanted languages the video has subtitles in, in the order of preference, and what
     /// its badges' tooltip says.
     fn inside_badges(&self, item: &episodist::plan::Item) -> (Vec<&'static str>, Option<String>) {
-        let inside = self.inside_languages(item);
+        // subtitles not looked for: what the video's header says
+        let header: Vec<&'static str>;
+        let inside = if self.config.subtitles.download {
+            self.inside_languages(item)
+        } else {
+            let said = self.header_languages.get(&item.src).cloned().unwrap_or_default();
+            header = SUBTITLE_LANGUAGES.iter().map(|(c, _, _)| *c).filter(|c| said.iter().any(|l| l == c)).collect();
+            header
+        };
         let mut codes: Vec<&'static str> = Vec::new();
         for l in self.subtitle_languages() {
             if let Some(c) = inside.iter().find(|c| **c == l) {
@@ -2492,6 +2540,8 @@ impl Component for RenameWindow {
             fetch_all: false,
             fetch_others: 0,
             inspected: Default::default(),
+            header_languages: HashMap::new(),
+            header_task: None,
             moved_to: HashMap::new(),
             inspect_task: None,
             moving: false,
@@ -2561,6 +2611,7 @@ impl Component for RenameWindow {
                         self.unchecked.clear();
                         self.plans = merge_by_target(planned.plans);
                         self.pending = planned.ambiguous;
+                        self.read_headers(context);
                         if std::mem::take(&mut self.fresh) {
                             let mut top: Vec<&Ambiguous> = self.pending.iter().collect();
                             top.sort_by_key(|a| a.hint.name.to_lowercase());
@@ -3013,6 +3064,7 @@ impl Component for RenameWindow {
                     self.config.subtitles.download = on;
                     let _ = self.config.save(&self.config_path);
                     self.start_fetch(context);
+                    self.read_headers(context);
                 }
             }
             Msg::Fetched(slot) => {
@@ -3030,6 +3082,12 @@ impl Component for RenameWindow {
             Msg::FetchStop => {
                 self.fetch_stop.store(true, std::sync::atomic::Ordering::Relaxed);
                 self.fetch_all = false;
+            }
+            Msg::Headers(slot) => {
+                self.header_task = None;
+                if let Some(found) = take(&slot) {
+                    self.header_languages.extend(found);
+                }
             }
             Msg::Inspected => {
                 self.inspect_task = None;
