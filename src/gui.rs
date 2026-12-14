@@ -4451,6 +4451,12 @@ impl Component for RenameWindow {
         let root: View = if self.settings { root.content_dialog(self.settings_view(context)) } else { root.into() };
         // Mica: the window takes a tint of the desktop, like Notepad or Settings.
         context.window_visuals(WindowVisuals::new().backdrop(SystemBackdrop::Mica).theme(theme()));
-        context.window_frame("Episodist", root)
+        // the title bar with the program's icon (the taskbar takes it from the program itself)
+        context.window_title("Episodist");
+        let mut title_bar = TitleBar::new().title("Episodist");
+        if let Some(png) = crate::install::icon_png(16) {
+            title_bar = title_bar.icon(Icon::image_data(EncodedImage::from_static(png)));
+        }
+        Grid::new().rows([GridLength::Auto, GridLength::STAR]).children((title_bar, Border::new().grid_row(1).content(root))).into()
     }
 }

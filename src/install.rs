@@ -47,7 +47,18 @@ fn install_dir() -> Result<PathBuf> {
 
 /// The files inside episodist.exe that it writes out (the DLL is empty in a build without it).
 const SHELL_DLL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/episodist_shell.dll"));
-const ICON: &[u8] = include_bytes!("../package/episodist.ico");
+pub(crate) const ICON: &[u8] = include_bytes!("../package/episodist.ico");
+
+/// One size of the icon (its images are PNG), when it has that size.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn icon_png(size: u8) -> Option<&'static [u8]> {
+    let count = u16::from_le_bytes([ICON[4], ICON[5]]) as usize;
+    (0..count).find_map(|i| {
+        let at = 6 + 16 * i;
+        let field = |o: usize| u32::from_le_bytes([ICON[at + o], ICON[at + o + 1], ICON[at + o + 2], ICON[at + o + 3]]) as usize;
+        (ICON[at] == size).then(|| &ICON[field(12)..field(12) + field(8)])
+    })
+}
 const MSIX: &[u8] = include_bytes!("../package/episodist.msix");
 const CER: &[u8] = include_bytes!("../package/episodist.cer");
 
