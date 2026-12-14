@@ -4574,17 +4574,22 @@ impl Component for RenameWindow {
                     .into(),
             );
         }
+        // "Move into the library" there (it is the last one, next to the buttons)
+        let checkbox_last = !self.moving && !left_parts.is_empty();
         // in front of "Move into the library": the subtitles' menu
         if let Some(m) = subtitles_menu
             && !self.moving
         {
             left_parts.insert(0, m);
         }
+        // the buttons 8 apart; "Move into the library" (a choice, not a button) 16 from both
+        // its neighbours (its box has a couple of pixels of its own on the left)
         let left = StackPanel::new()
             .orientation(Orientation::Horizontal)
-            .spacing(16.0)
+            .spacing(14.0)
             .vertical_alignment(VerticalAlignment::Center)
             .horizontal_alignment(HorizontalAlignment::Right)
+            .margin(Thickness::new(0.0, 0.0, if checkbox_last { 8.0 } else { 0.0 }, 0.0))
             .children(left_parts);
         // Two buttons, each doing its own part to the checked rows: the subtitles (found ones
         // saved, timings fixed) and the renaming; either first, or only one of them.
