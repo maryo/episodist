@@ -16,7 +16,10 @@ run() {
         episodist-build "$@"
 }
 case "$target" in
-    windows) run cargo xwin build --release --target x86_64-pc-windows-msvc --workspace "$@"
+    # the context menu's DLL first: it goes inside episodist.exe
+    windows) run cargo xwin build --release --target x86_64-pc-windows-msvc -p episodist_shell "$@"
+             run env EPISODIST_SHELL_DLL=/work/target/docker/x86_64-pc-windows-msvc/release/episodist_shell.dll \
+                 cargo xwin build --release --target x86_64-pc-windows-msvc -p episodist "$@"
              echo "target/docker/x86_64-pc-windows-msvc/release/episodist.exe" ;;
     linux)   run cargo build --release "$@"
              echo "target/docker/release/episodist" ;;

@@ -1,9 +1,11 @@
 //! `episodist install` / `uninstall`: the Explorer context menu entry.
 //!
-//! Next to episodist.exe are episodist.msix (the package: an identity for the menu entry, no
-//! files of its own) and episodist.cer (the certificate it is signed with). Installing trusts the
-//! certificate for this computer (Cert:\LocalMachine\TrustedPeople: administrator, so Windows asks
-//! once) and registers the package for this user with the folder of episodist.exe as its files.
+//! Inside episodist.exe are the menu entry's DLL and icon, episodist.msix (the package: an
+//! identity for the menu entry, no files of its own) and episodist.cer (the certificate it is
+//! signed with). Installing writes the program, the DLL and the icon to the user's programs,
+//! trusts the certificate for this computer (Cert:\LocalMachine\TrustedPeople: administrator, so
+//! Windows asks once) and registers the package for this user with that folder as its files; the
+//! package and certificate are written out only for that and removed after.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use anyhow::{Context, Result, bail};
@@ -43,7 +45,20 @@ fn install_dir() -> Result<PathBuf> {
     Ok(PathBuf::from(base).join("Programs").join("Episodist"))
 }
 
-const FILES: [&str; 5] = ["episodist.exe", "episodist_shell.dll", "episodist.ico", "episodist.msix", "episodist.cer"];
+/// The files inside episodist.exe that it writes out (the DLL is empty in a build without it).
+const SHELL_DLL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/episodist_shell.dll"));
+const ICON: &[u8] = include_bytes!("../package/episodist.ico");
+const MSIX: &[u8] = include_bytes!("../package/episodist.msix");
+const CER: &[u8] = include_bytes!("../package/episodist.cer");
+
+/// Writes `bytes` to `path` unless it holds them already (Explorer keeps the DLL open while the
+/// menu is there: the same one is left as it is).
+fn write_out(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    if std::fs::read(path).is_ok_and(|b| b == bytes) {
+        return Ok(());
+    }
+    std::fs::write(path, bytes).with_context(|| format!("cannot write {}", path.display()))
+}
 
 /// Whether the context menu entry is there (the package is registered for this user).
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -55,27 +70,36 @@ pub fn install() -> Result<()> {
     if !cfg!(windows) {
         bail!("the context menu is for Windows 11 (Explorer)");
     }
-    // Copied to the user's programs first: the menu entry points at that folder for good (not
-    // at Downloads, a network share or WSL).
+    if SHELL_DLL.is_empty() {
+        bail!("this build has no context menu in it (built without build/build.sh windows)");
+    }
+    // Written to the user's programs: the menu entry points at that folder for good (not at
+    // Downloads, a network share or WSL).
     let from = here()?;
     let dir = install_dir()?;
+    std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
     if from != dir {
-        std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
-        for f in FILES {
-            let src = from.join(f);
-            if !src.exists() {
-                bail!("{} is missing next to episodist.exe", src.display());
-            }
-            std::fs::copy(&src, dir.join(f)).with_context(|| format!("cannot copy {f} to {}", dir.display()))?;
-        }
+        let exe = std::env::current_exe().context("cannot find episodist.exe")?;
+        std::fs::copy(&exe, dir.join("episodist.exe")).with_context(|| format!("cannot copy episodist.exe to {}", dir.display()))?;
         println!("Copied to {}", dir.display());
     }
-    let (msix, cer, dll) = (dir.join("episodist.msix"), dir.join("episodist.cer"), dir.join("episodist_shell.dll"));
-    for f in [&msix, &cer, &dll] {
-        if !f.exists() {
-            bail!("{} is missing next to episodist.exe", f.display());
-        }
-    }
+    write_out(&dir.join("episodist_shell.dll"), SHELL_DLL)?;
+    write_out(&dir.join("episodist.ico"), ICON)?;
+    // the package and its certificate: only while it is registered
+    let (msix, cer) = (dir.join("episodist.msix"), dir.join("episodist.cer"));
+    write_out(&msix, MSIX)?;
+    write_out(&cer, CER)?;
+    let registered = register(&dir, &msix, &cer);
+    let _ = std::fs::remove_file(&msix);
+    let _ = std::fs::remove_file(&cer);
+    registered?;
+    println!("Done: right-click videos, subtitles or folders with them: \"Episodist\".");
+    println!("The program is {}", dir.join("episodist.exe").display());
+    Ok(())
+}
+
+/// Trusts the certificate and registers the package with `dir` as its files.
+fn register(dir: &std::path::Path, msix: &std::path::Path, cer: &std::path::Path) -> Result<()> {
     // Trusting the certificate needs an administrator: only this step runs elevated (Windows
     // asks), the package is then registered for the user running this.
     println!("Trusting the package's certificate (Windows asks for permission)…");
@@ -96,8 +120,6 @@ pub fn install() -> Result<()> {
         quote(&dir.display().to_string())
     ))
     .context("registering the package")?;
-    println!("Done: right-click videos, subtitles or folders with them: \"Episodist\".");
-    println!("The program is {}", dir.join("episodist.exe").display());
     Ok(())
 }
 
