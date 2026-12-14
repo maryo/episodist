@@ -29,6 +29,17 @@ pub const CLSID_RENAME: GUID = GUID::from_u128(0x6544e0d8_140a_49e0_83d6_b8243ac
 const VIDEO: &[&str] = &["mkv", "mp4", "m4v", "avi", "mov", "wmv", "ts", "m2ts", "webm", "mpg", "mpeg", "flv", "ogm"];
 const SUBTITLES: &[&str] = &["srt", "ass", "ssa", "sub", "idx", "vtt", "sup", "smi"];
 
+/// A line in %LOCALAPPDATA%\episodist\episodist.log (the menu has nowhere else to say it).
+fn log(line: &str) {
+    use std::io::Write;
+    let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("episodist")) else { return };
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("episodist.log")) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let _ = writeln!(f, "{now} menu {line}");
+    }
+}
+
 /// This DLL, to find episodist.exe next to it.
 static MODULE: AtomicIsize = AtomicIsize::new(0);
 
@@ -139,13 +150,17 @@ impl IExplorerCommand_Impl for RenameEpisodes_Impl {
     fn Invoke(&self, items: Ref<IShellItemArray>, _: Ref<IBindCtx>) -> windows_core::Result<()> {
         use std::os::windows::process::CommandExt;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
-        let Some(exe) = exe_path() else { return Err(E_POINTER.into()) };
-        std::process::Command::new(exe)
-            .args(paths(&items))
-            .creation_flags(DETACHED_PROCESS)
-            .spawn()
-            .map(|_| ())
-            .map_err(|_| windows_core::Error::from(E_POINTER))
+        let Some(exe) = exe_path() else {
+            log("invoke: episodist.exe not found");
+            return Err(E_POINTER.into());
+        };
+        let paths = paths(&items);
+        let started = std::process::Command::new(&exe).args(&paths).creation_flags(DETACHED_PROCESS).spawn();
+        log(&format!("invoke: {} with {} path(s): {}", exe.display(), paths.len(), match &started {
+            Ok(child) => format!("started, process {}", child.id()),
+            Err(e) => format!("failed: {e}"),
+        }));
+        started.map(|_| ()).map_err(|_| windows_core::Error::from(E_POINTER))
     }
 
     fn GetFlags(&self) -> windows_core::Result<u32> {

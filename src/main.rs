@@ -156,6 +156,99 @@ enum Command {
 mod gui;
 mod install;
 
+/// A line in %LOCALAPPDATA%\episodist\episodist.log (what happened when there is no console).
+#[cfg(windows)]
+fn log(line: &str) {
+    use std::io::Write;
+    let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("episodist")) else { return };
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("episodist.log")) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let _ = writeln!(f, "{now} episodist.exe {line}");
+    }
+}
+
+/// Whether the program runs with a package's identity (started from the context menu's process).
+#[cfg(windows)]
+fn has_package_identity() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentPackageFullName(length: *mut u32, name: *mut u16) -> i32;
+    }
+    let mut length = 0u32;
+    // APPMODEL_ERROR_NO_PACKAGE (15700): none; ERROR_INSUFFICIENT_BUFFER (122): there is one
+    unsafe { GetCurrentPackageFullName(&mut length, std::ptr::null_mut()) != 15700 }
+}
+
+/// Has Explorer start this program again with the same arguments: started by Explorer it has
+/// no package identity (as when double-clicked). True when it has been asked to.
+///
+/// Explorer's desktop window is asked for its "Shell.Application" and that runs the program
+/// (IShellWindows → the desktop's view → IShellDispatch2::ShellExecute).
+#[cfg(windows)]
+fn start_from_explorer() -> bool {
+    use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IDispatch, IServiceProvider};
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Shell::{
+        IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellView, IShellWindows, SID_STopLevelBrowser, SVGIO_BACKGROUND, SWC_DESKTOP,
+        SWFO_NEEDDISPATCH, ShellWindows,
+    };
+    use windows_core::{BSTR, Interface};
+    let Ok(exe) = std::env::current_exe() else { return false };
+    // the arguments as Windows gave them (the program's name cut off), and the marker
+    let line = unsafe { windows::Win32::System::Environment::GetCommandLineW().to_string() }.unwrap_or_default();
+    let rest = match line.strip_prefix('"') {
+        Some(quoted) => quoted.split_once('"').map_or("", |(_, r)| r),
+        None => line.split_once(' ').map_or("", |(_, r)| r),
+    };
+    let args = format!("{} {FROM_EXPLORER}", rest.trim());
+    let started = (|| -> windows_core::Result<()> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
+            let desktop = VARIANT::from(0i32); // CSIDL_DESKTOP
+            let mut hwnd = 0i32;
+            let dispatch: IDispatch = windows.FindWindowSW(&desktop, &VARIANT::default(), SWC_DESKTOP, &mut hwnd, SWFO_NEEDDISPATCH)?;
+            let provider: IServiceProvider = dispatch.cast()?;
+            let browser: IShellBrowser = provider.QueryService(&SID_STopLevelBrowser)?;
+            let view: IShellView = browser.QueryActiveShellView()?;
+            let background: IDispatch = view.GetItemObject(SVGIO_BACKGROUND)?;
+            let folder_view: IShellFolderViewDual = background.cast()?;
+            let shell: IShellDispatch2 = folder_view.Application()?.cast()?;
+            shell.ShellExecute(
+                &BSTR::from(exe.display().to_string()),
+                &VARIANT::from(BSTR::from(args)),
+                &VARIANT::default(),
+                &VARIANT::from(BSTR::from("open")),
+                &VARIANT::from(1i32), // SW_SHOWNORMAL
+            )
+        }
+    })();
+    match started {
+        Ok(()) => true,
+        Err(e) => {
+            log(&format!("cannot have Explorer start it: {e}"));
+            false
+        }
+    }
+}
+
+/// The last argument of a program Explorer started again (so it does not do it once more).
+#[cfg(windows)]
+const FROM_EXPLORER: &str = "--started-by-explorer";
+
+/// A message box (the window could not be opened).
+#[cfg(windows)]
+fn message_box(text: &str) {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(window: isize, text: *const u16, caption: *const u16, flags: u32) -> i32;
+    }
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    // MB_ICONERROR
+    unsafe { MessageBoxW(0, wide(text).as_ptr(), wide("Episodist").as_ptr(), 0x10) };
+}
+
 /// Windows gives a program started from Explorer a console of its own; one started from a
 /// terminal shares the terminal's.
 #[cfg(windows)]
@@ -197,17 +290,36 @@ fn main() -> ExitCode {
     // From a terminal it stays a command line tool and shows its help.
     // Files or folders without a command (the context menu, a folder dropped on the program's
     // icon): the window with them.
-    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let mut args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    // From the context menu it comes with the menu package's identity, and with it the window
+    // cannot open (Windows looks for WinUI in the package): Explorer starts it again, without.
+    #[cfg(windows)]
+    {
+        let again = args.last().is_some_and(|a| a == FROM_EXPLORER);
+        if again {
+            args.pop();
+        }
+        if has_package_identity() && !again {
+            log("package identity: Explorer starts it again");
+            if start_from_explorer() {
+                return ExitCode::SUCCESS;
+            }
+        }
+    }
     #[cfg(windows)]
     if let Some((config, paths)) = window_args(&args) {
         let Some(config_path) = config.or_else(Config::default_path) else {
             eprintln!("error: cannot find the config folder; use --config");
             return ExitCode::FAILURE;
         };
+        log(&format!("window: {} path(s), package identity: {}", paths.len(), has_package_identity()));
         return match gui::run(paths, config_path) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
+                // started from Explorer there is no console to say it in: a message box, and the log
                 eprintln!("error: {e:#}");
+                log(&format!("error: {e:#}"));
+                message_box(&format!("Episodist se nepodařilo spustit / could not start:\n\n{e:#}"));
                 ExitCode::FAILURE
             }
         };
