@@ -14,7 +14,13 @@ fn main() {
         }
         None => std::fs::write(&out, b"").unwrap(),
     }
-    for f in ["package/episodist.msix", "package/episodist.cer", "package/episodist.ico"] {
+    for f in ["package/episodist.msix", "package/episodist.cer", "package/episodist.ico", "package/episodist.exe.manifest"] {
         println!("cargo:rerun-if-changed={f}");
+    }
+    // the manifest: no console window when started from Explorer (see the file)
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        let manifest = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("package/episodist.exe.manifest");
+        println!("cargo:rustc-link-arg-bin=episodist=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg-bin=episodist=/MANIFESTINPUT:{}", manifest.display());
     }
 }

@@ -165,7 +165,9 @@ fn started_outside_terminal() -> bool {
         fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
     }
     let mut pids = [0u32; 4];
-    unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) == 1 }
+    // 1: a console of its own (made for it); 0: none at all (its manifest asks for none when it
+    // is not started from one)
+    unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) <= 1 }
 }
 
 
