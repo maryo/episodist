@@ -653,6 +653,8 @@ fn plan_file(src: &Path, kind: MediaKind, ctx: &FileCtx, opts: &Options, taken: 
             }
         }
         MediaKind::Subtitle => {
+            let tags = with_language(src, &new_stem, tags.clone(), &ext, opts.subtitle_language);
+            let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
             let (candidates, numbered) = subtitle_names(&new_stem, &tags, &ext, opts.subtitle_language);
             match place_as(src, candidates, &numbered, taken) {
                 Ok(d) => d,
@@ -672,6 +674,8 @@ fn plan_file(src: &Path, kind: MediaKind, ctx: &FileCtx, opts: &Options, taken: 
             let rest = file_name(&sub)[prefix.len()..].to_string();
             let (rest_stem, sub_ext) = rest.rsplit_once('.').unwrap_or(("", rest.as_str()));
             let sub_tags: Vec<&str> = rest_stem.split('.').filter(|t| !t.is_empty()).collect();
+            let sub_tags = with_language(&sub, &new_stem, sub_tags, sub_ext, opts.subtitle_language);
+            let sub_tags: Vec<&str> = sub_tags.iter().map(String::as_str).collect();
             let (candidates, numbered) = subtitle_names(&new_stem, &sub_tags, sub_ext, opts.subtitle_language);
             match place_as(&sub, candidates, &numbered, taken) {
                 // also when named right already (its timing may still need fixing)
@@ -747,6 +751,23 @@ fn other_episode_titled<'a>(ctx: &FileCtx<'a>, season: u32, number: u32, stem_no
 /// Names for a subtitle, best first: without the language code when asked to, with it (when
 /// that clashes: "cs" and "en" subtitles of one episode, or older subtitles there), then numbered
 /// ("06 - Title.cs.2.srt").
+/// A subtitle file's tags, with its language put in front when its name says none, its text
+/// tells it, and it is renamed anyway (one named right otherwise is left as it is); not when
+/// language codes are to be removed.
+fn with_language(sub: &Path, new_stem: &str, tags: Vec<&str>, ext: &str, lang: SubtitleLanguage) -> Vec<String> {
+    let mut out: Vec<String> = tags.iter().map(|t| t.to_string()).collect();
+    if lang == SubtitleLanguage::Remove || tags.iter().any(|t| crate::naming::has_language_code(&format!("x.{t}"))) {
+        return out;
+    }
+    if subtitle_name(new_stem, &tags, ext, lang) == file_name(sub) {
+        return out;
+    }
+    if let Some(l) = crate::subtitles::subtitle_language(sub) {
+        out.insert(0, l);
+    }
+    out
+}
+
 fn subtitle_names(new_stem: &str, tags: &[&str], ext: &str, lang: SubtitleLanguage) -> (Vec<String>, impl Fn(u32) -> String) {
     let preferred = subtitle_name(new_stem, tags, ext, lang);
     let kept = subtitle_name(new_stem, tags, ext, SubtitleLanguage::Keep);

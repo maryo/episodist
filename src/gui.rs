@@ -2238,7 +2238,7 @@ impl RenameWindow {
             (_, true) => (tr("Pracuji…", "Working…"), ProgressRing::new().is_active(true).width(20.0).height(20.0).into()),
             (Some(true), _) => (
                 tr("Přidaná", "Added"),
-                Button::new().min_width(SETTINGS_BUTTON).content(tr("Odebrat", "Take out")).on_click(context.callback(|()| Msg::MenuRemove)).into(),
+                Button::new().min_width(SETTINGS_BUTTON).content(tr("Odebrat", "Remove")).on_click(context.callback(|()| Msg::MenuRemove)).into(),
             ),
             (Some(false), _) => (
                 tr("Není přidaná", "Not added"),
@@ -3411,10 +3411,10 @@ impl Component for RenameWindow {
         // never narrower than the column titles (all named right: nothing new to show)
         // (found subtitles have the download icon in front: 20 px)
         let (mut need_old, need_new) = (need_old.max(16) as f64 * 7.4 + 20.0, need_new.max(12) as f64 * 7.8);
-        // a show's line (its name, ✎ and ⟳) stays within the first column too
+        // a show's line (its name, its season, ✎ and ⟳) stays within the first column too
         for p in self.plans.iter().filter(|p| p.show.is_some() && !merged_away(p)) {
             let name = p.show.as_ref().map_or(0, |s| s.label().chars().count());
-            need_old = need_old.max(name as f64 * 8.2 + 64.0);
+            need_old = need_old.max(name as f64 * 8.2 + 64.0 + 70.0);
         }
         // first column: ▾ / ▸ to fold a show's section (none with one show)
         // shows with several seasons: one line for the show, its seasons under it (one more fold)
@@ -3919,7 +3919,7 @@ impl Component for RenameWindow {
                         // name, ✎ and ⟳ right after; as wide as that, at most all there is (then
                         // the name is shortened with …, ✎ and ⟳ stay)
                         .horizontal_alignment(HorizontalAlignment::Left)
-                        .columns([GridLength::STAR, GridLength::Pixel(0.0), GridLength::Auto, GridLength::Auto])
+                        .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto, GridLength::Auto])
                         .column_spacing(4.0)
                         .vertical_alignment(VerticalAlignment::Center)
                         .children((
@@ -3929,8 +3929,23 @@ impl Component for RenameWindow {
                                 .text_trimming(TextTrimming::CharacterEllipsis)
                                 .vertical_alignment(VerticalAlignment::Center)
                                 .tip(show_tip(plan)),
-                            // (the folder only in the tooltip: where files go shows in their new names)
-                            Border::new().grid_column(1),
+                            // its season, when all its episodes are of one (the folder only in the
+                            // tooltip: where files go shows in their new names)
+                            {
+                                let mut seasons: Vec<u32> = plan.items.iter().filter_map(|i| i.episode.as_ref().map(|e| e.season)).collect();
+                                seasons.sort_unstable();
+                                seasons.dedup();
+                                let text = match seasons.as_slice() {
+                                    [s] => format!("{} {s}", tr("Série", "Season")),
+                                    _ => String::new(),
+                                };
+                                TextBlock::new()
+                                    .grid_column(1)
+                                    .text(text)
+                                    .opacity(0.6)
+                                    .margin(Thickness::new(4.0, 0.0, 0.0, 0.0))
+                                    .vertical_alignment(VerticalAlignment::Center)
+                            },
                             Button::new()
                                 .grid_column(2)
                                 .style(ButtonStyle::Subtle)
@@ -4521,10 +4536,10 @@ impl Component for RenameWindow {
             if self.has_language_codes() || self.config.subtitles.download {
                 items.push(option(
                     self.remove_language,
-                    "Odstranit kód jazyka",
-                    "Remove the language code",
-                    "Z názvů titulků zmizí kód jazyka: „06 - Název.cs.srt“ → „06 - Název.srt“.",
-                    "The language code goes from the subtitles' names: “06 - Title.cs.srt” → “06 - Title.srt”.",
+                    "Vynechat kód jazyka",
+                    "Leave out the language code",
+                    "Nové názvy titulků budou bez kódu jazyka: „06 - Název.srt“ místo „06 - Název.cs.srt“.",
+                    "New subtitle names leave out the language code: “06 - Title.srt” instead of “06 - Title.cs.srt”.",
                     Msg::LanguageCode,
                 ));
             }
