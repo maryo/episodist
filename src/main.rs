@@ -290,6 +290,7 @@ fn main() -> ExitCode {
     // From a terminal it stays a command line tool and shows its help.
     // Files or folders without a command (the context menu, a folder dropped on the program's
     // icon): the window with them.
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     // From the context menu it comes with the menu package's identity, and with it the window
     // cannot open (Windows looks for WinUI in the package): Explorer starts it again, without.
