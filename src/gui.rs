@@ -1038,6 +1038,13 @@ enum Msg {
     // the list of shows to pick, above the table: one box each, the candidates shown on
     // entering it, typing searches TVmaze
     PickFocus(usize),
+    /// The pick box lost the focus, or the window was clicked outside it: its list closes
+    PickBlur(usize),
+    PickBlurNow(usize),
+    PickDismiss,
+    PickLeave,
+    /// Nothing to do (an event that does not matter)
+    Nothing,
     PickText(usize, String),
     PickSearch(usize, String),
     PickResults(usize, String, Slot<Result<Vec<Show>, String>>),
@@ -1077,6 +1084,14 @@ struct RenameWindow {
     pick_timer: Option<ComponentTimer>,
     /// The search on TVmaze for what is typed in it (its own: the planning's task goes on)
     pick_task: Option<ComponentTask>,
+    /// The name format's box: the focus goes there when a click elsewhere closes a show's list
+    /// (so the next click in the pick box opens it again)
+    format_ref: ElementRef<ComboBox>,
+    /// The sections shown first: the shows that needed picking when the folders were read (they
+    /// stay on top once picked, until the folders are read again: nothing jumps)
+    on_top: Vec<usize>,
+    /// The folders were read anew: the next plan says which shows go on top
+    fresh: bool,
     /// Waiting a moment after typing an own format before using it
     custom_timer: Option<ComponentTimer>,
     /// The format before typing an own one (Esc goes back to it)
@@ -1216,6 +1231,7 @@ impl RenameWindow {
 
     /// Finds the episodes in `paths` (grouped by folder and show) and plans them.
     fn load(&mut self, context: &ComponentContext<Self>) {
+        self.fresh = true;
         self.error = None;
         // nothing given yet: the window waits for folders
         if self.paths.is_empty() {
@@ -2064,8 +2080,11 @@ impl RenameWindow {
         };
         // (typing in it searches: that need not be said)
         let placeholder = tr("Vyber seriál", "Pick the show");
-        Border::new()
-            .on_got_focus(context.callback(move |_| Msg::PickFocus(g)))
+        let picker = Border::new()
+            // the list opens when the box is clicked or tabbed to, or typed in (not when Windows
+            // puts the focus there itself, as it opens the window)
+            .on_got_focus(context.callback(move |f: FocusEventInfo| if f.state == ElementFocusState::Programmatic { Msg::Nothing } else { Msg::PickFocus(g) }))
+            .on_lost_focus(context.callback(move |_| Msg::PickBlur(g)))
             .content(
                 AutoSuggestBox::new()
                     .placeholder_text(placeholder)
@@ -2076,8 +2095,8 @@ impl RenameWindow {
                     .is_enabled(!self.loading)
                     .on_text_changed(context.callback(move |t: std::rc::Rc<str>| Msg::PickText(g, t.to_string())))
                     .on_suggestion_chosen(context.callback(move |t: std::rc::Rc<str>| Msg::PickChosen(g, t.to_string()))),
-            )
-            .into()
+            );
+        picker.into()
     }
 
     /// The box to pick another show, and a way back ("Change…" / "Other show…").
@@ -2477,6 +2496,9 @@ impl Component for RenameWindow {
             pick_found: Vec::new(),
             pick_timer: None,
             pick_task: None,
+            format_ref: ElementRef::new(),
+            on_top: Vec::new(),
+            fresh: false,
             template: config.naming.template.clone(),
             formats: Self::all_formats(&config),
             remove_language: config.naming.subtitle_language == SubtitleLanguage::Remove,
@@ -2530,6 +2552,11 @@ impl Component for RenameWindow {
                         self.unchecked.clear();
                         self.plans = merge_by_target(planned.plans);
                         self.pending = planned.ambiguous;
+                        if std::mem::take(&mut self.fresh) {
+                            let mut top: Vec<&Ambiguous> = self.pending.iter().collect();
+                            top.sort_by_key(|a| a.hint.name.to_lowercase());
+                            self.on_top = top.iter().map(|a| a.group).collect();
+                        }
                         self.start_timing(context);
                         self.start_fetch(context);
                     }
@@ -2605,6 +2632,32 @@ impl Component for RenameWindow {
             Msg::Toggle(g) => {
                 let open = self.is_open(g);
                 self.open.insert(g, !open);
+            }
+            Msg::PickBlur(g) => {
+                // a little later: a choice from the list comes first
+                if self.pick_focus == Some(g) {
+                    self.pick_timer = Some(context.set_local_timeout(Duration::from_millis(200), move || Msg::PickBlurNow(g)));
+                }
+            }
+            Msg::PickBlurNow(g) => {
+                if self.pick_focus == Some(g) {
+                    self.pick_focus = None;
+                }
+            }
+            Msg::Nothing => {}
+            Msg::PickLeave => {
+                if self.pick_focus.is_none() {
+                    let _ = self.format_ref.request_focus();
+                }
+            }
+            Msg::PickDismiss => {
+                if self.pick_focus.is_some() && self.changing.is_none() {
+                    self.pick_focus = None;
+                    // the box keeps the focus otherwise, and a next click in it would not open
+                    // it: the focus goes elsewhere once the list has closed (closing, the box
+                    // takes the focus back)
+                    self.pick_timer = Some(context.set_local_timeout(Duration::from_millis(80), || Msg::PickLeave));
+                }
             }
             Msg::PickFocus(g) => {
                 if self.pick_focus != Some(g) {
@@ -3183,6 +3236,7 @@ impl Component for RenameWindow {
         let mut format_items: Vec<String> = self.formats.iter().map(|t| self.example(t)).collect();
         format_items.push(tr("Vlastní…", "Own…").to_string());
         let format = ComboBox::new()
+            .element_ref(&self.format_ref)
             .header(tr("Formát názvu", "Name format"))
             .items_source(format_items)
             .selected_index(self.formats.iter().position(|t| *t == self.template))
@@ -3475,7 +3529,10 @@ impl Component for RenameWindow {
                     .children(head),
             );
         // every show has its line in the table, also when there is only one
-        for g in 0..self.plans.len() {
+        // the shows to be picked first (see `on_top`), then the others in their order
+        let order: Vec<usize> =
+            self.on_top.iter().copied().filter(|&g| g < self.plans.len()).chain((0..self.plans.len()).filter(|g| !self.on_top.contains(g))).collect();
+        for g in order {
             let plan = &self.plans[g];
             // the files sit a step right of their show's line (the same under a season)
             let indent = 16.0;
@@ -4467,6 +4524,8 @@ impl Component for RenameWindow {
         // Files and folders can be dropped anywhere on the window; they join the list.
         let root = Border::new()
             .background(Color::transparent())
+            // a click on an empty spot (controls take theirs themselves): a show's list closes
+            .on_pointer_pressed(context.callback(|_| Msg::PickDismiss))
             .drop_policy(
                 DragDropPolicy::new()
                     .storage_items(DragDropAction::new(DragDropOperation::Link).caption(tr("Přidat", "Add"))),
