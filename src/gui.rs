@@ -3246,6 +3246,14 @@ impl Component for RenameWindow {
                 }
             }
         }
+        // the files of shows still to be picked (in grey under their line) as well
+        if let Some(engine) = &self.engine {
+            for a in &self.pending {
+                for (path, _) in engine.groups.get(a.group).map(|g| g.files.as_slice()).unwrap_or_default() {
+                    need_old = need_old.max(file_name(path).chars().count());
+                }
+            }
+        }
         // never narrower than the column titles (all named right: nothing new to show)
         // (found subtitles have the download icon in front: 20 px)
         let (need_old, need_new) = (need_old.max(16) as f64 * 7.4 + 20.0, need_new.max(12) as f64 * 7.8);
