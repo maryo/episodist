@@ -63,12 +63,21 @@ fn dll_dir() -> Option<PathBuf> {
     Some(dll.parent()?.to_path_buf())
 }
 
-/// The program: where it was when the menu was added (episodist.path next to this DLL), else
-/// next to this DLL.
+/// The program: where it was when the menu was added (episodist.path next to this DLL).
 fn exe_path() -> Option<PathBuf> {
     let dir = dll_dir()?;
-    let named = std::fs::read_to_string(dir.join("episodist.path")).ok().map(|s| PathBuf::from(s.trim())).filter(|p| p.is_file());
-    named.or_else(|| Some(dir.join("episodist.exe")).filter(|p| p.is_file()))
+    std::fs::read_to_string(dir.join("episodist.path")).ok().map(|s| PathBuf::from(s.trim()))
+}
+
+/// A message box (the program is not where the menu was added from).
+fn message_box(text: &str) {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(window: isize, text: *const u16, caption: *const u16, flags: u32) -> i32;
+    }
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    // MB_ICONWARNING
+    unsafe { MessageBoxW(0, wide(text).as_ptr(), wide("Episodist").as_ptr(), 0x30) };
 }
 
 fn has_ext(p: &Path, list: &[&str]) -> bool {
@@ -159,8 +168,14 @@ impl IExplorerCommand_Impl for RenameEpisodes_Impl {
     fn Invoke(&self, items: Ref<IShellItemArray>, _: Ref<IBindCtx>) -> windows_core::Result<()> {
         use std::os::windows::process::CommandExt;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
-        let Some(exe) = exe_path() else {
-            log("invoke: episodist.exe not found");
+        let Some(exe) = exe_path().filter(|p| p.is_file()) else {
+            // moved or deleted since the menu was added: say so (nothing else is tried)
+            let at = exe_path().map_or_else(String::new, |p| p.display().to_string());
+            log(&format!("invoke: episodist.exe not found at {at}"));
+            message_box(&format!(
+                "Episodist není na {at}.\n\nSpusť episodist.exe z místa, kde ho máš, a v Nastavení znovu klikni na Přidat.\n\n\
+                 Episodist is not at {at}.\n\nStart episodist.exe where you keep it and click Add again in Settings."
+            ));
             return Err(E_POINTER.into());
         };
         let paths = paths(&items);
