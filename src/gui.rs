@@ -2041,11 +2041,8 @@ impl RenameWindow {
         } else {
             candidates.iter().map(|s| s.label()).collect()
         };
-        let placeholder = if candidates.is_empty() {
-            tr("Napiš název seriálu", "Type the show's name").to_string()
-        } else {
-            format!("{} ({})", tr("Vyber nebo napiš název", "Pick or type a name"), candidates.len())
-        };
+        // (typing in it searches: that need not be said)
+        let placeholder = tr("Vyber seriál", "Pick the show");
         Border::new()
             .on_got_focus(context.callback(move |_| Msg::PickFocus(g)))
             .content(
