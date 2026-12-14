@@ -1971,16 +1971,21 @@ impl RenameWindow {
     /// With subtitles not looked for: the languages the videos' subtitles are in, from their
     /// headers only (quick), in the background, once per video.
     fn read_headers(&mut self, context: &ComponentContext<Self>) {
-        if self.config.subtitles.download || self.header_task.is_some() {
+        if self.header_task.is_some() {
             return;
         }
-        let videos: Vec<PathBuf> = self
-            .plans
-            .iter()
-            .flat_map(|p| &p.items)
-            .map(|i| i.src.clone())
-            .filter(|v| is_video(v) && !self.header_languages.contains_key(v))
-            .collect();
+        // the videos of shows still to be picked always (nothing else reads them yet), the
+        // others when subtitles are not looked for
+        let mut videos: Vec<PathBuf> = Vec::new();
+        if let Some(engine) = &self.engine {
+            for a in &self.pending {
+                videos.extend(engine.groups.get(a.group).map(|g| g.files.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>()).unwrap_or_default());
+            }
+        }
+        if !self.config.subtitles.download {
+            videos.extend(self.plans.iter().flat_map(|p| &p.items).map(|i| i.src.clone()));
+        }
+        let videos: Vec<PathBuf> = videos.into_iter().filter(|v| is_video(v) && !self.header_languages.contains_key(v)).collect();
         if videos.is_empty() {
             return;
         }
@@ -2006,15 +2011,19 @@ impl RenameWindow {
     /// The wanted languages the video has subtitles in, in the order of preference, and what
     /// its badges' tooltip says.
     fn inside_badges(&self, item: &episodist::plan::Item) -> (Vec<&'static str>, Option<String>) {
-        // subtitles not looked for: what the video's header says
-        let header: Vec<&'static str>;
-        let inside = if self.config.subtitles.download {
-            self.inside_languages(item)
-        } else {
-            let said = self.header_languages.get(&item.src).cloned().unwrap_or_default();
-            header = SUBTITLE_LANGUAGES.iter().map(|(c, _, _)| *c).filter(|c| said.iter().any(|l| l == c)).collect();
-            header
-        };
+        let inside = if self.config.subtitles.download { self.inside_languages(item) } else { self.header_badge_languages(&item.src) };
+        self.badges_of(inside)
+    }
+
+    /// The wanted languages a video's header says its subtitles are in.
+    fn header_badge_languages(&self, video: &Path) -> Vec<&'static str> {
+        let said = self.header_languages.get(video).cloned().unwrap_or_default();
+        SUBTITLE_LANGUAGES.iter().map(|(c, _, _)| *c).filter(|c| said.iter().any(|l| l == c)).collect()
+    }
+
+    /// Badges for `inside` (the wanted languages a video has subtitles in), in the order of
+    /// preference, and their tooltip.
+    fn badges_of(&self, inside: Vec<&'static str>) -> (Vec<&'static str>, Option<String>) {
         let mut codes: Vec<&'static str> = Vec::new();
         for l in self.subtitle_languages() {
             if let Some(c) = inside.iter().find(|c| **c == l) {
@@ -3676,7 +3685,17 @@ impl Component for RenameWindow {
                     for (path, _) in &group.files {
                         row += 1;
                         cells.push(line(row));
-                        cells.push(dim(file_name(path), row, indent));
+                        // its subtitles inside (from the header): they do not wait for the show
+                        let (codes, tip) = self.badges_of(self.header_badge_languages(path));
+                        let t = TextBlock::new().text(file_name(path)).opacity(0.7).text_trimming(TextTrimming::CharacterEllipsis).vertical_alignment(VerticalAlignment::Center);
+                        cells.push(
+                            with_languages(kind_name(None, t), &codes, tip)
+                                .grid_row(row)
+                                .grid_column(2)
+                                .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
+                                .tip(file_name(path))
+                                .into(),
+                        );
                     }
                 }
                 continue;
