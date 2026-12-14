@@ -2087,6 +2087,10 @@ impl RenameWindow {
     fn is_open(&self, g: usize) -> bool {
         self.open.get(&g).copied().unwrap_or_else(|| {
             let Some(plan) = self.plans.get(g) else { return false };
+            // one show opened: all of it in view (several, a library: only what needs doing)
+            if self.one_show() {
+                return true;
+            }
             !self.plans.is_empty()
                 && (plan.error.is_some()
                     || !self.found_in(g).is_empty()
@@ -2099,9 +2103,19 @@ impl RenameWindow {
         })
     }
 
+    /// Only one show is open (its folder or files were opened, not a folder of several).
+    fn one_show(&self) -> bool {
+        let mut keys = self.plans.iter().filter(|p| !merged_away(p)).map(show_key);
+        let Some(first) = keys.next() else { return false };
+        keys.all(|k| k == first)
+    }
+
     /// A show with several seasons is open when there is something to do in it (or by hand).
     fn is_show_open(&self, key: &str) -> bool {
         self.show_open.get(key).copied().unwrap_or_else(|| {
+            if self.one_show() {
+                return true;
+            }
             self.plans.iter().enumerate().any(|(g, p)| {
                 show_key(p) == key && !self.is_pending(g) && (p.error.is_some() || self.group_counts(g).0 > 0)
             })
