@@ -51,7 +51,8 @@ extern "system" fn DllMain(instance: HINSTANCE, reason: u32, _: *mut core::ffi::
     true.into()
 }
 
-fn exe_path() -> Option<PathBuf> {
+/// The folder of this DLL (with the icon, and the program's place in episodist.path).
+fn dll_dir() -> Option<PathBuf> {
     let mut buf = [0u16; 1024];
     let module = windows::Win32::Foundation::HMODULE(MODULE.load(Ordering::Relaxed) as *mut _);
     let n = unsafe { GetModuleFileNameW(Some(module), &mut buf) } as usize;
@@ -59,7 +60,15 @@ fn exe_path() -> Option<PathBuf> {
         return None;
     }
     let dll = PathBuf::from(String::from_utf16_lossy(&buf[..n]));
-    Some(dll.parent()?.join("episodist.exe"))
+    Some(dll.parent()?.to_path_buf())
+}
+
+/// The program: where it was when the menu was added (episodist.path next to this DLL), else
+/// next to this DLL.
+fn exe_path() -> Option<PathBuf> {
+    let dir = dll_dir()?;
+    let named = std::fs::read_to_string(dir.join("episodist.path")).ok().map(|s| PathBuf::from(s.trim())).filter(|p| p.is_file());
+    named.or_else(|| Some(dir.join("episodist.exe")).filter(|p| p.is_file()))
 }
 
 fn has_ext(p: &Path, list: &[&str]) -> bool {
@@ -124,8 +133,8 @@ impl IExplorerCommand_Impl for RenameEpisodes_Impl {
     }
 
     fn GetIcon(&self, _: Ref<IShellItemArray>) -> windows_core::Result<PWSTR> {
-        // episodist.ico next to the program
-        match exe_path().and_then(|exe| Some(exe.parent()?.join("episodist.ico"))) {
+        // episodist.ico next to this DLL
+        match dll_dir().map(|d| d.join("episodist.ico")) {
             Some(ico) => dup(&ico.display().to_string()),
             None => Err(E_NOTIMPL.into()),
         }

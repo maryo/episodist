@@ -92,26 +92,20 @@ pub fn install() -> Result<()> {
     if SHELL_DLL.is_empty() {
         bail!("this build has no context menu in it (built without build/build.sh windows)");
     }
-    // Written to the user's programs: the menu entry points at that folder for good (not at
-    // Downloads, a network share or WSL).
-    let from = here()?;
+    // The menu's own files go to the user's programs (Windows needs them on a local disk); the
+    // menu starts this program where it is (episodist.path), so a newer one put in its place is
+    // used at once.
     let dir = install_dir()?;
     std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
-    if from != dir {
-        let exe = std::env::current_exe().context("cannot find episodist.exe")?;
-        let to = dir.join("episodist.exe");
-        // the one there may be running (from the context menu): a running program can be renamed,
-        // not overwritten; the old one is deleted when the program next starts
-        if std::fs::copy(&exe, &to).is_err() {
-            let old = dir.join("episodist.old.exe");
-            let _ = std::fs::remove_file(&old);
-            std::fs::rename(&to, &old).with_context(|| format!("cannot replace {}", to.display()))?;
-            std::fs::copy(&exe, &to).with_context(|| format!("cannot copy episodist.exe to {}", dir.display()))?;
-        }
-        println!("Copied to {}", dir.display());
-    }
+    let exe = std::env::current_exe().context("cannot find episodist.exe")?;
     write_out(&dir.join("episodist_shell.dll"), SHELL_DLL)?;
     write_out(&dir.join("episodist.ico"), ICON)?;
+    write_out(&dir.join("episodist.path"), exe.display().to_string().as_bytes())?;
+    // a copy of the program put there by an earlier version: not used any more
+    if exe.parent() != Some(dir.as_path()) {
+        let _ = std::fs::remove_file(dir.join("episodist.exe"));
+        let _ = std::fs::remove_file(dir.join("episodist.old.exe"));
+    }
     // the package and its certificate: only while it is registered
     let (msix, cer) = (dir.join("episodist.msix"), dir.join("episodist.cer"));
     write_out(&msix, MSIX)?;
@@ -121,7 +115,7 @@ pub fn install() -> Result<()> {
     let _ = std::fs::remove_file(&cer);
     registered?;
     println!("Done: right-click videos, subtitles or folders with them: \"Episodist\".");
-    println!("The program is {}", dir.join("episodist.exe").display());
+    println!("The program is {}", exe.display());
     Ok(())
 }
 
