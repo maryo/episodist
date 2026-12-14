@@ -316,14 +316,35 @@ fn language_badge(code: &str) -> View {
 
 /// A subtitle file's name with its language after it (when it is known).
 fn with_language(name: Grid, language: Option<&str>) -> Grid {
-    match language {
-        None => name,
-        // the name shortened (…) when the column is narrow, the badge kept whole after it
-        Some(l) => Grid::new()
+    with_languages(name, &language.into_iter().collect::<Vec<_>>(), None)
+}
+
+/// A file's name with language badges after it (at most three, "+2" for more), the badges' own
+/// tooltip `tip` (a video: the subtitles it has inside).
+fn with_languages(name: Grid, languages: &[&str], tip: Option<String>) -> Grid {
+    match languages {
+        [] => name,
+        [l] if tip.is_none() => Grid::new()
             .horizontal_alignment(HorizontalAlignment::Left)
             .columns([GridLength::STAR, GridLength::Auto])
             .vertical_alignment(VerticalAlignment::Center)
             .children((name, Border::new().grid_column(1).margin(Thickness::new(8.0, 0.0, 0.0, 0.0)).content(language_badge(l)))),
+        _ => {
+            let mut badges: Vec<View> = languages.iter().take(3).map(|l| language_badge(l)).collect();
+            if languages.len() > 3 {
+                badges.push(TextBlock::new().text(format!("+{}", languages.len() - 3)).font_size(11.0).opacity(0.6).vertical_alignment(VerticalAlignment::Center).into());
+            }
+            let badges = StackPanel::new().orientation(Orientation::Horizontal).spacing(4.0).children(badges);
+            let badges: View = match tip {
+                Some(t) => Border::new().background(Color::transparent()).content(badges).tip(t),
+                None => badges.into(),
+            };
+            Grid::new()
+                .horizontal_alignment(HorizontalAlignment::Left)
+                .columns([GridLength::STAR, GridLength::Auto])
+                .vertical_alignment(VerticalAlignment::Center)
+                .children((name, Border::new().grid_column(1).margin(Thickness::new(8.0, 0.0, 0.0, 0.0)).content(badges)))
+        }
     }
 }
 
@@ -1926,26 +1947,26 @@ impl RenameWindow {
 
     /// The subtitles' icon in the icons' column of a video that has them inside (which ones in
     /// its tooltip).
-    fn inside_icon(&self, item: &episodist::plan::Item, row: i32) -> Option<View> {
-        let names: Vec<&str> = self
-            .inside_languages(item)
+    /// The wanted languages the video has subtitles in, in the order of preference, and what
+    /// its badges' tooltip says.
+    fn inside_badges(&self, item: &episodist::plan::Item) -> (Vec<&'static str>, Option<String>) {
+        let inside = self.inside_languages(item);
+        let mut codes: Vec<&'static str> = Vec::new();
+        for l in self.subtitle_languages() {
+            if let Some(c) = inside.iter().find(|c| **c == l) {
+                codes.push(c);
+            }
+        }
+        if codes.is_empty() {
+            return (codes, None);
+        }
+        let names: Vec<&str> = codes
             .iter()
             .filter_map(|l| SUBTITLE_LANGUAGES.iter().find(|(c, _, _)| c == l))
             .map(|(_, cs, en)| if czech() { *cs } else { *en })
             .collect();
-        (!names.is_empty()).then(|| {
-            Border::new()
-                .grid_row(row)
-                .grid_column(3)
-                .vertical_alignment(VerticalAlignment::Center)
-                .content(tip_icon(
-                    "\u{E7F0}",
-                    14.0,
-                    ThemeBrush::AccentText.into(),
-                    format!("{} {}", tr("Titulky uvnitř videa:", "Subtitles inside the video:"), names.join(", ")),
-                ))
-                .into()
-        })
+        let tip = format!("{} {}", tr("Titulky ve videu:", "Subtitles in the video:"), names.join(", ").to_lowercase());
+        (codes, Some(tip))
     }
 
     /// The languages wanted whose subtitles the video has inside (none next to it).
@@ -3189,15 +3210,20 @@ impl Component for RenameWindow {
         // How wide each name column would like to be (about 7.8 px a character of 14 px text).
         let (mut need_old, mut need_new) = (12usize, 12usize);
         for item in self.plans.iter().flat_map(|p| &p.items) {
+            // a video's badges for its subtitles inside: about 3 characters each, at most 3 and "+n"
+            let badges = match self.inside_badges(item).0.len() {
+                0 => 0,
+                n => 3 * n.min(3) + usize::from(n > 3) * 2 + 1,
+            };
             match &item.action {
                 Action::Rename(dst) => {
-                    need_old = need_old.max(file_name(&item.src).chars().count());
+                    need_old = need_old.max(file_name(&item.src).chars().count() + badges);
                     need_new = need_new.max(self.new_label(&item.src, dst).0.chars().count() + file_name(dst).chars().count());
                 }
                 // named right (shown under a folded show too): its name needs the room as well, in
                 // both columns (the new one repeats it, grey)
                 Action::Unchanged => {
-                    need_old = need_old.max(file_name(&item.src).chars().count());
+                    need_old = need_old.max(file_name(&item.src).chars().count() + badges);
                     need_new = need_new.max(file_name(&item.src).chars().count());
                 }
                 Action::Skip(_) => need_old = need_old.max(file_name(&item.src).chars().count()),
@@ -3773,7 +3799,7 @@ impl Component for RenameWindow {
             });
             // the files already named right: in their place among the others, with a tick
             // the files already named right: a tick in front
-            let fine_row = |cells: &mut Vec<View>, row: &mut i32, name: String, language: Option<String>| {
+            let fine_row = |cells: &mut Vec<View>, row: &mut i32, name: String, languages: Vec<&str>, tip: Option<String>| {
                 *row += 1;
                 cells.push(line(*row));
                 cells.push(
@@ -3789,7 +3815,7 @@ impl Component for RenameWindow {
                     .text_trimming(TextTrimming::CharacterEllipsis)
                     .vertical_alignment(VerticalAlignment::Center);
                 cells.push(
-                    with_language(kind_name(None, t), language.as_deref())
+                    with_languages(kind_name(None, t), &languages, tip)
                         .grid_row(*row)
                         .grid_column(2)
                         .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
@@ -3832,7 +3858,7 @@ impl Component for RenameWindow {
                                         .vertical_alignment(VerticalAlignment::Center)
                                         .tip(why),
                                 ),
-                                _ if notes.is_empty() => cells.extend(self.inside_icon(item, row)),
+                                _ if notes.is_empty() => {}
                                 _ => cells.extend(mark(row, notes, false)),
                             }
                         } else {
@@ -3842,7 +3868,16 @@ impl Component for RenameWindow {
                         let why = note.as_deref().map(note_text);
                         cells.push(match (&why, checkable) {
                             (Some(w), _) => noted(old, row, indent, !checkable, w),
-                            (None, true) => cell(old, row, 1, false, indent),
+                            // its subtitles inside: badges after the name
+                            (None, true) => {
+                                let (codes, tip) = self.inside_badges(item);
+                                let t = TextBlock::new().text(old.clone()).text_trimming(TextTrimming::CharacterEllipsis).vertical_alignment(VerticalAlignment::Center);
+                                with_languages(kind_name(None, t), &codes, tip)
+                                    .grid_row(row)
+                                    .grid_column(2)
+                                    .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
+                                    .tip(old.clone())
+                            }
                             (None, false) => dim(old, row, indent),
                         });
                         // nothing to put in place of a name that cannot be made
@@ -3853,7 +3888,8 @@ impl Component for RenameWindow {
                     None => {
                         // the name is right: a tick; its subtitles in the icons' column (still
                         // being found out: a ring; none to be had: ⚠; found: their own row)
-                        fine_row(&mut cells, &mut row, old, None);
+                        let (codes, tip) = self.inside_badges(item);
+                        fine_row(&mut cells, &mut row, old, codes, tip);
                         match self.video_status(item) {
                             Status::Busy(why) => cells.push(
                                 ProgressRing::new()
@@ -3867,7 +3903,8 @@ impl Component for RenameWindow {
                             ),
                             Status::Missing(why) => cells.extend(mark(row, vec![(Level::Warning, note_text(&why))], false)),
                             // subtitles inside the video: the subtitles' icon, which ones in its tooltip
-                            Status::Done | Status::Open => cells.extend(self.inside_icon(item, row)),
+                            // subtitles inside the video: badges after its name
+                            Status::Done | Status::Open => {}
                         }
                     }
                 }
@@ -3875,7 +3912,8 @@ impl Component for RenameWindow {
                     let timing = if self.config.timing.check { self.timing.get(&sub.from) } else { None };
                     let retime = matches!(timing, Some(Timing::Off { .. } | Timing::Unsure { .. }));
                     if sub.from == sub.to && !retime {
-                        fine_row(&mut cells, &mut row, file_name(&sub.from), episodist::subtitles::subtitle_language(&sub.from));
+                        let language = episodist::subtitles::subtitle_language(&sub.from);
+                        fine_row(&mut cells, &mut row, file_name(&sub.from), language.as_deref().into_iter().collect(), None);
                         cells.extend(mark(row, timing_note(timing).into_iter().collect(), matches!(timing, Some(Timing::Checking))));
                         continue;
                     }
