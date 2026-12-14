@@ -45,6 +45,14 @@ fn install_dir() -> Result<PathBuf> {
     Ok(PathBuf::from(base).join("Programs").join("Episodist"))
 }
 
+/// Deletes the program replaced while it was running (episodist.old.exe next to this one), once
+/// it no longer runs.
+pub fn remove_replaced() {
+    if let Ok(dir) = here() {
+        let _ = std::fs::remove_file(dir.join("episodist.old.exe"));
+    }
+}
+
 /// The files inside episodist.exe that it writes out (the DLL is empty in a build without it).
 const SHELL_DLL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/episodist_shell.dll"));
 pub(crate) const ICON: &[u8] = include_bytes!("../package/episodist.ico");
@@ -91,7 +99,15 @@ pub fn install() -> Result<()> {
     std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
     if from != dir {
         let exe = std::env::current_exe().context("cannot find episodist.exe")?;
-        std::fs::copy(&exe, dir.join("episodist.exe")).with_context(|| format!("cannot copy episodist.exe to {}", dir.display()))?;
+        let to = dir.join("episodist.exe");
+        // the one there may be running (from the context menu): a running program can be renamed,
+        // not overwritten; the old one is deleted when the program next starts
+        if std::fs::copy(&exe, &to).is_err() {
+            let old = dir.join("episodist.old.exe");
+            let _ = std::fs::remove_file(&old);
+            std::fs::rename(&to, &old).with_context(|| format!("cannot replace {}", to.display()))?;
+            std::fs::copy(&exe, &to).with_context(|| format!("cannot copy episodist.exe to {}", dir.display()))?;
+        }
         println!("Copied to {}", dir.display());
     }
     write_out(&dir.join("episodist_shell.dll"), SHELL_DLL)?;
