@@ -348,6 +348,11 @@ fn with_languages(name: Grid, languages: &[&str], tip: Option<String>) -> Grid {
     }
 }
 
+/// A copy of a file already in its place (the very same content there), left as it is: done.
+fn copy_done(item: &episodist::plan::Item) -> bool {
+    matches!(item.clash, Clash::Same(_)) && !item.checked && matches!(&item.action, Action::Rename(dst) if *dst != item.src)
+}
+
 /// The site's own small icon, by its name: 16 px, grey, drawn on its pixel grid after the
 /// sites' own (titulky.com's favicon; OpenSubtitles' logo from
 /// opensubtitles/vlsub-opensubtitles-com, GPL-3.0). SVG, so it stays sharp when scaled.
@@ -1385,7 +1390,7 @@ impl RenameWindow {
         }
         let plans = self.plans.iter().enumerate().filter(|(g, _)| groups.is_none_or(|x| x.contains(g)));
         // "all" leaves out the episodes that have no title yet: those are checked one by one
-        for item in plans.flat_map(|(_, p)| &p.items).filter(|i| !i.waiting) {
+        for item in plans.flat_map(|(_, p)| &p.items).filter(|i| !i.waiting && !copy_done(i)) {
             if let Action::Rename(dst) = &item.action {
                 if *dst != item.src {
                     states.push(item.checked);
@@ -1429,7 +1434,7 @@ impl RenameWindow {
         }
         let mut todo = Vec::new();
         for item in self.plans.iter().flat_map(|p| &p.items) {
-            if !matches!(item.action, Action::Rename(_) | Action::Unchanged) || !is_video(&item.src) {
+            if !matches!(item.action, Action::Rename(_) | Action::Unchanged) || !is_video(&item.src) || copy_done(item) {
                 continue;
             }
             // the subtitles being renamed or moved; the others only when asked for, unless known
@@ -1495,7 +1500,7 @@ impl RenameWindow {
         for plan in &self.plans {
             let Some(imdb) = plan.show.as_ref().and_then(|s| s.externals.imdb.clone()) else { continue };
             for item in &plan.items {
-                if !matches!(item.action, Action::Rename(_) | Action::Unchanged) || !is_video(&item.src) {
+                if !matches!(item.action, Action::Rename(_) | Action::Unchanged) || !is_video(&item.src) || copy_done(item) {
                     continue;
                 }
                 let Some(ep) = &item.episode else { continue };
@@ -1635,7 +1640,7 @@ impl RenameWindow {
             return Vec::new();
         }
         let mut out = Vec::new();
-        for item in self.plans.iter().flat_map(|p| &p.items) {
+        for item in self.plans.iter().flat_map(|p| &p.items).filter(|i| !copy_done(i)) {
             for (code, _, _) in SUBTITLE_LANGUAGES {
                 let key = (item.src.clone(), *code);
                 if let Some(Fetch::Found { bytes, fixed, ext, level, .. }) = self.fetched.get(&key)
@@ -1932,7 +1937,8 @@ impl RenameWindow {
 
     /// The subtitles of one episode: there, being found out, to save, or none to be had.
     fn video_status(&self, item: &episodist::plan::Item) -> Status {
-        if !self.config.subtitles.download || !is_video(&item.src) {
+        // (a copy of one in its place already: nothing looked for)
+        if !self.config.subtitles.download || !is_video(&item.src) || copy_done(item) {
             return Status::Done;
         }
         let mut busy = None;
@@ -2056,6 +2062,7 @@ impl RenameWindow {
         let Some(plan) = self.plans.get(g) else { return Vec::new() };
         plan.items
             .iter()
+            .filter(|i| !copy_done(i))
             .flat_map(|i| SUBTITLE_LANGUAGES.iter().map(move |(c, _, _)| (i.src.clone(), *c)))
             .filter(|k| matches!(self.fetched.get(k), Some(Fetch::Found { .. })))
             .collect()
@@ -2085,7 +2092,7 @@ impl RenameWindow {
                     || !self.found_in(g).is_empty()
                     || plan.items.iter().any(|i| matches!(self.video_status(i), Status::Missing(_)))
                     || plan.items.iter().any(|i| match &i.action {
-                        Action::Rename(dst) => *dst != i.src || i.companions.iter().any(|c| c.from != c.to || self.retime(c)),
+                        Action::Rename(dst) => (*dst != i.src && !copy_done(i)) || i.companions.iter().any(|c| c.from != c.to || self.retime(c)),
                         Action::Skip(_) => true,
                         Action::Unchanged => i.companions.iter().any(|c| self.retime(c)),
                     }))
@@ -2109,7 +2116,7 @@ impl RenameWindow {
         for i in &plan.items {
             match &i.action {
                 Action::Rename(dst) => {
-                    if *dst == i.src { fine += 1 } else { renames += 1 }
+                    if *dst == i.src || copy_done(i) { fine += 1 } else { renames += 1 }
                     for c in &i.companions {
                         if c.from == c.to && !self.retime(c) { fine += 1 } else { renames += 1 }
                     }
@@ -3702,7 +3709,7 @@ impl Component for RenameWindow {
             }
             let todo = !self.found_in(g).is_empty()
                 || plan.items.iter().any(|i| match &i.action {
-                    Action::Rename(dst) => *dst != i.src || i.companions.iter().any(|c| c.from != c.to || self.retime(c)),
+                    Action::Rename(dst) => (*dst != i.src && !copy_done(i)) || i.companions.iter().any(|c| c.from != c.to || self.retime(c)),
                     Action::Skip(_) => true,
                     Action::Unchanged => i.companions.iter().any(|c| self.retime(c)),
                 });
@@ -4009,6 +4016,29 @@ impl Component for RenameWindow {
                     Action::Unchanged => (None, None, false),
                     Action::Skip(why) => (Some(PathBuf::new()), Some(why.clone()), false),
                 };
+                // the very same file is in its place already (a copy of one moved there before):
+                // done, a tick; on the right where it is, grey
+                if let (Some(dst), Clash::Same(there)) = (&new, &item.clash)
+                    && copy_done(item)
+                {
+                    let (codes, tip) = self.inside_badges(item);
+                    fine_row(&mut cells, &mut row, old.clone(), codes, tip);
+                    cells.pop();
+                    let (folder, name) = self.new_label(&item.src, dst);
+                    let at = format!("{folder}{name}");
+                    cells.push(
+                        TextBlock::new()
+                            .text(at)
+                            .opacity(0.45)
+                            .text_trimming(TextTrimming::CharacterEllipsis)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .grid_row(row)
+                            .grid_column(4)
+                            .tip(format!("{}\n{}", tr("Tenhle díl už tam je (stejný soubor):", "This episode is there already (the same file):"), there.display()))
+                            .into(),
+                    );
+                    continue;
+                }
                 match new {
                     Some(new) => {
                         row += 1;
