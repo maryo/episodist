@@ -4346,7 +4346,6 @@ impl Component for RenameWindow {
             .spacing(16.0)
             .vertical_alignment(VerticalAlignment::Center)
             .horizontal_alignment(HorizontalAlignment::Right)
-            .margin(Thickness::new(0.0, 0.0, 8.0, 0.0))
             .children(left_parts);
         // Two buttons, each doing its own part to the checked rows: the subtitles (found ones
         // saved, timings fixed) and the renaming; either first, or only one of them.
