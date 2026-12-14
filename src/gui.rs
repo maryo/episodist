@@ -676,7 +676,8 @@ fn plan_all(engine: &Engine, s: &Settings, progress: &dyn Fn(usize, usize, &str)
         .unwrap()
         .into_iter()
         .filter_map(|(dir, hint, candidates)| {
-            let group = engine.groups.iter().position(|g| g.dir == dir)?;
+            // (one folder can hold several shows: the folder and the name)
+            let group = engine.groups.iter().position(|g| g.dir == dir && norm(&g.hint.name) == norm(&hint.name))?;
             Some(Ambiguous { group, hint, candidates })
         })
         .collect();
@@ -3444,9 +3445,62 @@ impl Component for RenameWindow {
             let plan = &self.plans[g];
             // the files sit a step right of their show's line (the same under a season)
             let indent = 16.0;
-            // the shows still to be picked are in their own list above the table; a section whose
-            // files went to another one has no line
-            if self.is_pending(g) || merged_away(plan) {
+            // a section whose files went to another one has no line
+            if merged_away(plan) {
+                continue;
+            }
+            // A show that could not be told apart: its line has the box to pick it (the
+            // candidates, or type a name), its files under it in grey; their new names come once
+            // it is picked.
+            if let Some(a) = self.pending.iter().find(|a| a.group == g) {
+                row += 1;
+                section_rows.push(row);
+                cells.push(
+                    Border::new()
+                        .grid_row(row)
+                        .grid_column_span(6)
+                        .margin(Thickness::new(-6.0, 0.0, -6.0, 0.0))
+                        .background(ThemeBrush::SolidBackground)
+                        .into(),
+                );
+                cells.push(line(row));
+                cells.push(
+                    Border::new()
+                        .grid_row(row)
+                        .grid_column(1)
+                        .background(Color::transparent())
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .content(glyph_text("\u{E946}", 16.0, ThemeBrush::AccentText.into()))
+                        .tip(tr("Pod tímhle názvem je víc seriálů: vyber, o který jde.", "Several shows go by this name: pick the right one."))
+                        .into(),
+                );
+                cells.push(
+                    Grid::new()
+                        .grid_row(row)
+                        .grid_column(2)
+                        .grid_column_span(3)
+                        .columns([GridLength::Auto, GridLength::Pixel(340.0), GridLength::STAR])
+                        .column_spacing(12.0)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .children((
+                            TextBlock::new()
+                                .text(a.hint.name.clone())
+                                .font_weight(FontWeight::SEMI_BOLD)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .tip(plan.dir.display().to_string()),
+                            Border::new().grid_column(1).margin(Thickness::new(0.0, 2.0, 0.0, 2.0)).content(self.show_box(g, &a.candidates, context)),
+                        ))
+                        .into(),
+                );
+                if let Some(engine) = &self.engine
+                    && let Some(group) = engine.groups.get(g)
+                {
+                    for (path, _) in &group.files {
+                        row += 1;
+                        cells.push(line(row));
+                        cells.push(dim(file_name(path), row, indent));
+                    }
+                }
                 continue;
             }
             let todo = !self.found_in(g).is_empty()
@@ -3945,88 +3999,6 @@ impl Component for RenameWindow {
 
             }
         }
-        // Shows that could not be told apart: their own list above the table (they have nothing
-        // to show in its columns yet), the candidates right there to pick from. Picked, a show
-        // moves down into the table.
-        let pick_bar: Option<View> = if self.pending.is_empty() {
-            None
-        } else {
-            let n = self.pending.len();
-            let text = if n == 1 {
-                tr("Tenhle seriál potřebuje vybrat, o který jde:", "Pick which show this is:").to_string()
-            } else {
-                // 2 seriály potřebují, 5 seriálů potřebuje
-                let word = match n {
-                    2..=4 => tr("seriály potřebují vybrat, o který jde:", "shows need the right one picked:"),
-                    _ => tr("seriálů potřebuje vybrat, o který jde:", "shows need the right one picked:"),
-                };
-                format!("{n} {word}")
-            };
-            let message = Border::new()
-                .background(Color::argb(0x26, 0x00, 0x78, 0xD4))
-                .border_brush(ThemeBrush::CardStroke)
-                .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
-                .corner_radius(CornerRadius::new(6.0, 6.0, 0.0, 0.0))
-                .padding(Thickness::new(10.0, 8.0, 8.0, 8.0))
-                .content(StackPanel::new().orientation(Orientation::Horizontal).spacing(10.0).children((
-                    FontIcon::new()
-                        .glyph("\u{E946}")
-                        .font_size(16.0)
-                        .foreground(ThemeBrush::AccentText)
-                        .vertical_alignment(VerticalAlignment::Center),
-                    TextBlock::new().text(text).vertical_alignment(VerticalAlignment::Center),
-                )));
-            // one grid for all of them, so the name column is as wide as the longest name
-            let mut cells: Vec<View> = Vec::new();
-            let mut pending: Vec<&Ambiguous> = self.pending.iter().collect();
-            pending.sort_by_key(|a| a.hint.name.to_lowercase());
-            let count = pending.len();
-            for (r, a) in pending.into_iter().enumerate() {
-                let g = a.group;
-                let r = r as i32;
-                let dir = self.plans.get(g).map(|p| p.dir.display().to_string()).unwrap_or_default();
-                if r + 1 < count as i32 {
-                    cells.push(
-                        Border::new()
-                            .grid_row(r)
-                            .grid_column_span(3)
-                            .margin(Thickness::new(-10.0, 0.0, -6.0, 0.0))
-                            .border_brush(ThemeBrush::CardStroke)
-                            .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
-                            .into(),
-                    );
-                }
-                cells.push(
-                    TextBlock::new()
-                        .grid_row(r)
-                        .text(a.hint.name.clone())
-                        .font_weight(FontWeight::SEMI_BOLD)
-                        .text_trimming(TextTrimming::CharacterEllipsis)
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .tip(dir)
-                        .into(),
-                );
-                cells.push(
-                    Border::new()
-                        .grid_row(r)
-                        .grid_column(1)
-                        .margin(Thickness::new(0.0, 2.0, 0.0, 2.0))
-                        .content(self.show_box(g, &a.candidates, context))
-                        .into(),
-                );
-            }
-            let list = Grid::new()
-                .columns([GridLength::Auto.max(320.0), GridLength::Pixel(340.0), GridLength::STAR])
-                .rows(vec![GridLength::Auto; count])
-                .column_spacing(16.0)
-                .margin(Thickness::new(10.0, 0.0, 6.0, 0.0))
-                .children(cells);
-            Some(
-                StackPanel::new()
-                    .children((message, ScrollViewer::new().max_height(200.0).content(list)))
-                    .into(),
-            )
-        };
         let table = Grid::new()
             .columns(columns())
             .rows((0..=row).map(|r| GridLength::Auto.min(if section_rows.contains(&r) { 36.0 } else { 26.0 })).collect::<Vec<_>>())
@@ -4073,11 +4045,8 @@ impl Component for RenameWindow {
                 ScrollViewer::new().horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled).content(table),
             );
             let mut parts: Vec<View> = Vec::new();
-            // above the table: shows to pick, then what to do with files already there
+            // above the table: what to do with files already there
             let mut bars: Vec<View> = Vec::new();
-            if let Some(p) = pick_bar {
-                bars.push(card().content(p).into());
-            }
             let conflicts = self
                 .plans
                 .iter()
