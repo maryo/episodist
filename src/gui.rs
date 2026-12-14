@@ -3181,8 +3181,13 @@ impl Component for RenameWindow {
                     need_old = need_old.max(file_name(&item.src).chars().count());
                     need_new = need_new.max(self.new_label(&item.src, dst).0.chars().count() + file_name(dst).chars().count());
                 }
-                // named right (shown under a folded show too): its name needs the room as well
-                Action::Skip(_) | Action::Unchanged => need_old = need_old.max(file_name(&item.src).chars().count()),
+                // named right (shown under a folded show too): its name needs the room as well, in
+                // both columns (the new one repeats it, grey)
+                Action::Unchanged => {
+                    need_old = need_old.max(file_name(&item.src).chars().count());
+                    need_new = need_new.max(file_name(&item.src).chars().count());
+                }
+                Action::Skip(_) => need_old = need_old.max(file_name(&item.src).chars().count()),
             }
             for c in &item.companions {
                 // (its language badge after it: about 3 characters)
