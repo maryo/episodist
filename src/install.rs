@@ -150,8 +150,12 @@ pub fn uninstall() -> Result<()> {
     }
     powershell("Get-AppxPackage -Name Episodist | Remove-AppxPackage").context("removing the package")?;
     println!("The context menu entry is gone.");
+    // its files too (the DLL may still be open in Explorer for a while: then it stays)
     if let Ok(dir) = install_dir() {
-        println!("The program stays in {} (delete the folder to remove it).", dir.display());
+        for f in ["episodist.path", "episodist.ico", "episodist_shell.dll", "episodist.exe", "episodist.old.exe"] {
+            let _ = std::fs::remove_file(dir.join(f));
+        }
+        let _ = std::fs::remove_dir(&dir);
     }
     // the certificate stays trusted (harmless; removing it would need an administrator again)
     Ok(())
