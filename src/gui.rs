@@ -1053,6 +1053,8 @@ struct RenameWindow {
     pick_found: Vec<Show>,
     /// Waiting a moment after typing before asking TVmaze
     pick_timer: Option<ComponentTimer>,
+    /// The search on TVmaze for what is typed in it (its own: the planning's task goes on)
+    pick_task: Option<ComponentTask>,
     /// Waiting a moment after typing an own format before using it
     custom_timer: Option<ComponentTimer>,
     /// The format before typing an own one (Esc goes back to it)
@@ -1175,12 +1177,16 @@ impl RenameWindow {
 
     /// The files unchecked by hand, to keep them so through a new plan.
     fn unchecked_now(&self) -> Vec<PathBuf> {
+        // only rows with something to do and their checkbox cleared: one named right (a green
+        // tick, nothing to check) is checked when it has something to do after all (it is to be
+        // moved into the library)
         self.plans
             .iter()
             .flat_map(|p| &p.items)
             .flat_map(|i| {
-                let video = (!i.checked).then(|| i.src.clone());
-                let subs = i.companions.iter().filter(|c| !c.checked).map(|c| c.from.clone());
+                let changes = matches!(&i.action, Action::Rename(dst) if *dst != i.src);
+                let video = (changes && !i.checked).then(|| i.src.clone());
+                let subs = i.companions.iter().filter(|c| !c.checked && c.from != c.to).map(|c| c.from.clone());
                 video.into_iter().chain(subs)
             })
             .collect()
@@ -2451,6 +2457,7 @@ impl Component for RenameWindow {
             pick_text: String::new(),
             pick_found: Vec::new(),
             pick_timer: None,
+            pick_task: None,
             template: config.naming.template.clone(),
             formats: Self::all_formats(&config),
             remove_language: config.naming.subtitle_language == SubtitleLanguage::Remove,
@@ -2591,6 +2598,12 @@ impl Component for RenameWindow {
                 }
             }
             Msg::PickText(g, text) => {
+                // a show picked from the list writes its name into the box: nothing to look for
+                let offered = self.pick_found.iter().chain(self.pending.iter().filter(|a| a.group == g).flat_map(|a| a.candidates.iter()));
+                if offered.map(|s| s.label()).any(|l| l == text) {
+                    self.pick_timer = None;
+                    return;
+                }
                 self.pick_focus = Some(g);
                 self.pick_text = text.clone();
                 if text.trim().chars().count() >= 2 {
@@ -2604,7 +2617,7 @@ impl Component for RenameWindow {
                 if (self.pick_focus == Some(g) || self.changing == Some(g)) && self.pick_text == text
                     && let Some(engine) = self.engine.clone()
                 {
-                    self.task = Some(context.spawn_background(move |_| {
+                    self.pick_task = Some(context.spawn_background(move |_| {
                         let r = engine.client.search(&text).map_err(|e| format!("{e:#}"));
                         Msg::PickResults(g, text, Arc::new(Mutex::new(Some(r))))
                     }));
@@ -2630,6 +2643,8 @@ impl Component for RenameWindow {
                     self.chosen.insert(norm(&name), show);
                     self.pick_focus = None;
                     self.pick_found.clear();
+                    self.pick_timer = None;
+                    self.pick_task = None;
                     self.changing = None;
                     self.replan(context);
                 }
