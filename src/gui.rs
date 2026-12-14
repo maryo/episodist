@@ -2085,17 +2085,26 @@ impl RenameWindow {
             // puts the focus there itself, as it opens the window)
             .on_got_focus(context.callback(move |f: FocusEventInfo| if f.state == ElementFocusState::Programmatic { Msg::Nothing } else { Msg::PickFocus(g) }))
             .on_lost_focus(context.callback(move |_| Msg::PickBlur(g)))
-            .content(
+            .content(Grid::new().children((
                 AutoSuggestBox::new()
                     .placeholder_text(placeholder)
-                    // ⌄ like a drop-down: entering the box shows the choices
-                    // a font glyph comes out too big there; a small drawn chevron (10 × 6)
-                    .query_icon(Icon::path("M0,0.9 L0.9,0 L5,4.1 L9.1,0 L10,0.9 L5,5.9 Z"))
                     .items_source(suggestions)
                     .is_enabled(!self.loading)
                     .on_text_changed(context.callback(move |t: std::rc::Rc<str>| Msg::PickText(g, t.to_string())))
                     .on_suggestion_chosen(context.callback(move |t: std::rc::Rc<str>| Msg::PickChosen(g, t.to_string()))),
-            );
+                // ⌄ like a drop-down, only drawn over the box: a click on it goes to the box and
+                // opens the list (the box's own button would search instead); while typing the
+                // box's ✕ is there instead
+                PathIcon::new()
+                    .data("M0,0.9 L0.9,0 L5,4.1 L9.1,0 L10,0.9 L5,5.9 Z")
+                    .width(10.0)
+                    .height(6.0)
+                    .horizontal_alignment(HorizontalAlignment::Right)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .margin(Thickness::new(0.0, 0.0, 12.0, 0.0))
+                    .opacity(if self.pick_focus == Some(g) && !self.pick_text.is_empty() { 0.0 } else { 1.0 })
+                    .is_hit_test_visible(false),
+            )));
         picker.into()
     }
 
