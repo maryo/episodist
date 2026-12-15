@@ -314,56 +314,9 @@ fn language_badge(code: &str) -> View {
         .into()
 }
 
-/// A file's name with its status icon after it (when there is one): what there is to say about
-/// the file stands next to it.
-fn with_icon(name: Grid, icon: Option<View>) -> Grid {
-    match icon {
-        None => name,
-        Some(icon) => Grid::new()
-            .horizontal_alignment(HorizontalAlignment::Left)
-            .columns([GridLength::STAR, GridLength::Auto])
-            .vertical_alignment(VerticalAlignment::Center)
-            .children((name, Border::new().grid_column(1).margin(Thickness::new(8.0, 0.0, 0.0, 0.0)).content(icon))),
-    }
-}
-
 /// A small ring: something about the file is still being found out (`why` in its tooltip).
 fn ring(why: &str) -> View {
     ProgressRing::new().is_active(true).width(14.0).height(14.0).vertical_alignment(VerticalAlignment::Center).tip(why)
-}
-
-/// A subtitle file's name with its language after it (when it is known).
-fn with_language(name: Grid, language: Option<&str>) -> Grid {
-    with_languages(name, &language.into_iter().collect::<Vec<_>>(), None)
-}
-
-/// A file's name with language badges after it (at most three, "+2" for more), the badges' own
-/// tooltip `tip` (a video: the subtitles it has inside).
-fn with_languages(name: Grid, languages: &[&str], tip: Option<String>) -> Grid {
-    match languages {
-        [] => name,
-        [l] if tip.is_none() => Grid::new()
-            .horizontal_alignment(HorizontalAlignment::Left)
-            .columns([GridLength::STAR, GridLength::Auto])
-            .vertical_alignment(VerticalAlignment::Center)
-            .children((name, Border::new().grid_column(1).margin(Thickness::new(8.0, 0.0, 0.0, 0.0)).content(language_badge(l)))),
-        _ => {
-            let mut badges: Vec<View> = languages.iter().take(3).map(|l| language_badge(l)).collect();
-            if languages.len() > 3 {
-                badges.push(TextBlock::new().text(format!("+{}", languages.len() - 3)).font_size(11.0).opacity(0.6).vertical_alignment(VerticalAlignment::Center).into());
-            }
-            let badges = StackPanel::new().orientation(Orientation::Horizontal).spacing(4.0).children(badges);
-            let badges: View = match tip {
-                Some(t) => Border::new().background(Color::transparent()).content(badges).tip(t),
-                None => badges.into(),
-            };
-            Grid::new()
-                .horizontal_alignment(HorizontalAlignment::Left)
-                .columns([GridLength::STAR, GridLength::Auto])
-                .vertical_alignment(VerticalAlignment::Center)
-                .children((name, Border::new().grid_column(1).margin(Thickness::new(8.0, 0.0, 0.0, 0.0)).content(badges)))
-        }
-    }
 }
 
 /// A copy of a file already in its place (the very same content there), left as it is: done.
@@ -3380,10 +3333,7 @@ impl Component for RenameWindow {
         let (mut need_old, mut need_new) = (12usize, 12usize);
         for item in self.plans.iter().flat_map(|p| &p.items) {
             // a video's badges for its subtitles inside: about 3 characters each, at most 3 and "+n"
-            let badges = match self.inside_badges(item).0.len() {
-                0 => 0,
-                n => 3 * n.min(3) + usize::from(n > 3) * 2 + 1,
-            };
+            let badges = 0;
             match &item.action {
                 Action::Rename(dst) => {
                     need_old = need_old.max(file_name(&item.src).chars().count() + badges);
@@ -3399,7 +3349,7 @@ impl Component for RenameWindow {
             }
             for c in &item.companions {
                 // (its language badge after it: about 3 characters)
-                let badge = if episodist::subtitles::subtitle_language(&c.from).is_some() { 4 } else { 0 };
+                let badge = 0;
                 need_old = need_old.max(file_name(&c.from).chars().count() + badge);
                 need_new = need_new.max(self.new_label(&c.from, &c.to).0.chars().count() + file_name(&c.to).chars().count());
             }
@@ -3410,7 +3360,7 @@ impl Component for RenameWindow {
                     && let Some(to) = self.fetch_shown(item, code, ext)
                 {
                     let now = self.fetch_target(item, code, ext).map_or(0, |p| file_name(&p).chars().count());
-                    need_old = need_old.max(now + 9);
+                    need_old = need_old.max(now);
                     need_new = need_new.max(self.new_label(&item.src, &to).0.chars().count() + file_name(&to).chars().count());
                 }
             }
@@ -3429,7 +3379,40 @@ impl Component for RenameWindow {
         // never narrower than the column titles (all named right: nothing new to show)
         // (found subtitles have the download icon in front: 20 px)
         // (a status icon after a name: 24 px more)
-        let (mut need_old, need_new) = (need_old.max(16) as f64 * 7.4 + 20.0 + 24.0, need_new.max(12) as f64 * 7.8);
+        let (mut need_old, need_new) = (need_old.max(16) as f64 * 7.4 + 20.0, need_new.max(12) as f64 * 7.8);
+        // After the current names, one column of small parts, each the same width in every row so
+        // that alike things stand under each other: the languages (as many badges as the most
+        // any row has), the site subtitles come from (when any are found), the status (timing,
+        // warnings, a ring).
+        let mut most_badges = 0usize;
+        let mut sources = false;
+        for item in self.plans.iter().flat_map(|p| &p.items) {
+            most_badges = most_badges.max(self.inside_badges(item).0.len());
+            if item.companions.iter().any(|c| episodist::subtitles::subtitle_language(&c.from).is_some()) {
+                most_badges = most_badges.max(1);
+            }
+            for (code, _, _) in SUBTITLE_LANGUAGES {
+                if matches!(self.fetched.get(&(item.src.clone(), *code)), Some(Fetch::Found { .. })) {
+                    most_badges = most_badges.max(1);
+                    sources = true;
+                }
+            }
+        }
+        if let Some(engine) = &self.engine {
+            for a in &self.pending {
+                for (path, _) in engine.groups.get(a.group).map(|g| g.files.as_slice()).unwrap_or_default() {
+                    most_badges = most_badges.max(self.header_badge_languages(path).len());
+                }
+            }
+        }
+        let badge_width = match most_badges {
+            0 => 0.0,
+            n if n > 3 => 3.0 * 15.0 + 2.0 * 4.0 + 4.0 + 20.0,
+            n => n as f64 * 15.0 + (n - 1) as f64 * 4.0,
+        };
+        let source_width = if sources { 16.0 } else { 0.0 };
+        let status_width = 16.0;
+        let details_width = badge_width + source_width + status_width + 2.0 * 6.0;
         // a show's line (its name, its season, ✎ and ⟳) stays within the first column too
         for p in self.plans.iter().filter(|p| p.show.is_some() && !merged_away(p)) {
             let name = p.show.as_ref().map_or(0, |s| s.label().chars().count());
@@ -3457,7 +3440,7 @@ impl Component for RenameWindow {
         // more than half.
         // (the table: the window less its margins, the card's edge, the other columns, the gaps
         // between columns and the scroll bar)
-        let room = (self.width - 24.0 - 2.0 - 12.0 - fold_width - 20.0 - 5.0 * 8.0 - 12.0).max(200.0);
+        let room = (self.width - 24.0 - 2.0 - 12.0 - fold_width - 20.0 - details_width - 5.0 * 8.0 - 12.0).max(200.0);
         let half = room / 2.0;
         let old_width = if need_old <= half && need_new <= half {
             half
@@ -3475,8 +3458,7 @@ impl Component for RenameWindow {
                 GridLength::Pixel(fold_width),
                 GridLength::Pixel(20.0),
                 GridLength::Pixel(old_width),
-                // (the icons stand after the names now: no column of their own)
-                GridLength::Pixel(0.0),
+                GridLength::Pixel(details_width),
                 GridLength::STAR,
                 GridLength::Pixel(0.0),
             ]
@@ -3585,6 +3567,31 @@ impl Component for RenameWindow {
             };
             let tip = notes.iter().map(|(_, t)| wrap(t, 44)).collect::<Vec<_>>().join("\n\n");
             Some(Border::new().vertical_alignment(VerticalAlignment::Center).content(tip_icon(glyph, size, color, tip)).into())
+        };
+        // A row's small parts after its current name (see `details_width`): its languages, the
+        // site, its status icon, each in its place.
+        let details = |r: i32, languages: &[&str], badge_tip: Option<String>, source: Option<View>, icon: Option<View>| -> View {
+            let mut badges: Vec<View> = languages.iter().take(3).map(|l| language_badge(l)).collect();
+            if languages.len() > 3 {
+                badges.push(TextBlock::new().text(format!("+{}", languages.len() - 3)).font_size(11.0).opacity(0.6).vertical_alignment(VerticalAlignment::Center).into());
+            }
+            let badges = StackPanel::new().orientation(Orientation::Horizontal).spacing(4.0).children(badges);
+            let badges: View = match badge_tip {
+                Some(t) if !languages.is_empty() => Border::new().background(Color::transparent()).content(badges).tip(t),
+                _ => badges.into(),
+            };
+            Grid::new()
+                .grid_row(r)
+                .grid_column(3)
+                .columns([GridLength::Pixel(badge_width), GridLength::Pixel(source_width), GridLength::Pixel(status_width)])
+                .column_spacing(6.0)
+                .vertical_alignment(VerticalAlignment::Center)
+                .children((
+                    Border::new().vertical_alignment(VerticalAlignment::Center).content(badges),
+                    Border::new().grid_column(1).vertical_alignment(VerticalAlignment::Center).content(source.unwrap_or_else(|| Border::new().into())),
+                    Border::new().grid_column(2).vertical_alignment(VerticalAlignment::Center).content(icon.unwrap_or_else(|| Border::new().into())),
+                ))
+                .into()
         };
         let line = |r: i32| -> View {
             Border::new()
@@ -3721,14 +3728,8 @@ impl Component for RenameWindow {
                         // its subtitles inside (from the header): they do not wait for the show
                         let (codes, tip) = self.badges_of(self.header_badge_languages(path));
                         let t = TextBlock::new().text(file_name(path)).opacity(0.7).text_trimming(TextTrimming::CharacterEllipsis).vertical_alignment(VerticalAlignment::Center);
-                        cells.push(
-                            with_languages(kind_name(None, t), &codes, tip)
-                                .grid_row(row)
-                                .grid_column(2)
-                                .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
-                                .tip(file_name(path))
-                                .into(),
-                        );
+                        cells.push(kind_name(None, t).grid_row(row).grid_column(2).margin(Thickness::new(indent, 0.0, 0.0, 0.0)).tip(file_name(path)));
+                        cells.push(details(row, &codes, tip, None, None));
                     }
                 }
                 continue;
@@ -4038,13 +4039,8 @@ impl Component for RenameWindow {
                     .opacity(0.7)
                     .text_trimming(TextTrimming::CharacterEllipsis)
                     .vertical_alignment(VerticalAlignment::Center);
-                cells.push(
-                    with_icon(with_languages(kind_name(None, t), &languages, tip), icon)
-                        .grid_row(*row)
-                        .grid_column(2)
-                        .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
-                        .tip(name.clone()),
-                );
+                cells.push(kind_name(None, t).grid_row(*row).grid_column(2).margin(Thickness::new(indent, 0.0, 0.0, 0.0)).tip(name.clone()));
+                cells.push(details(*row, &languages, tip, None, icon));
                 // the new name: the same, light grey
                 cells.push(same(name, *row));
             };
@@ -4108,17 +4104,12 @@ impl Component for RenameWindow {
                         cells.push(match (&why, checkable) {
                             (Some(w), _) => noted(old, row, indent, !checkable, w),
                             // its subtitles inside: badges after the name
-                            (None, true) => {
-                                let (codes, tip) = self.inside_badges(item);
-                                let t = TextBlock::new().text(old.clone()).text_trimming(TextTrimming::CharacterEllipsis).vertical_alignment(VerticalAlignment::Center);
-                                with_icon(with_languages(kind_name(None, t), &codes, tip), icon.take())
-                                    .grid_row(row)
-                                    .grid_column(2)
-                                    .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
-                                    .tip(old.clone())
-                            }
+                            (None, true) => cell(old.clone(), row, 1, false, indent),
                             (None, false) => dim(old, row, indent),
                         });
+                        // its languages (subtitles inside) and its status after it
+                        let (codes, tip) = self.inside_badges(item);
+                        cells.push(details(row, &codes, tip, None, icon.take()));
                         // nothing to put in place of a name that cannot be made
                         if checkable {
                             cells.push(target(&item.src, &new, row));
@@ -4153,13 +4144,9 @@ impl Component for RenameWindow {
                     let icon = mark(notes, matches!(timing, Some(Timing::Checking)));
                     let name = file_name(&sub.from);
                     let t = TextBlock::new().text(name.clone()).text_trimming(TextTrimming::CharacterEllipsis).vertical_alignment(VerticalAlignment::Center);
-                    cells.push(
-                        with_icon(with_language(kind_name(None, t), episodist::subtitles::subtitle_language(&sub.from).as_deref()), icon)
-                            .grid_row(row)
-                            .grid_column(2)
-                            .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
-                            .tip(name),
-                    );
+                    cells.push(kind_name(None, t).grid_row(row).grid_column(2).margin(Thickness::new(indent, 0.0, 0.0, 0.0)).tip(name));
+                    let language = episodist::subtitles::subtitle_language(&sub.from);
+                    cells.push(details(row, &language.as_deref().into_iter().collect::<Vec<_>>(), None, None, icon));
                     cells.push(target(&sub.from, &sub.to, row));
                 }
                 // subtitles looked for on titulky.com: their own rows under the video
@@ -4193,22 +4180,12 @@ impl Component for RenameWindow {
                                     // drawn on a 16 px grid: one to one, so it stays sharp
                                     .width(16.0)
                                     .height(16.0)
-                                    .margin(Thickness::new(6.0, 0.0, 0.0, 0.0))
                                     .vertical_alignment(VerticalAlignment::Center);
-                                // the name shortened (…) when the column is narrow, badge and icon whole
-                                let name = Grid::new()
-                                    .horizontal_alignment(HorizontalAlignment::Left)
-                                    .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
-                                    .children((
-                                        TextBlock::new()
-                                            .text(text.clone())
-                                            .text_trimming(TextTrimming::CharacterEllipsis)
-                                            .vertical_alignment(VerticalAlignment::Center)
-                                            .margin(Thickness::new(0.0, 0.0, 8.0, 0.0)),
-                                        Border::new().grid_column(1).content(language_badge(code)),
-                                        Border::new().grid_column(2).content(source),
-                                    ));
-                                let name = with_icon(name, icon);
+                                // the name (shortened … when the column is narrow); its language, the
+                                // site and its status in the parts' column
+                                let name = TextBlock::new().text(text.clone()).text_trimming(TextTrimming::CharacterEllipsis).vertical_alignment(VerticalAlignment::Center);
+                                let source: View = Border::new().background(Color::transparent()).content(source).tip(tip.clone());
+                                cells.push(details(row, &[code], None, Some(source), icon));
                                 cells.push(
                                     Grid::new()
                                         .columns([GridLength::Pixel(20.0), GridLength::STAR])
