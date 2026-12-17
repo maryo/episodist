@@ -2770,7 +2770,7 @@ impl RenameWindow {
                         .padding(Thickness::uniform(0.0))
                         .content(small("\u{E73E}").foreground(ThemeBrush::AccentText))
                         .on_click(context.callback(|()| Msg::CustomDone))
-                        .tip(tr("Hotovo (Enter); Esc vrátí původní formát", "Done (Enter); Esc goes back to the format before")),
+                        .tip(tr("Hotovo [Enter]; zpět na původní formát [Esc]", "Done [Enter]; back to the format before [Esc]")),
                 )),
             ))
             .into()
