@@ -4710,7 +4710,7 @@ impl Component for RenameWindow {
                         vec![TextBlock::new().text(text).into()],
                         Button::new()
                             // how many, as on the buttons at the bottom ("Přejmenovat (2)")
-                            .content(format!("{} ({others})", tr("Ověřit i ostatní", "Check the others too")))
+                            .content(format!("{} ({others})", tr("Ověřit ostatní", "Check the others")))
                             .on_click(context.callback(|()| Msg::TimingAll))
                             .into(),
                     ));
