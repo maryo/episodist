@@ -978,7 +978,6 @@ enum Msg {
     FetchStop,
     FetchAll,
     // the videos' insides read (subtitles in them): counted again
-    Inspected,
     /// The subtitle tracks read from the videos' headers (to tell whether subtitles are inside)
     HeaderTracks(Slot<Vec<(PathBuf, Vec<episodist::sync::Track>)>>),
     /// The subtitle languages read from the videos' headers (subtitles not looked for)
@@ -1554,20 +1553,23 @@ impl RenameWindow {
                 return;
             }
             self.inspected.extend(unknown.iter().cloned());
+            // their language from a few lines at the start (the whole video only for timing)
             self.inspect_task = Some(context.spawn_background(move |_| {
                 let queue = Mutex::new(unknown.into_iter());
+                let found = Mutex::new(Vec::new());
                 std::thread::scope(|scope| {
-                    for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8) {
+                    for _ in 0..4 {
                         scope.spawn(|| {
                             loop {
                                 let next = queue.lock().unwrap().next();
                                 let Some(video) = next else { return };
-                                let _ = episodist::sync::embedded(&video);
+                                let tracks = episodist::sync::quick_tracks(&video);
+                                found.lock().unwrap().push((video, tracks));
                             }
                         });
                     }
                 });
-                Msg::Inspected
+                Msg::HeaderTracks(Arc::new(Mutex::new(Some(found.into_inner().unwrap()))))
             }));
             return;
         }
@@ -3140,10 +3142,6 @@ impl Component for RenameWindow {
                 if let Some(found) = take(&slot) {
                     self.header_languages.extend(found);
                 }
-            }
-            Msg::Inspected => {
-                self.inspect_task = None;
-                self.start_fetch(context);
             }
             Msg::FetchAll => {
                 self.fetch_all = true;

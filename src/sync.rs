@@ -298,6 +298,40 @@ pub fn header_tracks(video: &Path) -> Vec<Track> {
         .collect()
 }
 
+/// An MKV's subtitle tracks as `header_tracks`, those that say no language told from a few of
+/// their lines at the start (at most 40, at most the first 200 MB read; video and sound are
+/// skipped over): much quicker than reading the whole video.
+pub fn quick_tracks(video: &Path) -> Vec<Track> {
+    use matroska_demuxer::{MatroskaFile, TrackType};
+    let mut tracks = header_tracks(video);
+    if !tracks.iter().any(|t| t.text && !t.forced && t.language.is_none()) {
+        return tracks;
+    }
+    let Ok(file) = std::fs::File::open(video) else { return tracks };
+    let Ok(mkv) = MatroskaFile::open(std::io::BufReader::with_capacity(1 << 16, file)) else { return tracks };
+    // the subtitle tracks in the header's order: their numbers, and whether they are ASS
+    let numbers: Vec<(u64, bool)> = mkv
+        .tracks()
+        .iter()
+        .filter(|t| t.track_type() == TrackType::Subtitle)
+        .map(|t| (t.track_number().get(), t.codec_id().contains("ASS") || t.codec_id().contains("SSA")))
+        .collect();
+    drop(mkv);
+    let unsaid: Vec<u64> =
+        tracks.iter().zip(&numbers).filter(|(t, _)| t.text && !t.forced && t.language.is_none()).map(|(_, (n, _))| *n).collect();
+    let Ok(blocks) = subtitle_blocks_until(video, &unsaid, &unsaid, Some((40, 200 << 20))) else { return tracks };
+    for (t, (number, ass)) in tracks.iter_mut().zip(&numbers) {
+        if unsaid.contains(number) {
+            let lines: Vec<Vec<u8>> = blocks.iter().filter(|b| b.track == *number).map(|b| b.data.clone()).collect();
+            if let Some(l) = language_of(&lines, *ass) {
+                t.language = Some(l);
+                t.guessed = true;
+            }
+        }
+    }
+    tracks
+}
+
 /// The languages an MKV's subtitle tracks say they are in (forced ones and those that say no
 /// language left out), from its header only: quick, the video itself is not read.
 pub fn header_languages(video: &Path) -> Vec<String> {
@@ -542,6 +576,12 @@ struct Block {
 /// first bytes (the track number) are read, the rest is skipped. Reading a whole video through a
 /// demuxer copies every frame and takes ~15 s for 4 GB; this reads a few MB.
 fn subtitle_blocks(path: &Path, tracks: &[u64], keep: &[u64]) -> Result<Vec<Block>> {
+    subtitle_blocks_until(path, tracks, keep, None)
+}
+
+/// As `subtitle_blocks`, stopping early when `enough` is given: once every track in `keep` has
+/// that many lines, or after that many bytes of the file (whichever comes first).
+fn subtitle_blocks_until(path: &Path, tracks: &[u64], keep: &[u64], enough: Option<(usize, u64)>) -> Result<Vec<Block>> {
     use std::io::{BufRead, BufReader, Read};
     const SEGMENT: u32 = 0x1853_8067;
     const CLUSTER: u32 = 0x1F43_B675;
@@ -641,6 +681,11 @@ fn subtitle_blocks(path: &Path, tracks: &[u64], keep: &[u64]) -> Result<Vec<Bloc
         let _ = r.size()?;
         let mut pending: Option<u32> = None;
         loop {
+            if let Some((lines, bytes)) = enough
+                && (r.pos > bytes || keep.iter().all(|k| out.iter().filter(|b: &&Block| b.track == *k && !b.data.is_empty()).count() >= lines))
+            {
+                return Ok(());
+            }
             let id = match pending.take() {
                 Some(id) => id,
                 None => r.id()?,
