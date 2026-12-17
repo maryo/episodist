@@ -4705,16 +4705,14 @@ impl Component for RenameWindow {
                             .into(),
                     ));
                 } else if others > 0 {
-                    // counted as files: 1 soubor, 2–4 soubory, 5 souborů
-                    let what = match others {
-                        1 => tr("soubor titulků beze změny se nekontroluje", "subtitle file staying as it is is not checked"),
-                        2..=4 => tr("soubory titulků beze změny se nekontrolují", "subtitle files staying as they are are not checked"),
-                        _ => tr("souborů titulků beze změny se nekontroluje", "subtitle files staying as they are are not checked"),
-                    };
+                    let text = format!(
+                        "{} {others}",
+                        tr("Ověřují se jen titulky, které se přejmenují nebo stáhnou. Ostatní:", "Only subtitles being renamed or downloaded are checked. Others:")
+                    );
                     bars.push(bar(
-                        vec![TextBlock::new().text(format!("{others} {what}")).into()],
+                        vec![TextBlock::new().text(text).into()],
                         Button::new()
-                            .content(tr("Zkontrolovat i ostatní", "Check them too"))
+                            .content(tr("Ověřit i ostatní", "Check the others too"))
                             .on_click(context.callback(|()| Msg::TimingAll))
                             .into(),
                     ));

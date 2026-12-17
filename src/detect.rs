@@ -49,6 +49,22 @@ pub fn detect(client: &Client, hint: &ShowHint, siblings: &[Sibling]) -> Result<
         shows = client.search(&alt)?;
     }
     if shows.is_empty() {
+        // "Supacell - Supergen": the name without its last part, then without the one before;
+        // taken only when a show is named exactly so (one: that one, several: the user picks)
+        for short in shorter_names(&hint.name) {
+            let exact: Vec<Show> = client.search(&short)?.into_iter().filter(|s| norm(&s.name) == norm(&short)).collect();
+            if exact.is_empty() {
+                continue;
+            }
+            let same_year: Vec<&Show> = exact.iter().filter(|s| hint.year.is_some() && s.year() == hint.year).collect();
+            if let [one] = same_year.as_slice() {
+                return Ok(found((*one).clone(), "exact shorter name and year"));
+            }
+            if let [one] = exact.as_slice() {
+                return Ok(found(one.clone(), "exact shorter name"));
+            }
+            return Ok(Detection::Ambiguous(exact.into_iter().take(MAX_CANDIDATES).collect()));
+        }
         return Ok(Detection::NotFound);
     }
 
@@ -94,6 +110,22 @@ pub fn detect(client: &Client, hint: &ShowHint, siblings: &[Sibling]) -> Result<
     Ok(Detection::Ambiguous(pool))
 }
 
+/// The name cut at its last separator (" - ", "–", "_", ".", "("), then again: at most two.
+fn shorter_names(name: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = name.trim().to_string();
+    for _ in 0..2 {
+        let cut = [" - ", "–", "_", ".", "("].iter().filter_map(|s| rest.rfind(s)).max();
+        let Some(at) = cut else { break };
+        rest = rest[..at].trim_end_matches([' ', '-', '–', '_', '.']).trim().to_string();
+        if rest.is_empty() {
+            break;
+        }
+        out.push(rest.clone());
+    }
+    out
+}
+
 fn alternative_names(name: &str) -> Vec<String> {
     let mut alts = vec![norm(name)];
     if let (Some(open), Some(close)) = (name.find('('), name.rfind(')'))
@@ -132,6 +164,14 @@ pub fn sibling_score(episodes: &[Episode], siblings: &[Sibling]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shorter_names_cut_at_separators() {
+        assert_eq!(shorter_names("Supacell - Supergen"), vec!["Supacell"]);
+        assert_eq!(shorter_names("A.B_C - D"), vec!["A.B_C", "A.B"]);
+        assert_eq!(shorter_names("Show (Extra)"), vec!["Show"]);
+        assert!(shorter_names("Supacell").is_empty());
+    }
     use crate::parse::default_rules;
 
     fn ep(season: u32, number: u32, name: &str) -> Episode {
