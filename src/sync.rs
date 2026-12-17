@@ -276,6 +276,28 @@ fn language_of(lines: &[Vec<u8>], ass: bool) -> Option<String> {
 /// The subtitle tracks of an MKV, and the times of its longest track to compare with (a track of
 /// forced lines only has a few). Text or pictures (PGS), only the times matter. A text track that
 /// does not say its language: told from its text.
+/// An MKV's subtitle tracks as its header says them (their language when they say it; none is
+/// told from the text here): quick, the video itself is not read. Empty for other videos.
+pub fn header_tracks(video: &Path) -> Vec<Track> {
+    use matroska_demuxer::{MatroskaFile, TrackType};
+    let ext = video.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if !matches!(ext.as_str(), "mkv" | "mka" | "webm") {
+        return Vec::new();
+    }
+    let Ok(file) = std::fs::File::open(video) else { return Vec::new() };
+    let Ok(mkv) = MatroskaFile::open(std::io::BufReader::with_capacity(1 << 16, file)) else { return Vec::new() };
+    mkv.tracks()
+        .iter()
+        .filter(|t| t.track_type() == TrackType::Subtitle)
+        .map(|t| Track {
+            language: t.language_bcp47().or(t.language()).and_then(short_language),
+            text: t.codec_id().starts_with("S_TEXT"),
+            forced: t.flag_forced(),
+            guessed: false,
+        })
+        .collect()
+}
+
 /// The languages an MKV's subtitle tracks say they are in (forced ones and those that say no
 /// language left out), from its header only: quick, the video itself is not read.
 pub fn header_languages(video: &Path) -> Vec<String> {

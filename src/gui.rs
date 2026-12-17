@@ -979,6 +979,8 @@ enum Msg {
     FetchAll,
     // the videos' insides read (subtitles in them): counted again
     Inspected,
+    /// The subtitle tracks read from the videos' headers (to tell whether subtitles are inside)
+    HeaderTracks(Slot<Vec<(PathBuf, Vec<episodist::sync::Track>)>>),
     /// The subtitle languages read from the videos' headers (subtitles not looked for)
     Headers(Slot<Vec<(PathBuf, Vec<String>)>>),
     // Settings: a subtitle language on or off; the titulky.com login: name, password, log in,
@@ -1100,6 +1102,8 @@ struct RenameWindow {
     inspect_task: Option<ComponentTask>,
     /// Videos read for that (one that cannot be read has none inside: not read again)
     inspected: std::collections::HashSet<PathBuf>,
+    /// The subtitle tracks the videos' headers say they have
+    header_tracks: HashMap<PathBuf, Vec<episodist::sync::Track>>,
     /// With subtitles not looked for: the languages the videos' headers say their subtitles are in
     header_languages: HashMap<PathBuf, Vec<String>>,
     header_task: Option<ComponentTask>,
@@ -1467,6 +1471,7 @@ impl RenameWindow {
             self.subtitle_languages().iter().filter_map(|l| SUBTITLE_LANGUAGES.iter().map(|(c, _, _)| *c).find(|c| c == l)).collect();
         let mut wanted = Vec::new();
         let mut unknown: Vec<PathBuf> = Vec::new();
+        let mut headers: Vec<PathBuf> = Vec::new();
         let mut inside = Vec::new();
         for plan in &self.plans {
             let Some(imdb) = plan.show.as_ref().and_then(|s| s.externals.imdb.clone()) else { continue };
@@ -1480,17 +1485,29 @@ impl RenameWindow {
                     if self.fetched.contains_key(&key) || episodist::subtitles::has_subtitles(&item.src, language) {
                         continue;
                     }
-                    // inside the video? (read before: known; else read in the background first)
-                    match episodist::sync::embedded_known(&item.src) {
-                        Some(e) if episodist::subtitles::inside_has(&e, language, self.config.subtitles.inside) => {
+                    // inside the video? Its header says it (quick, read first in the background);
+                    // a track that says no language is told only by its text: then the whole video
+                    // is read (slow, once; remembered)
+                    let full = episodist::sync::embedded_known(&item.src);
+                    let tracks = full.as_ref().map(|e| e.tracks.clone()).or_else(|| self.header_tracks.get(&item.src).cloned());
+                    match tracks {
+                        Some(tracks) if episodist::subtitles::inside_has(&episodist::sync::Embedded { reference: None, tracks: tracks.clone() }, language, self.config.subtitles.inside) => {
                             // kept, so the window knows without reading again
                             inside.push(key);
                             continue;
                         }
-                        Some(_) => {}
-                        None if self.inspected.contains(&item.src) => {}
-                        None => {
+                        Some(tracks)
+                            if full.is_none()
+                                && self.config.subtitles.inside != episodist::config::Inside::Never
+                                && !self.inspected.contains(&item.src)
+                                && tracks.iter().any(|t| t.text && !t.forced && t.language.is_none()) =>
+                        {
                             unknown.push(item.src.clone());
+                            continue;
+                        }
+                        Some(_) => {}
+                        None => {
+                            headers.push(item.src.clone());
                             continue;
                         }
                     }
@@ -1502,7 +1519,33 @@ impl RenameWindow {
         for key in inside {
             self.fetched.insert(key, Fetch::Inside);
         }
-        // videos not read yet: read (what subtitles they have inside), then counted again; nothing
+        // videos whose header is not read yet: read (quick), then counted again
+        headers.sort();
+        headers.dedup();
+        if !headers.is_empty() {
+            if self.inspect_task.is_some() {
+                return;
+            }
+            self.inspect_task = Some(context.spawn_background(move |_| {
+                let queue = Mutex::new(headers.into_iter());
+                let found = Mutex::new(Vec::new());
+                std::thread::scope(|scope| {
+                    for _ in 0..4 {
+                        scope.spawn(|| {
+                            loop {
+                                let next = queue.lock().unwrap().next();
+                                let Some(video) = next else { return };
+                                let tracks = episodist::sync::header_tracks(&video);
+                                found.lock().unwrap().push((video, tracks));
+                            }
+                        });
+                    }
+                });
+                Msg::HeaderTracks(Arc::new(Mutex::new(Some(found.into_inner().unwrap()))))
+            }));
+            return;
+        }
+        // videos with a track that says no language: read whole, then counted again; nothing
         // is looked for before all are known (else a big library would start on its first few)
         unknown.sort();
         unknown.dedup();
@@ -2542,6 +2585,7 @@ impl Component for RenameWindow {
             fetch_others: 0,
             inspected: Default::default(),
             header_languages: HashMap::new(),
+            header_tracks: HashMap::new(),
             header_task: None,
             moved_to: HashMap::new(),
             inspect_task: None,
@@ -3083,6 +3127,13 @@ impl Component for RenameWindow {
             Msg::FetchStop => {
                 self.fetch_stop.store(true, std::sync::atomic::Ordering::Relaxed);
                 self.fetch_all = false;
+            }
+            Msg::HeaderTracks(slot) => {
+                self.inspect_task = None;
+                if let Some(found) = take(&slot) {
+                    self.header_tracks.extend(found);
+                }
+                self.start_fetch(context);
             }
             Msg::Headers(slot) => {
                 self.header_task = None;
