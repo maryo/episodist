@@ -2246,8 +2246,8 @@ impl RenameWindow {
         match (key, control) {
             (ENTER, true) if !self.loading && !self.moving => self.do_run(true, false, context),
             (S, true) if !self.loading && !self.moving => self.do_run(false, true, context),
-            (O, true) if !self.loading => self.update(Msg::Browse, context),
-            (F5, _) if !self.paths.is_empty() => self.update(Msg::Refresh, context),
+            (O, true) if !self.loading && !self.moving => self.update(Msg::Browse, context),
+            (F5, _) if !self.paths.is_empty() && !self.moving => self.update(Msg::Refresh, context),
             (ENTER, false) if self.custom.is_some() => self.update(Msg::CustomDone, context),
             (ESCAPE, _) if self.custom.is_some() => self.update(Msg::CustomCancel, context),
             (ESCAPE, _) if self.changing.is_some() => self.changing = None,
@@ -3338,7 +3338,7 @@ impl Component for RenameWindow {
             "\u{E838}",
             tr("Přidat složku…", "Add folder…"),
             Some(tr("Přidat složky se seriály (Ctrl+O)", "Add folders with shows (Ctrl+O)")),
-            !self.loading,
+            !self.loading && !self.moving,
             || Msg::Browse,
         ));
         if !self.paths.is_empty() {
@@ -3351,7 +3351,7 @@ impl Component for RenameWindow {
                     "Znovu načíst seriály a díly z TVmaze, jinak se pamatují hodinu až týden (F5)",
                     "Load the shows and episodes from TVmaze again, otherwise kept for an hour to a week (F5)",
                 )),
-                !self.loading && self.engine.is_some(),
+                !self.loading && !self.moving && self.engine.is_some(),
                 || Msg::Refresh,
             ));
             // Empty the window, to start again with other folders.
@@ -3366,6 +3366,7 @@ impl Component for RenameWindow {
                     TextBlock::new().text(""),
                 )))
                 .on_click(context.callback(|()| Msg::SettingsOpen))
+                .is_enabled(!self.moving)
                 .tip(tr("Nastavení", "Settings")),
         );
         // side by side, 8 px apart (only the buttons there are)
