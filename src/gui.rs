@@ -1114,6 +1114,8 @@ struct RenameWindow {
     moved_to: HashMap<PathBuf, PathBuf>,
     /// Renaming / moving (or undoing) in the background
     moving: bool,
+    /// Renaming, moving or undoing in the background (its own: planning must not drop it)
+    move_task: Option<ComponentTask>,
     /// The renaming being undone (its files are shown where they come back)
     undoing: Option<episodist::history::Batch>,
     /// Asking Windows whether the menu entry is there, or adding / taking it out
@@ -1218,6 +1220,10 @@ impl RenameWindow {
 
     /// Finds the episodes in `paths` (grouped by folder and show) and plans them.
     fn load(&mut self, context: &ComponentContext<Self>) {
+        // while files are being moved: read when it is done (it reads the folders anew then)
+        if self.moving {
+            return;
+        }
         self.fresh = true;
         self.error = None;
         // nothing given yet: the window waits for folders
@@ -1247,6 +1253,10 @@ impl RenameWindow {
     }
 
     fn replan(&mut self, context: &ComponentContext<Self>) {
+        // while files are being moved: planned again when it is done (it reads the folders anew)
+        if self.moving {
+            return;
+        }
         let Some(engine) = self.engine.clone() else { return };
         let settings = self.settings();
         self.loading = true;
@@ -1779,7 +1789,8 @@ impl RenameWindow {
         let Some(engine) = self.engine.clone() else { return };
         self.moving = true;
         let owner = own_window().0 as isize;
-        self.task = Some(context.spawn_background(move |_| {
+        // a slot of its own: planning meanwhile must not drop it (its result keeps the undo)
+        self.move_task = Some(context.spawn_background(move |_| {
             let mut out = apply_ops(&ops, &engine.rules, owner);
             // the subtitles' fixed timing (the old files to the Recycle Bin)
             let mut retimed = Vec::new();
@@ -1914,7 +1925,7 @@ impl RenameWindow {
         self.undoing = episodist::history::last(&h);
         let owner = own_window().0 as isize;
         let on_conflict = self.config.naming.on_conflict;
-        self.task = Some(context.spawn_background(move |_| {
+        self.move_task = Some(context.spawn_background(move |_| {
             let result = episodist::history::undo_last(&h, owner, on_conflict).map_err(|e| format!("{e:#}"));
             Msg::Undone(Arc::new(Mutex::new(Some(result))))
         }));
@@ -1950,7 +1961,11 @@ impl RenameWindow {
                     self.error = Some(note_text(&problems.join("\n")));
                 }
             }
-            Err(e) => self.error = Some(note_text(&e)),
+            Err(e) => {
+                self.error = Some(note_text(&e));
+                // what was put off meanwhile (settings changed, folders added)
+                self.load(context);
+            }
         }
     }
 
@@ -2595,6 +2610,7 @@ impl Component for RenameWindow {
             moved_to: HashMap::new(),
             inspect_task: None,
             moving: false,
+            move_task: None,
             undoing: None,
             menu_task: None,
             history: episodist::history::default_path(),
@@ -2689,6 +2705,7 @@ impl Component for RenameWindow {
                 }
             }
             Msg::Dropped(_) => {}
+            Msg::Clear if self.moving => {}
             Msg::Clear => {
                 self.fetched.clear();
                 self.paths.clear();
@@ -3036,6 +3053,7 @@ impl Component for RenameWindow {
             Msg::Renamed(slot) => {
                 if let Some((out, retimed, created)) = take(&slot) {
                     self.moving = false;
+                    self.move_task = None;
                     self.after_rename(out, retimed, created, context);
                 }
             }
@@ -3083,6 +3101,7 @@ impl Component for RenameWindow {
             Msg::Undone(slot) => {
                 if let Some(result) = take(&slot) {
                     self.moving = false;
+                    self.move_task = None;
                     self.after_undo(result, context);
                 }
             }
@@ -3336,7 +3355,7 @@ impl Component for RenameWindow {
                 || Msg::Refresh,
             ));
             // Empty the window, to start again with other folders.
-            header_parts.push(tool(5, "\u{E894}", tr("Vyprázdnit", "Empty"), None, !self.loading, || Msg::Clear));
+            header_parts.push(tool(5, "\u{E894}", tr("Vyprázdnit", "Empty"), None, !self.loading && !self.moving, || Msg::Clear));
         }
         // Settings: only an icon (not used often)
         header_parts.push(
