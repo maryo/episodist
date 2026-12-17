@@ -4972,7 +4972,7 @@ impl Component for RenameWindow {
         let subtitles_label = if saves == 0 && fixes > 0 { count(fix_name, fixes) } else { count(save_name, subtitles) };
         let subtitles_width = save_name.chars().count().max(fix_name.chars().count()) as f64 * 7.2 + 64.0;
         let subtitles_tip = if saves > 0 && fixes > 0 {
-            format!("{} ({saves}), {} ({fixes}) · Ctrl+S", tr("Stáhnout", "Download"), tr("srovnat časování", "fix the timing"))
+            format!("{} ({saves}), {} ({fixes})\nCtrl+S", tr("Stáhnout", "Download"), tr("srovnat časování", "fix the timing"))
         } else {
             "Ctrl+S".to_string()
         };
