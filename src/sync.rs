@@ -723,6 +723,14 @@ pub fn known_to_fit(sub: &Path, video: &Path, tolerance: i64) -> bool {
     fits
 }
 
+/// Forgets that the subtitles fit the video (checked again next time: the source of the timing
+/// changed, or a check asked for by hand).
+pub fn forget_fit(sub: &Path, video: &Path, tolerance: i64) {
+    if let Some((_, file)) = check_file(sub, video, tolerance) {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
 /// Keeps that the subtitles fit the video (they are not checked again until one of them changes).
 pub fn remember_fit(sub: &Path, video: &Path, tolerance: i64) {
     let Some((key, file)) = check_file(sub, video, tolerance) else { return };

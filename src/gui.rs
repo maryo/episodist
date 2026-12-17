@@ -1,6 +1,6 @@
 //! Windows GUI (WinUI 3 through windows-reactor): the rename dialog.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -946,6 +946,9 @@ enum Msg {
     /// The timing source chosen: subtitles (next to their videos) no longer the source, those
     /// that are now
     TimingSource(Vec<(PathBuf, PathBuf)>, Vec<(PathBuf, PathBuf)>),
+    /// The timing of these subtitles (next to these videos) asked for by hand: checked now, also
+    /// when checked before
+    CheckTiming(Vec<(PathBuf, PathBuf)>),
     /// A show's ("123") or season's ("123/2") timing source chosen: the ending of its subtitle
     /// files (None: inside the videos); the files marked one by one there lose their marks
     SourceRule(String, Option<String>, Vec<(PathBuf, PathBuf)>),
@@ -1187,6 +1190,9 @@ struct RenameWindow {
     timing_stop: Arc<std::sync::atomic::AtomicBool>,
     /// Also the subtitles that stay as they are (asked for with "Check the others too")
     timing_all: bool,
+    /// Subtitles whose timing was asked for by hand (the right button): checked also with the
+    /// automatic check off
+    timing_asked: HashSet<PathBuf>,
 }
 
 impl RenameWindow {
@@ -1445,7 +1451,7 @@ impl RenameWindow {
     /// Checks the timing of the subtitles next to the videos in the background (each video is read
     /// once, then kept); results come one by one.
     fn start_timing(&mut self, context: &ComponentContext<Self>) {
-        if !self.config.timing.check {
+        if !self.config.timing.check && self.timing_asked.is_empty() {
             self.timing_stop.store(true, std::sync::atomic::Ordering::Relaxed);
             self.timing.clear();
             self.timing_all = false;
@@ -1462,7 +1468,12 @@ impl RenameWindow {
                 if self.timing.contains_key(&c.from) {
                     continue;
                 }
-                if self.timing_all || c.from != c.to {
+                let asked = self.timing_asked.contains(&c.from);
+                // the automatic check off: only those asked for by hand
+                if !self.config.timing.check && !asked {
+                    continue;
+                }
+                if asked || self.timing_all || c.from != c.to {
                     todo.push((c.from.clone(), item.src.clone()));
                 } else if episodist::sync::known_to_fit(&c.from, &item.src, self.config.timing.tolerance_ms) {
                     self.timing.insert(c.from.clone(), Timing::Fine);
@@ -1771,20 +1782,26 @@ impl RenameWindow {
             (true, _) => return None,
             (false, _) => show.to_string(),
         };
-        // the endings of the subtitle files next to the videos; files marked one by one
+        // the endings of the subtitle files next to the videos; files marked one by one; those
+        // whose timing can be checked (something to compare them with, not the source itself)
         let mut endings: Vec<String> = Vec::new();
         let mut marked: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut to_check: Vec<(PathBuf, PathBuf)> = Vec::new();
         for &g in sections {
-            for i in self.plans[g].items.iter().filter(|i| is_video(&i.src)) {
+            let plan = &self.plans[g];
+            for i in plan.items.iter().filter(|i| is_video(&i.src)) {
+                let can = self.has_source(plan, i);
                 for c in &i.companions {
+                    if can && !self.is_source(plan, i, &c.from) {
+                        to_check.push((c.from.clone(), i.src.clone()));
+                    }
                     if let Some(e) = subtitle_suffix(&c.from, &i.src)
                         && !endings.iter().any(|x| x.eq_ignore_ascii_case(&e))
                     {
                         endings.push(e);
                     }
-                    if episodist::sync::is_reference(&c.from, &i.src) {
-                        marked.push((c.from.clone(), i.src.clone()));
-                    }
+                    // all of them: their marks go, and what was found of their timing too
+                    marked.push((c.from.clone(), i.src.clone()));
                 }
             }
         }
@@ -1795,7 +1812,7 @@ impl RenameWindow {
         {
             endings.push(c.clone());
         }
-        if endings.is_empty() {
+        if endings.is_empty() && to_check.is_empty() {
             return None;
         }
         // with a language code first (".cs.srt"), then without (".srt")
@@ -1812,8 +1829,17 @@ impl RenameWindow {
             items.push(MenuItem::item(n + 1, tick(label, on)));
         }
         let title = if season { tr("Zdroj časování série", "Timing source of the season") } else { tr("Zdroj časování", "Timing source") };
-        let menu = vec![MenuItem::submenu("source", title, items)];
+        let mut menu = Vec::new();
+        if !to_check.is_empty() {
+            menu.push(MenuItem::item("check", tr("Ověřit časování", "Check the timing")));
+        }
+        if !endings.is_empty() {
+            menu.push(MenuItem::submenu("source", title, items));
+        }
         Some(Menu::new(menu, context.callback(move |k: Key| {
+            if k == Key::from("check") {
+                return Msg::CheckTiming(to_check.clone());
+            }
             let chosen = (1..=endings.len()).find(|n| k == Key::from(*n)).map(|n| endings[n - 1].clone());
             Msg::SourceRule(key.clone(), chosen, marked.clone())
         })))
@@ -1879,22 +1905,33 @@ impl RenameWindow {
         grid.rows([GridLength::Auto, GridLength::Auto, GridLength::Auto]).children(parts)
     }
 
+    /// Whether `sub`'s timing is checked: all are with the automatic check on, else those asked
+    /// for by hand.
+    fn timing_on(&self, sub: &Path) -> bool {
+        self.config.timing.check || self.timing_asked.contains(sub)
+    }
+
+    /// Whether `item`'s subtitles have something to be compared with: a timing source chosen
+    /// or marked there, or text subtitles of its own (not forced; whole or not is told only when
+    /// read).
+    fn has_source(&self, plan: &GroupPlan, item: &episodist::plan::Item) -> bool {
+        item.companions.iter().any(|c| self.is_source(plan, item, &c.from))
+            || self.header_tracks.get(&item.src).is_some_and(|t| t.iter().any(|t| t.text && !t.forced))
+    }
+
     /// The subtitle's timing is to be fixed (found off, or not sure: shown as a row to check).
     fn retime(&self, c: &episodist::plan::Companion) -> bool {
-        self.config.timing.check && matches!(self.timing.get(&c.from), Some(Timing::Off { .. } | Timing::Unsure { .. }))
+        self.timing_on(&c.from) && matches!(self.timing.get(&c.from), Some(Timing::Off { .. } | Timing::Unsure { .. }))
     }
 
     /// The subtitles to get fixed timing (checked, found off): where they are, the fixed file.
     fn retimes(&self) -> Vec<(PathBuf, Arc<Vec<u8>>)> {
-        if !self.config.timing.check {
-            return Vec::new();
-        }
         self.plans
             .iter()
             .flat_map(|p| &p.items)
             .filter(|i| matches!(i.action, Action::Rename(_) | Action::Unchanged))
             .flat_map(|i| &i.companions)
-            .filter(|c| c.checked && !matches!(c.clash, Clash::Same(_)))
+            .filter(|c| c.checked && !matches!(c.clash, Clash::Same(_)) && self.timing_on(&c.from))
             .filter_map(|c| match self.timing.get(&c.from) {
                 Some(Timing::Off { fixed, .. } | Timing::Unsure { fixed, .. }) => Some((c.from.clone(), fixed.clone())),
                 _ => None,
@@ -2824,6 +2861,7 @@ impl Component for RenameWindow {
             timing_started: None,
             timing_stop: Arc::default(),
             timing_all: false,
+            timing_asked: HashSet::new(),
             config,
         };
         me.last_renamed = me.history.as_deref().and_then(episodist::history::last).map_or(0, |b| b.len());
@@ -3442,6 +3480,15 @@ impl Component for RenameWindow {
                 let _ = self.config.save(&self.config_path);
                 self.update(Msg::TimingSource(marked, Vec::new()), context);
             }
+            Msg::CheckTiming(list) => {
+                let tolerance = self.config.timing.tolerance_ms;
+                for (sub, video) in list {
+                    episodist::sync::forget_fit(&sub, &video, tolerance);
+                    self.timing.remove(&sub);
+                    self.timing_asked.insert(sub);
+                }
+                self.start_timing(context);
+            }
             Msg::TimingSource(off, on) => {
                 for (sub, video) in &off {
                     episodist::sync::set_reference(sub, video, false);
@@ -3449,7 +3496,15 @@ impl Component for RenameWindow {
                 for (sub, video) in &on {
                     episodist::sync::set_reference(sub, video, true);
                 }
-                // checked again, against the new reference (also subtitles not being changed)
+                // checked again, against the new reference (also subtitles not being changed); what
+                // was kept as fitting the old one is forgotten
+                let videos: HashSet<&PathBuf> = off.iter().chain(&on).map(|(_, v)| v).collect();
+                let tolerance = self.config.timing.tolerance_ms;
+                for i in self.plans.iter().flat_map(|p| &p.items).filter(|i| videos.contains(&i.src)) {
+                    for c in &i.companions {
+                        episodist::sync::forget_fit(&c.from, &i.src, tolerance);
+                    }
+                }
                 self.references.lock().unwrap().clear();
                 self.timing.clear();
                 self.timing_all = true;
@@ -3849,7 +3904,7 @@ impl Component for RenameWindow {
         };
         // The right button's menu of subtitles next to a video: the source of its timing (one per
         // video: the others no longer), or not any more.
-        let reference_menu = |sub: &Path, video: &Path, is_reference: bool| -> Menu {
+        let reference_menu = |sub: &Path, video: &Path, is_reference: bool, can_check: bool| -> Menu {
             let label = if is_reference {
                 tr("Nepoužívat jako zdroj časování", "Do not use as the timing source")
             } else {
@@ -3863,8 +3918,20 @@ impl Component for RenameWindow {
                 .flat_map(|i| i.companions.iter().map(|c| (c.from.clone(), i.src.clone())))
                 .collect();
             let one = vec![(sub.to_path_buf(), video.to_path_buf())];
-            Menu::new([MenuItem::item("one", label)], context.callback(move |_: Key| {
-                if is_reference { Msg::TimingSource(one.clone(), Vec::new()) } else { Msg::TimingSource(others.clone(), one.clone()) }
+            let mut items = Vec::new();
+            // (the source itself: nothing to check)
+            if can_check && !is_reference {
+                items.push(MenuItem::item("check", tr("Ověřit časování", "Check the timing")));
+            }
+            items.push(MenuItem::item("one", label));
+            Menu::new(items, context.callback(move |k: Key| {
+                if k == Key::from("check") {
+                    Msg::CheckTiming(one.clone())
+                } else if is_reference {
+                    Msg::TimingSource(one.clone(), Vec::new())
+                } else {
+                    Msg::TimingSource(others.clone(), one.clone())
+                }
             }))
         };
         // A row's small parts after its current name (see `details_width`): its languages, the
@@ -4432,12 +4499,13 @@ impl Component for RenameWindow {
                     }
                 }
                 for (c, sub) in item.companions.iter().enumerate() {
-                    let timing = if self.config.timing.check { self.timing.get(&sub.from) } else { None };
+                    let timing = if self.timing_on(&sub.from) { self.timing.get(&sub.from) } else { None };
                     let retime = matches!(timing, Some(Timing::Off { .. } | Timing::Unsure { .. }));
                     // the timing reference: a pin instead of the tick; the right button marks it
                     // (marked one by one, or ending as chosen for the show or season)
                     let is_reference = self.is_source(plan, item, &sub.from);
-                    let menu = reference_menu(&sub.from, &item.src, episodist::sync::is_reference(&sub.from, &item.src));
+                    let can_check = !is_reference && self.has_source(plan, item);
+                    let menu = reference_menu(&sub.from, &item.src, episodist::sync::is_reference(&sub.from, &item.src), can_check);
                     if sub.from == sub.to && !retime {
                         let language = episodist::subtitles::subtitle_language(&sub.from);
                         let icon = if is_reference { Some(pin()) } else { mark(timing_note(timing).into_iter().collect(), matches!(timing, Some(Timing::Checking))) };
@@ -4649,16 +4717,17 @@ impl Component for RenameWindow {
             }
             // the subtitles' timing: how far the check is (with the time left), or that the
             // subtitles staying as they are were left out (they can be checked too)
-            if self.config.timing.check {
+            if self.config.timing.check || !self.timing_asked.is_empty() {
                 let checking = self.timing.values().filter(|t| matches!(t, Timing::Checking)).count();
-                let others = self
+                // (left out: only with the automatic check on)
+                let others = if !self.config.timing.check { 0 } else { self
                     .plans
                     .iter()
                     .flat_map(|p| &p.items)
                     .filter(|i| matches!(i.action, Action::Rename(_) | Action::Unchanged) && is_video(&i.src))
                     .flat_map(|i| &i.companions)
                     .filter(|c| !self.timing.contains_key(&c.from))
-                    .count();
+                    .count() };
                 let bar = |content: Vec<View>, button: View| -> View {
                     Border::new()
                         .background(Color::argb(0x26, 0x00, 0x78, 0xD4))
