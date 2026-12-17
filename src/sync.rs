@@ -298,10 +298,13 @@ pub fn header_tracks(video: &Path) -> Vec<Track> {
         .collect()
 }
 
+/// Per track: the times (ms) of its lines and their durations when known.
+pub type CueTimes = std::collections::HashMap<u64, Vec<(i64, Option<i64>)>>;
+
 /// An MKV's index (Cues): for each track it lists, the times (ms) of its blocks it points at
 /// and their durations when it says them (MKVToolNix lists every subtitle line, with its
 /// duration). Read from the index alone: a few hundred kB at the file's end. None: no index.
-pub fn cue_times(video: &Path) -> Option<std::collections::HashMap<u64, Vec<(i64, Option<i64>)>>> {
+pub fn cue_times(video: &Path) -> Option<CueTimes> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::io::BufReader::with_capacity(1 << 16, std::fs::File::open(video).ok()?);
     // an element id (marker kept) or size (marker dropped; None: unknown)
