@@ -298,6 +298,144 @@ pub fn header_tracks(video: &Path) -> Vec<Track> {
         .collect()
 }
 
+/// An MKV's index (Cues): for each track it lists, the times (ms) of its blocks it points at
+/// and their durations when it says them (MKVToolNix lists every subtitle line, with its
+/// duration). Read from the index alone: a few hundred kB at the file's end. None: no index.
+pub fn cue_times(video: &Path) -> Option<std::collections::HashMap<u64, Vec<(i64, Option<i64>)>>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::io::BufReader::with_capacity(1 << 16, std::fs::File::open(video).ok()?);
+    // an element id (marker kept) or size (marker dropped; None: unknown)
+    fn vint(f: &mut impl Read, keep: bool) -> Option<(u64, usize)> {
+        let mut b = [0u8];
+        f.read_exact(&mut b).ok()?;
+        let len = b[0].leading_zeros() as usize + 1;
+        if len > 8 {
+            return None;
+        }
+        let mut v = if keep { u64::from(b[0]) } else { u64::from(b[0]) & (0xFF >> len) };
+        for _ in 1..len {
+            f.read_exact(&mut b).ok()?;
+            v = (v << 8) | u64::from(b[0]);
+        }
+        Some((v, len))
+    }
+    fn uint(f: &mut impl Read, n: u64) -> Option<u64> {
+        let mut v = 0u64;
+        let mut b = [0u8];
+        for _ in 0..n {
+            f.read_exact(&mut b).ok()?;
+            v = (v << 8) | u64::from(b[0]);
+        }
+        Some(v)
+    }
+    // EBML header, the segment, its seek head (where the index and the info are)
+    let (_, _) = vint(&mut f, true)?;
+    let (n, _) = vint(&mut f, false)?;
+    f.seek_relative(n as i64).ok()?;
+    if vint(&mut f, true)?.0 != 0x1853_8067 {
+        return None;
+    }
+    vint(&mut f, false)?;
+    let segment = f.stream_position().ok()?;
+    let (mut cues, mut info) = (None, None);
+    // the first elements of the segment: the seek head among them
+    for _ in 0..8 {
+        let (id, _) = vint(&mut f, true)?;
+        let (size, _) = vint(&mut f, false)?;
+        if id == 0x114D_9B74 {
+            let end = f.stream_position().ok()? + size;
+            while f.stream_position().ok()? < end {
+                let (sid, _) = vint(&mut f, true)?;
+                let (ssize, _) = vint(&mut f, false)?;
+                if sid != 0x4DBB {
+                    f.seek_relative(ssize as i64).ok()?;
+                    continue;
+                }
+                let send = f.stream_position().ok()? + ssize;
+                let (mut what, mut at) = (0u64, 0u64);
+                while f.stream_position().ok()? < send {
+                    let (eid, _) = vint(&mut f, true)?;
+                    let (esize, _) = vint(&mut f, false)?;
+                    match eid {
+                        0x53AB => what = uint(&mut f, esize)?,
+                        0x53AC => at = uint(&mut f, esize)?,
+                        _ => f.seek_relative(esize as i64).ok()?,
+                    }
+                }
+                match what {
+                    0x1C53_BB6B => cues = Some(segment + at),
+                    0x1549_A966 => info = Some(segment + at),
+                    _ => {}
+                }
+            }
+            break;
+        }
+        f.seek_relative(size as i64).ok()?;
+    }
+    // the time scale (ns a tick; 1 ms by default)
+    let mut scale = 1_000_000u64;
+    if let Some(at) = info {
+        f.seek(SeekFrom::Start(at)).ok()?;
+        vint(&mut f, true)?;
+        let (size, _) = vint(&mut f, false)?;
+        let end = at + size + 12;
+        while f.stream_position().ok()? < end {
+            let Some((id, _)) = vint(&mut f, true) else { break };
+            let Some((n, _)) = vint(&mut f, false) else { break };
+            if id == 0x2AD7B1 {
+                scale = uint(&mut f, n)?;
+                break;
+            }
+            f.seek_relative(n as i64).ok()?;
+        }
+    }
+    f.seek(SeekFrom::Start(cues?)).ok()?;
+    if vint(&mut f, true)?.0 != 0x1C53_BB6B {
+        return None;
+    }
+    let (size, _) = vint(&mut f, false)?;
+    let end = f.stream_position().ok()? + size;
+    let ms = |t: u64| (t as f64 * scale as f64 / 1e6) as i64;
+    let mut out: std::collections::HashMap<u64, Vec<(i64, Option<i64>)>> = Default::default();
+    while f.stream_position().ok()? < end {
+        let (id, _) = vint(&mut f, true)?;
+        let (n, _) = vint(&mut f, false)?;
+        if id != 0xBB {
+            f.seek_relative(n as i64).ok()?;
+            continue;
+        }
+        let pend = f.stream_position().ok()? + n;
+        let mut time = 0u64;
+        let mut positions: Vec<(u64, Option<u64>)> = Vec::new();
+        while f.stream_position().ok()? < pend {
+            let (eid, _) = vint(&mut f, true)?;
+            let (en, _) = vint(&mut f, false)?;
+            match eid {
+                0xB3 => time = uint(&mut f, en)?,
+                0xB7 => {
+                    let tend = f.stream_position().ok()? + en;
+                    let (mut track, mut duration) = (0u64, None);
+                    while f.stream_position().ok()? < tend {
+                        let (tid, _) = vint(&mut f, true)?;
+                        let (tn, _) = vint(&mut f, false)?;
+                        match tid {
+                            0xF7 => track = uint(&mut f, tn)?,
+                            0xB2 => duration = Some(uint(&mut f, tn)?),
+                            _ => f.seek_relative(tn as i64).ok()?,
+                        }
+                    }
+                    positions.push((track, duration));
+                }
+                _ => f.seek_relative(en as i64).ok()?,
+            }
+        }
+        for (track, duration) in positions {
+            out.entry(track).or_default().push((ms(time), duration.map(ms)));
+        }
+    }
+    Some(out)
+}
+
 /// An MKV's subtitle tracks as `header_tracks`, those that say no language told from a few of
 /// their lines at the start (at most 40, at most the first 200 MB read; video and sound are
 /// skipped over): much quicker than reading the whole video.
@@ -399,12 +537,34 @@ pub fn embedded_from_mkv(video: &Path) -> Result<Embedded> {
     let keep: Vec<u64> = tracks.iter().filter(|t| t.text && t.language.is_none()).map(|t| t.number).collect();
     let mut frames: std::collections::HashMap<u64, Vec<(i64, Option<i64>, usize)>> = Default::default();
     let mut texts: std::collections::HashMap<u64, Vec<Vec<u8>>> = Default::default();
-    for b in subtitle_blocks(video, &wanted, &keep)? {
-        let start = (b.time as f64 * scale) as i64;
-        let duration = b.duration.map(|d| (d as f64 * scale) as i64);
-        frames.entry(b.track).or_default().push((start, duration, b.size));
-        if !b.data.is_empty() {
-            texts.entry(b.track).or_default().push(b.data);
+    // MKVToolNix lists every subtitle line in the index with its duration: then the times come
+    // from there (the index alone: well under a second, instead of the whole video), and the
+    // text of tracks that do not say their language from their first lines
+    let indexed = cue_times(video).filter(|_| std::env::var_os("EPISODIST_NO_INDEX").is_none()).filter(|cues| {
+        tracks.iter().filter(|t| t.text).all(|t| cues.get(&t.number).is_some_and(|c| !c.is_empty() && c.iter().all(|(_, d)| d.is_some())))
+            && tracks.iter().any(|t| t.text)
+    });
+    if let Some(cues) = indexed {
+        for t in tracks.iter().filter(|t| t.text) {
+            for &(start, duration) in &cues[&t.number] {
+                frames.entry(t.number).or_default().push((start, duration, 0));
+            }
+        }
+        if !keep.is_empty() {
+            for b in subtitle_blocks_until(video, &keep, &keep, Some((40, 200 << 20)))? {
+                if !b.data.is_empty() {
+                    texts.entry(b.track).or_default().push(b.data);
+                }
+            }
+        }
+    } else {
+        for b in subtitle_blocks(video, &wanted, &keep)? {
+            let start = (b.time as f64 * scale) as i64;
+            let duration = b.duration.map(|d| (d as f64 * scale) as i64);
+            frames.entry(b.track).or_default().push((start, duration, b.size));
+            if !b.data.is_empty() {
+                texts.entry(b.track).or_default().push(b.data);
+            }
         }
     }
     let mut best: Option<Reference> = None;
@@ -446,6 +606,13 @@ pub fn reference_from_mkv(video: &Path) -> Result<Option<Reference>> {
 }
 
 impl Reference {
+    /// What it is made of, to compare: its label, how many lines, a checksum of their times.
+    pub fn summary(&self) -> String {
+        let sum: i64 = self.spans.iter().map(|s| s.start().as_i64() * 3 + s.end().as_i64()).fold(0i64, |a, b| a.wrapping_add(b));
+        let first: Vec<String> = self.spans.iter().take(3).map(|s| format!("{}–{}", s.start().as_i64(), s.end().as_i64())).collect();
+        format!("{}: {} lines, first {}, checksum {sum}", self.label, self.spans.len(), first.join(" "))
+    }
+
     /// Another subtitle file to compare with (one known to fit the video).
     pub fn from_subtitles(path: &Path) -> Result<Reference> {
         let subs = Subtitles::read(path)?;

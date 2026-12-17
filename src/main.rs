@@ -128,6 +128,11 @@ enum Command {
         #[command(subcommand)]
         action: TitulkyAction,
     },
+    /// How long reading a video's subtitles takes: its header, a few lines, all of them
+    #[command(hide = true)]
+    Probe {
+        video: PathBuf,
+    },
     /// Check the timing of subtitles against the video's own subtitles (MKV) and fix it
     Sync {
         /// Subtitle files (the video is the one they are named after)
@@ -351,6 +356,31 @@ fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Command::Formats => {
             print_formats(&config);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Probe { video } => {
+            let size = std::fs::metadata(&video).map(|m| m.len()).unwrap_or(0);
+            println!("{} ({:.1} GB)", video.display(), size as f64 / 1e9);
+            let t = std::time::Instant::now();
+            let header = episodist::sync::header_tracks(&video);
+            println!("header:      {:>7.2} s  {} subtitle tracks: {:?}", t.elapsed().as_secs_f64(), header.len(), header.iter().map(|t| t.language.clone().unwrap_or("?".into())).collect::<Vec<_>>());
+            let t = std::time::Instant::now();
+            let quick = episodist::sync::quick_tracks(&video);
+            println!("a few lines: {:>7.2} s  {:?}", t.elapsed().as_secs_f64(), quick.iter().map(|t| t.language.clone().unwrap_or("?".into())).collect::<Vec<_>>());
+            let t = std::time::Instant::now();
+            let cues = episodist::sync::cue_times(&video);
+            match &cues {
+                None => println!("index:       {:>7.2} s  none", t.elapsed().as_secs_f64()),
+                Some(c) => {
+                    let mut tracks: Vec<_> = c.iter().collect();
+                    tracks.sort_by_key(|(k, _)| **k);
+                    let list: Vec<String> = tracks.iter().map(|(k, v)| format!("#{k}: {} ({} with duration)", v.len(), v.iter().filter(|(_, d)| d.is_some()).count())).collect();
+                    println!("index:       {:>7.2} s  {}", t.elapsed().as_secs_f64(), list.join(", "));
+                }
+            }
+            let t = std::time::Instant::now();
+            let full = episodist::sync::embedded_from_mkv(&video)?;
+            println!("all of them: {:>7.2} s  {}", t.elapsed().as_secs_f64(), full.reference.as_ref().map_or("no text subtitles".to_string(), |r| r.summary()));
             Ok(ExitCode::SUCCESS)
         }
         Command::Sync { paths, tolerance, yes, video, reference } => sync(&paths, tolerance, yes, video.as_deref(), reference.as_deref()),
