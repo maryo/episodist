@@ -4962,8 +4962,20 @@ impl Component for RenameWindow {
             .children(left_parts);
         // Two buttons, each doing its own part to the checked rows: the subtitles (found ones
         // saved, timings fixed) and the renaming; either first, or only one of them.
-        let subtitles = self.fetch_writes().len() + self.retimes().len();
+        let (saves, fixes) = (self.fetch_writes().len(), self.retimes().len());
+        let subtitles = saves + fixes;
         let count = |what: &str, n: usize| if n > 0 { format!("{what} ({n})") } else { what.to_string() };
+        // named by what it does: only timings to fix, "Srovnat časování"; else "Uložit titulky"
+        // (both: how many of each in the tooltip). As wide as the longer name, so it does not
+        // change its width with it.
+        let (save_name, fix_name) = (tr("Uložit titulky", "Save subtitles"), tr("Srovnat časování", "Fix the timing"));
+        let subtitles_label = if saves == 0 && fixes > 0 { count(fix_name, fixes) } else { count(save_name, subtitles) };
+        let subtitles_width = save_name.chars().count().max(fix_name.chars().count()) as f64 * 7.2 + 64.0;
+        let subtitles_tip = if saves > 0 && fixes > 0 {
+            format!("{} {saves}, {} {fixes} (Ctrl+S)", tr("stáhnout", "download"), tr("srovnat časování", "fix the timing"))
+        } else {
+            "Ctrl+S".to_string()
+        };
         let footer = Grid::new()
             .grid_row(4)
             .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
@@ -4982,13 +4994,13 @@ impl Component for RenameWindow {
                     .tip("Ctrl+Enter"),
                 Button::new()
                     .grid_column(2)
-                    .min_width(120.0)
+                    .width(subtitles_width)
                     .style(if rename == 0 && subtitles > 0 { ButtonStyle::Accent } else { ButtonStyle::Default })
-                    .content(count(tr("Uložit titulky", "Save subtitles"), subtitles))
+                    .content(subtitles_label)
                     .height(BUTTON_HEIGHT)
                     .is_enabled(!self.loading && !self.moving && subtitles > 0)
                     .on_click(context.callback(|()| Msg::SaveSubtitles))
-                    .tip("Ctrl+S"),
+                    .tip(subtitles_tip),
             ));
 
         let error = InfoBar::new()
