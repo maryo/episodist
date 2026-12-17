@@ -733,6 +733,113 @@ pub fn remember_fit(sub: &Path, video: &Path, tolerance: i64) {
     }
 }
 
+/// A file's content as far as renaming goes: its size and time of change (both kept when it is
+/// renamed or moved, so a mark stays with the file under any name).
+fn content_key(p: &Path) -> Option<String> {
+    let m = std::fs::metadata(p).ok()?;
+    let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    Some(format!("{}|{t}", m.len()))
+}
+
+/// Subtitles known to fit their video, to compare others with (made for exactly this file on
+/// OpenSubtitles, or marked so by hand): per video (size, time) the subtitles' contents (hash).
+static REFERENCES: std::sync::Mutex<Option<std::collections::HashMap<String, Vec<String>>>> = std::sync::Mutex::new(None);
+
+fn references_file() -> Option<std::path::PathBuf> {
+    Some(crate::tvmaze::DiskCache::default_dir()?.join("subtitle-references.json"))
+}
+
+fn with_references<T>(f: impl FnOnce(&mut std::collections::HashMap<String, Vec<String>>) -> T) -> T {
+    let mut guard = REFERENCES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(|| {
+        references_file().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    });
+    f(map)
+}
+
+/// A subtitle file's content: a hash of its bytes (a few kB: quick), the same under any name.
+fn text_key(p: &Path) -> Option<String> {
+    // kept while the file stays as it is (the window asks at every redraw)
+    static KNOWN: std::sync::Mutex<Option<std::collections::HashMap<(std::path::PathBuf, String), String>>> = std::sync::Mutex::new(None);
+    let now = content_key(p)?;
+    let id = (p.to_path_buf(), now);
+    if let Some(k) = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).get(&id) {
+        return Some(k.clone());
+    }
+    let bytes = std::fs::read(p).ok()?;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in &bytes {
+        h = (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3);
+    }
+    let key = format!("{h:016x}|{}", bytes.len());
+    KNOWN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(id, key.clone());
+    Some(key)
+}
+
+/// Whether `sub` is a reference for the timing of `video`'s other subtitles.
+pub fn is_reference(sub: &Path, video: &Path) -> bool {
+    let (Some(s), Some(v)) = (text_key(sub), content_key(video)) else { return false };
+    with_references(|m| m.get(&v).is_some_and(|l| l.contains(&s)))
+}
+
+/// Marks `sub` as a reference for `video` (or takes the mark away).
+pub fn set_reference(sub: &Path, video: &Path, on: bool) {
+    let (Some(s), Some(v)) = (text_key(sub), content_key(video)) else { return };
+    with_references(|m| {
+        let list = m.entry(v.clone()).or_default();
+        list.retain(|x| *x != s);
+        if on {
+            list.push(s);
+        }
+        if list.is_empty() {
+            m.remove(&v);
+        }
+        if let Some(p) = references_file() {
+            if let Some(dir) = p.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(p, serde_json::to_string(m).unwrap_or_default());
+        }
+    });
+}
+
+/// Subtitles next to the video marked as a reference for it (its name's beginning is the
+/// video's), the first one found.
+pub fn reference_beside(video: &Path) -> Option<Reference> {
+    let stem = video.file_stem()?.to_string_lossy().to_lowercase();
+    let dir = video.parent()?;
+    let mut list: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p != video && p.is_file() && p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().starts_with(&stem)))
+        .filter(|p| p.extension().is_some_and(|e| matches!(e.to_string_lossy().to_lowercase().as_str(), "srt" | "ass" | "ssa" | "sub" | "vtt")))
+        .collect();
+    list.sort();
+    list.into_iter().find(|p| is_reference(p, video)).and_then(|p| Reference::from_subtitles(&p).ok())
+}
+
+/// The subtitle file next to `video` ending so (its name the video's, then ".en.srt").
+pub fn source_file(video: &Path, ending: &str) -> Option<std::path::PathBuf> {
+    let stem = video.file_stem()?.to_string_lossy().into_owned();
+    let dir = video.parent()?;
+    let want = format!("{stem}{ending}").to_lowercase();
+    std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase() == want))
+}
+
+/// What to compare `video`'s subtitles with: subtitles marked as its source (by hand, or made
+/// for it), else the subtitle file ending as chosen for its show or season (`ending`), else the
+/// video's own whole subtitles.
+pub fn reference_for(video: &Path, ending: Option<&str>) -> Result<Option<Reference>> {
+    if let Some(r) = reference_beside(video) {
+        return Ok(Some(r));
+    }
+    if let Some(f) = ending.and_then(|e| source_file(video, e)) {
+        return Ok(Reference::from_subtitles(&f).ok());
+    }
+    reference_cached(video)
+}
+
 /// Removes the kept times not used for half a year.
 fn forget_old(dir: &Path) {
     let Some(limit) = std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(183 * 86_400)) else { return };

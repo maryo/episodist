@@ -751,15 +751,12 @@ fn other_episode_titled<'a>(ctx: &FileCtx<'a>, season: u32, number: u32, stem_no
 /// Names for a subtitle, best first: without the language code when asked to, with it (when
 /// that clashes: "cs" and "en" subtitles of one episode, or older subtitles there), then numbered
 /// ("06 - Title.cs.2.srt").
-/// A subtitle file's tags, with its language put in front when its name says none, its text
-/// tells it, and it is renamed anyway (one named right otherwise is left as it is); not when
-/// language codes are to be removed.
-fn with_language(sub: &Path, new_stem: &str, tags: Vec<&str>, ext: &str, lang: SubtitleLanguage) -> Vec<String> {
+/// A subtitle file's tags, with its language put in front when its name says none and its text
+/// tells it (also for one named right otherwise: the code taken out before comes back when it
+/// is no longer to be left out); not when language codes are to be left out.
+fn with_language(sub: &Path, _new_stem: &str, tags: Vec<&str>, _ext: &str, lang: SubtitleLanguage) -> Vec<String> {
     let mut out: Vec<String> = tags.iter().map(|t| t.to_string()).collect();
     if lang == SubtitleLanguage::Remove || tags.iter().any(|t| crate::naming::has_language_code(&format!("x.{t}"))) {
-        return out;
-    }
-    if subtitle_name(new_stem, &tags, ext, lang) == file_name(sub) {
         return out;
     }
     if let Some(l) = crate::subtitles::subtitle_language(sub) {

@@ -265,6 +265,23 @@ const SETTINGS_BUTTON: f64 = 120.0;
 const BUTTON_HEIGHT: f64 = 32.0;
 
 /// An icon with a tooltip: in a see-through box (the icon alone does not catch the mouse).
+/// A view with a right button menu (when there is one).
+fn with_menu(menu: Option<Menu>, view: impl Into<View>) -> View {
+    let view = view.into();
+    match menu {
+        Some(m) => view.menu(m),
+        None => view,
+    }
+}
+
+/// What a subtitle file's name has after its video's name: ".en.srt", ".srt" (None: named
+/// otherwise).
+fn subtitle_suffix(sub: &Path, video: &Path) -> Option<String> {
+    let stem = video.file_stem()?.to_string_lossy().to_lowercase();
+    let name = file_name(sub);
+    name.to_lowercase().starts_with(&stem).then(|| name[stem.len()..].to_string()).filter(|s| s.starts_with('.'))
+}
+
 fn tip_icon(glyph: &str, size: f64, color: Brush, tip: String) -> View {
     Border::new()
         .background(Color::transparent())
@@ -692,7 +709,7 @@ enum Fetch {
     Searching,
     /// Found: what for (release), how it fits (a note, and its importance), the file, the file
     /// with fixed timing (when it needs fixing), its type ("srt")
-    Found { site: &'static str, release: String, level: Level, note: String, bytes: Arc<Vec<u8>>, fixed: Option<Arc<Vec<u8>>>, ext: String },
+    Found { site: &'static str, release: String, level: Level, note: String, bytes: Arc<Vec<u8>>, fixed: Option<Arc<Vec<u8>>>, ext: String, made_for: bool },
     /// None to be had (why)
     Missing(String),
     /// The video has them inside (enough by the settings): nothing to do
@@ -713,6 +730,7 @@ struct Wanted {
 /// Looks for subtitles on the sites set up (titulky.com, OpenSubtitles), one result at a time.
 fn fetch_subtitles(
     wanted: Vec<Wanted>,
+    sources: Sources,
     inside: episodist::config::Inside,
     opensubtitles_key: &str,
     tolerance: i64,
@@ -754,7 +772,7 @@ fn fetch_subtitles(
             tell(w.video.clone(), w.language, Fetch::Missing(why.into()));
             continue;
         }
-        let reference = episodist::sync::reference_cached(&w.video).ok().flatten();
+        let reference = episodist::sync::reference_for(&w.video, sources.get(&w.video).map(String::as_str)).ok().flatten();
         let found = sites.find(&mut memo, &w.video, &w.imdb, w.season, w.episode, w.language, &languages, reference.as_ref(), tolerance, w.kept);
         let fetch = match found.best {
             Some(t) => {
@@ -775,6 +793,8 @@ fn fetch_subtitles(
                     bytes: Arc::new(t.file.bytes),
                     fixed: t.fixed.map(Arc::new),
                     ext,
+                    // uploaded for exactly this file: they fit it (a reference for the others)
+                    made_for: t.entry.hash_match,
                 }
             }
             None => Fetch::Missing(match (found.problem, found.offered) {
@@ -821,6 +841,7 @@ type References = Arc<Mutex<HashMap<(u64, Option<std::time::SystemTime>), Option
 fn check_timing(
     subs: Vec<(PathBuf, PathBuf)>,
     tolerance: i64,
+    sources: &Sources,
     references: &References,
     stop: &std::sync::atomic::AtomicBool,
     tell: &(dyn Fn(PathBuf, Timing) + Sync),
@@ -845,7 +866,7 @@ fn check_timing(
                         if stop.load(std::sync::atomic::Ordering::Relaxed) {
                             return;
                         }
-                        let timing = check_one(&sub, &video, tolerance, references);
+                        let timing = check_one(&sub, &video, tolerance, sources.get(&video).map(String::as_str), references);
                         tell(sub, timing);
                     }
                 }
@@ -855,14 +876,19 @@ fn check_timing(
 }
 
 /// How one subtitle file fits its video.
-fn check_one(sub: &Path, video: &Path, tolerance: i64, references: &References) -> Timing {
-    use episodist::sync::{Fit, Subtitles, align, known_to_fit, reference_cached, remember_fit};
+/// Per video, the ending of the subtitle files its timing comes from (chosen for its show or
+/// season; see `Config::timing.sources`).
+type Sources = HashMap<PathBuf, String>;
+
+fn check_one(sub: &Path, video: &Path, tolerance: i64, ending: Option<&str>, references: &References) -> Timing {
+    use episodist::sync::{Fit, Subtitles, align, is_reference, known_to_fit, reference_for, remember_fit};
     let seconds = |ms: i64| {
         let s = format!("{:+.1} s", ms as f64 / 1000.0);
         if czech() { s.replace('.', ",") } else { s }
     };
-    // found to fit before (and neither file changed): no need to look again
-    if known_to_fit(sub, video, tolerance) {
+    // found to fit before (and neither file changed), or the reference itself: no need to look
+    let is_source = ending.is_some_and(|e| subtitle_suffix(sub, video).is_some_and(|s| s.eq_ignore_ascii_case(e)));
+    if is_source || is_reference(sub, video) || known_to_fit(sub, video, tolerance) {
         return Timing::Fine;
     }
     let key = std::fs::metadata(video).map(|m| (m.len(), m.modified().ok())).unwrap_or((0, None));
@@ -870,13 +896,13 @@ fn check_one(sub: &Path, video: &Path, tolerance: i64, references: &References) 
     let reference = match known {
         Some(r) => r,
         None => {
-            let r = reference_cached(video).ok().flatten();
+            let r = reference_for(video, ending).ok().flatten();
             references.lock().unwrap().insert(key, r.clone());
             r
         }
     };
     let Some(reference) = reference else {
-        return Timing::Missing(tr("Video nemá vlastní titulky, se kterými by šlo časování porovnat.", "The video has no subtitles of its own to compare the timing with.").into());
+        return Timing::Missing(tr("Není s čím časování porovnat: video nemá vlastní celé titulky. Titulky, které sedí, můžeš pravým tlačítkem označit jako vzor.", "Nothing to compare the timing with: the video has no whole subtitles of its own. Subtitles that fit can be marked as the reference with the right button.").into());
     };
     let subs = match Subtitles::read(sub) {
         Ok(s) => s,
@@ -917,6 +943,12 @@ enum Msg {
     Planned(Slot<Result<Planned, String>>),
     Check(usize, usize, bool),
     CheckSubtitle(usize, usize, usize, bool),
+    /// The timing source chosen: subtitles (next to their videos) no longer the source, those
+    /// that are now
+    TimingSource(Vec<(PathBuf, PathBuf)>, Vec<(PathBuf, PathBuf)>),
+    /// A show's ("123") or season's ("123/2") timing source chosen: the ending of its subtitle
+    /// files (None: inside the videos); the files marked one by one there lose their marks
+    SourceRule(String, Option<String>, Vec<(PathBuf, PathBuf)>),
     /// everything (None) or one show's section
     CheckAll(Option<Vec<usize>>, bool),
     Format(Option<usize>),
@@ -1456,12 +1488,13 @@ impl RenameWindow {
         self.timing_stop = Arc::default();
         let stop = self.timing_stop.clone();
         let references = self.references.clone();
+        let sources = self.sources();
         let report = context.completion();
         self.timing_task = Some(context.spawn_background(move |_| {
             let tell = |sub: PathBuf, t: Timing| {
                 let _ = report.clone().complete(Msg::Timed(Arc::new(Mutex::new(Some((sub, t))))));
             };
-            check_timing(todo, tolerance, &references, &stop, &tell);
+            check_timing(todo, tolerance, &sources, &references, &stop, &tell);
             Msg::TimingDone
         }));
     }
@@ -1625,12 +1658,13 @@ impl RenameWindow {
                 None => (season, w.kept.1),
             };
         }
+        let sources = self.sources();
         let report = context.completion();
         self.fetch_task = Some(context.spawn_background(move |_| {
             let tell = |video: PathBuf, language: &'static str, f: Fetch| {
                 let _ = report.clone().complete(Msg::Fetched(Arc::new(Mutex::new(Some((video, language, f))))));
             };
-            fetch_subtitles(wanted, inside, &opensubtitles_key, tolerance, &stop, &tell);
+            fetch_subtitles(wanted, sources, inside, &opensubtitles_key, tolerance, &stop, &tell);
             Msg::FetchDone
         }));
     }
@@ -1664,7 +1698,7 @@ impl RenameWindow {
     }
 
     /// Found subtitles to save (checked): where, and the file (with fixed timing when that is on).
-    fn fetch_writes(&self) -> Vec<(PathBuf, Arc<Vec<u8>>, Option<PathBuf>)> {
+    fn fetch_writes(&self) -> Vec<(PathBuf, Arc<Vec<u8>>, Option<PathBuf>, Option<PathBuf>)> {
         if !self.config.subtitles.download {
             return Vec::new();
         }
@@ -1672,7 +1706,7 @@ impl RenameWindow {
         for item in self.plans.iter().flat_map(|p| &p.items).filter(|i| !copy_done(i)) {
             for (code, _, _) in SUBTITLE_LANGUAGES {
                 let key = (item.src.clone(), *code);
-                if let Some(Fetch::Found { bytes, fixed, ext, level, .. }) = self.fetched.get(&key)
+                if let Some(Fetch::Found { bytes, fixed, ext, level, made_for, .. }) = self.fetched.get(&key)
                     && !self.fetch_unchecked.contains(&key)
                     && let Some(to) = self.fetch_target(item, code, ext)
                 {
@@ -1680,12 +1714,109 @@ impl RenameWindow {
                         Some(f) if self.config.timing.check => (f.clone(), true),
                         _ => (bytes.clone(), *level == Level::Fine),
                     };
-                    // fitting: the video it fits, to remember that
-                    out.push((to, file, fits.then(|| item.src.clone())));
+                    // fitting: the video it fits, to remember that; made for it as they are: a reference
+                    let reference = (*made_for && fixed.is_none()).then(|| item.src.clone());
+                    out.push((to, file, fits.then(|| item.src.clone()), reference));
                 }
             }
         }
         out
+    }
+
+    /// The ending of the subtitle files `item`'s timing comes from, as chosen for its season or
+    /// else its show (None: the subtitles inside the video).
+    fn source_of(&self, plan: &GroupPlan, item: &episodist::plan::Item) -> Option<String> {
+        let show = plan.show.as_ref()?.id;
+        let sources = &self.config.timing.sources;
+        item.episode
+            .as_ref()
+            .and_then(|e| sources.get(&format!("{show}/{}", e.season)))
+            .or_else(|| sources.get(&show.to_string()))
+            .cloned()
+    }
+
+    /// Per video, the ending of the subtitle files its timing comes from (see `source_of`).
+    fn sources(&self) -> Sources {
+        let mut out = Sources::new();
+        for p in &self.plans {
+            for i in &p.items {
+                if let Some(e) = self.source_of(p, i) {
+                    out.insert(i.src.clone(), e);
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether `sub` is where `item`'s timing comes from: marked so, or ending as chosen.
+    fn is_source(&self, plan: &GroupPlan, item: &episodist::plan::Item, sub: &Path) -> bool {
+        episodist::sync::is_reference(sub, &item.src)
+            || self.source_of(plan, item).is_some_and(|e| subtitle_suffix(sub, &item.src).is_some_and(|s| s.eq_ignore_ascii_case(&e)))
+    }
+
+    /// The right button's menu of a show or season: the source of its episodes' timing, the
+    /// subtitles inside the videos or the subtitle files next to them with one ending (".en.srt").
+    /// The one in use ticked. None: no subtitle files there.
+    /// `season`: the menu of one season (else of the whole show). Kept with the show (its TVmaze
+    /// id), so subtitles added later count too.
+    fn source_menu(&self, sections: &[usize], season: bool, context: &ViewContext<Self>) -> Option<Menu> {
+        let first = self.plans.get(*sections.first()?)?;
+        let show = first.show.as_ref()?.id;
+        // the season's, when all its episodes are of one
+        let mut seasons: Vec<u32> = sections.iter().flat_map(|&g| &self.plans[g].items).filter_map(|i| i.episode.as_ref().map(|e| e.season)).collect();
+        seasons.sort_unstable();
+        seasons.dedup();
+        let key = match (season, seasons.as_slice()) {
+            (true, [s]) => format!("{show}/{s}"),
+            (true, _) => return None,
+            (false, _) => show.to_string(),
+        };
+        // the endings of the subtitle files next to the videos; files marked one by one
+        let mut endings: Vec<String> = Vec::new();
+        let mut marked: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for &g in sections {
+            for i in self.plans[g].items.iter().filter(|i| is_video(&i.src)) {
+                for c in &i.companions {
+                    if let Some(e) = subtitle_suffix(&c.from, &i.src)
+                        && !endings.iter().any(|x| x.eq_ignore_ascii_case(&e))
+                    {
+                        endings.push(e);
+                    }
+                    if episodist::sync::is_reference(&c.from, &i.src) {
+                        marked.push((c.from.clone(), i.src.clone()));
+                    }
+                }
+            }
+        }
+        // the one in use (also when no file has it here now)
+        let current = self.config.timing.sources.get(&key).cloned();
+        if let Some(c) = &current
+            && !endings.iter().any(|x| x.eq_ignore_ascii_case(c))
+        {
+            endings.push(c.clone());
+        }
+        if endings.is_empty() {
+            return None;
+        }
+        // with a language code first (".cs.srt"), then without (".srt")
+        endings.sort_by_key(|s| (s.matches('.').count() == 1, s.to_lowercase()));
+        let tick = |label: String, on: bool| if on { format!("✓  {label}") } else { label };
+        let mut items = vec![MenuItem::item(0usize, tick(tr("Titulky ve videu", "Subtitles inside the video").to_string(), current.is_none()))];
+        for (n, e) in endings.iter().enumerate() {
+            let label = if e.matches('.').count() == 1 {
+                format!("{} {e} ({})", tr("Titulky s příponou", "Subtitles ending in"), tr("bez kódu jazyka", "no language code"))
+            } else {
+                format!("{} {e}", tr("Titulky s příponou", "Subtitles ending in"))
+            };
+            let on = current.as_ref().is_some_and(|c| c.eq_ignore_ascii_case(e));
+            items.push(MenuItem::item(n + 1, tick(label, on)));
+        }
+        let title = if season { tr("Zdroj časování série", "Timing source of the season") } else { tr("Zdroj časování", "Timing source") };
+        let menu = vec![MenuItem::submenu("source", title, items)];
+        Some(Menu::new(menu, context.callback(move |k: Key| {
+            let chosen = (1..=endings.len()).find(|n| k == Key::from(*n)).map(|n| endings[n - 1].clone());
+            Msg::SourceRule(key.clone(), chosen, marked.clone())
+        })))
     }
 
     /// The subtitle languages wanted (none chosen yet: the language of Windows).
@@ -1805,7 +1936,7 @@ impl RenameWindow {
             }
             // the downloaded subtitles, next to the videos
             let mut created = Vec::new();
-            for (to, file, fits) in writes {
+            for (to, file, fits, reference) in writes {
                 if let Some(dir) = to.parent() {
                     let _ = std::fs::create_dir_all(dir);
                 }
@@ -1815,6 +1946,9 @@ impl RenameWindow {
                         // checked against the video already: not checked again
                         if let Some(video) = fits {
                             episodist::sync::remember_fit(&to, &video, tolerance);
+                        }
+                        if let Some(video) = reference {
+                            episodist::sync::set_reference(&to, &video, true);
                         }
                         created.push(to);
                     }
@@ -1827,6 +1961,48 @@ impl RenameWindow {
 
     fn after_rename(&mut self, out: Outcome, retimed: Vec<(PathBuf, PathBuf)>, created: Vec<PathBuf>, context: &ComponentContext<Self>) {
         let Outcome { moved: done, trashed, errors, in_bin } = out;
+        // a timing source's files renamed to another ending (".en.srt" to ".srt", the code left
+        // out): the show's or season's choice follows them, when all of them there were renamed
+        // so, alike (one renamed alone: no)
+        let mut seen: Vec<(String, Option<String>)> = Vec::new();
+        for p in &self.plans {
+            let Some(show) = p.show.as_ref().map(|s| s.id) else { continue };
+            for i in &p.items {
+                let Some(ending) = self.source_of(p, i) else { continue };
+                let key = match i.episode.as_ref().map(|e| format!("{show}/{}", e.season)) {
+                    Some(k) if self.config.timing.sources.contains_key(&k) => k,
+                    _ => show.to_string(),
+                };
+                let video_to = done.iter().find(|(f, _)| *f == i.src).map_or(i.src.clone(), |(_, t)| t.clone());
+                for c in i.companions.iter().filter(|c| subtitle_suffix(&c.from, &i.src).is_some_and(|s| s.eq_ignore_ascii_case(&ending))) {
+                    // its ending now (None: as before)
+                    let now = done
+                        .iter()
+                        .find(|(f, _)| *f == c.from)
+                        .and_then(|(_, to)| subtitle_suffix(to, &video_to))
+                        .filter(|n| !n.eq_ignore_ascii_case(&ending));
+                    seen.push((key.clone(), now));
+                }
+            }
+        }
+        let mut follow: Vec<(String, String)> = Vec::new();
+        for (key, _) in &seen {
+            if follow.iter().any(|(k, _)| k == key) {
+                continue;
+            }
+            let mine: Vec<&Option<String>> = seen.iter().filter(|(k, _)| k == key).map(|(_, n)| n).collect();
+            if let Some(Some(first)) = mine.first()
+                && mine.iter().all(|n| n.as_ref().is_some_and(|n| n.eq_ignore_ascii_case(first)))
+            {
+                follow.push((key.clone(), first.clone()));
+            }
+        }
+        if !follow.is_empty() {
+            for (k, e) in follow {
+                self.config.timing.sources.insert(k, e);
+            }
+            let _ = self.config.save(&self.config_path);
+        }
         let done_pairs = done.clone();
         let retimed_pairs = retimed.clone();
         let fixed = retimed.len();
@@ -3253,6 +3429,32 @@ impl Component for RenameWindow {
                     self.settings_tab = i;
                 }
             }
+            Msg::SourceRule(key, ending, marked) => {
+                let sources = &mut self.config.timing.sources;
+                // chosen for the whole show: its seasons' own choices go
+                if !key.contains('/') {
+                    sources.retain(|k, _| k.split('/').next() != Some(key.as_str()));
+                }
+                match ending {
+                    Some(e) => sources.insert(key, e),
+                    None => sources.remove(&key),
+                };
+                let _ = self.config.save(&self.config_path);
+                self.update(Msg::TimingSource(marked, Vec::new()), context);
+            }
+            Msg::TimingSource(off, on) => {
+                for (sub, video) in &off {
+                    episodist::sync::set_reference(sub, video, false);
+                }
+                for (sub, video) in &on {
+                    episodist::sync::set_reference(sub, video, true);
+                }
+                // checked again, against the new reference (also subtitles not being changed)
+                self.references.lock().unwrap().clear();
+                self.timing.clear();
+                self.timing_all = true;
+                self.start_timing(context);
+            }
             Msg::CacheClear => {
                 if let Err(e) = episodist::tvmaze::clear_cache() {
                     self.error = Some(format!("{}: {e}", tr("Mezipaměť nejde vymazat", "Cannot empty the cache")));
@@ -3640,6 +3842,31 @@ impl Component for RenameWindow {
             let tip = notes.iter().map(|(_, t)| wrap(t, 44)).collect::<Vec<_>>().join("\n\n");
             Some(Border::new().vertical_alignment(VerticalAlignment::Center).content(tip_icon(glyph, size, color, tip)).into())
         };
+        // The timing reference's icon: a pin, where the tick would be.
+        let pin = || -> View {
+            let tip = wrap(tr("Zdroj časování: ostatní titulky tohoto dílu se porovnávají s nimi.", "The timing source: this episode's other subtitles are compared with these."), 44);
+            Border::new().vertical_alignment(VerticalAlignment::Center).content(tip_icon("\u{E718}", 14.0, ThemeBrush::AccentText.into(), tip)).into()
+        };
+        // The right button's menu of subtitles next to a video: the source of its timing (one per
+        // video: the others no longer), or not any more.
+        let reference_menu = |sub: &Path, video: &Path, is_reference: bool| -> Menu {
+            let label = if is_reference {
+                tr("Nepoužívat jako zdroj časování", "Do not use as the timing source")
+            } else {
+                tr("Použít jako zdroj časování", "Use as the timing source")
+            };
+            let others: Vec<(PathBuf, PathBuf)> = self
+                .plans
+                .iter()
+                .flat_map(|p| &p.items)
+                .filter(|i| i.src == video)
+                .flat_map(|i| i.companions.iter().map(|c| (c.from.clone(), i.src.clone())))
+                .collect();
+            let one = vec![(sub.to_path_buf(), video.to_path_buf())];
+            Menu::new([MenuItem::item("one", label)], context.callback(move |_: Key| {
+                if is_reference { Msg::TimingSource(one.clone(), Vec::new()) } else { Msg::TimingSource(others.clone(), one.clone()) }
+            }))
+        };
         // A row's small parts after its current name (see `details_width`): its languages, the
         // site, its status icon, each in its place.
         let details = |r: i32, languages: &[&str], badge_tip: Option<String>, source: Option<View>, icon: Option<View>| -> View {
@@ -3892,7 +4119,8 @@ impl Component for RenameWindow {
                                 .into(),
                         );
                     } else {
-                        cells.push(
+                        cells.push(with_menu(
+                            self.source_menu(&seasons, false, context),
                             Border::new()
                                 .grid_row(row)
                                 .grid_column(2)
@@ -3923,9 +4151,8 @@ impl Component for RenameWindow {
                                                 .tip(tr("Jiný seriál…", "Other show…")),
                                             look_again_button(first, 2, !self.loading, context),
                                         )),
-                                )
-                                .into(),
-                        );
+                                ),
+                        ));
                     }
                 }
                 if nested && !self.is_show_open(&key) {
@@ -3994,7 +4221,8 @@ impl Component for RenameWindow {
                 let folder = file_name(&target_dir(plan));
                 let name = plan.show.as_ref().map_or_else(|| plan.hint.name.clone(), |s| s.label());
 
-                cells.push(
+                cells.push(with_menu(
+                    self.source_menu(&[g], false, context),
                     Border::new()
                         .grid_row(row)
                         .grid_column(2)
@@ -4041,22 +4269,21 @@ impl Component for RenameWindow {
                                 .on_click(context.callback(move |()| Msg::OtherOpen(g)))
                                 .tip(tr("Jiný seriál…", "Other show…")),
                             look_again_button(g, 3, !self.loading, context),
-                        )))
-                        .into(),
-                );
+                        ))),
+                ));
                 if nested {
                     // a season under its show: just the folder ("Season 2")
                     cells.pop();
-                    cells.push(
-                        TextBlock::new()
+                    cells.push(with_menu(
+                        self.source_menu(&[g], true, context),
+                        Border::new()
                             .grid_row(row)
                             .grid_column(2)
                             .grid_column_span(3)
-                            .text(folder)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .tip(plan.dir.display().to_string())
-                            .into(),
-                    );
+                            .background(Color::transparent())
+                            .content(TextBlock::new().text(folder).vertical_alignment(VerticalAlignment::Center))
+                            .tip(plan.dir.display().to_string()),
+                    ));
                 } else if self.changing == Some(g) {
                     // "Change…": the box to pick another show in place of the title (and its counts)
                     cells.pop();
@@ -4096,7 +4323,7 @@ impl Component for RenameWindow {
             });
             // the files already named right: in their place among the others, with a tick
             // the files already named right: a tick in front
-            let fine_row = |cells: &mut Vec<View>, row: &mut i32, name: String, languages: Vec<&str>, tip: Option<String>, icon: Option<View>| {
+            let fine_row = |cells: &mut Vec<View>, row: &mut i32, name: String, languages: Vec<&str>, tip: Option<String>, icon: Option<View>, menu: Option<Menu>| {
                 *row += 1;
                 cells.push(line(*row));
                 cells.push(
@@ -4111,7 +4338,11 @@ impl Component for RenameWindow {
                     .opacity(0.7)
                     .text_trimming(TextTrimming::CharacterEllipsis)
                     .vertical_alignment(VerticalAlignment::Center);
-                cells.push(kind_name(None, t).grid_row(*row).grid_column(2).margin(Thickness::new(indent, 0.0, 0.0, 0.0)).tip(name.clone()));
+                let cell = kind_name(None, t).grid_row(*row).grid_column(2).margin(Thickness::new(indent, 0.0, 0.0, 0.0)).tip(name.clone());
+                cells.push(match menu {
+                    Some(m) => cell.menu(m),
+                    None => cell,
+                });
                 cells.push(details(*row, &languages, tip, None, icon));
                 // the new name: the same, light grey
                 cells.push(same(name, *row));
@@ -4131,7 +4362,7 @@ impl Component for RenameWindow {
                     && copy_done(item)
                 {
                     let (codes, tip) = self.inside_badges(item);
-                    fine_row(&mut cells, &mut row, old.clone(), codes, tip, None);
+                    fine_row(&mut cells, &mut row, old.clone(), codes, tip, None, None);
                     cells.pop();
                     let (folder, name) = self.new_label(&item.src, dst);
                     let at = format!("{folder}{name}");
@@ -4197,26 +4428,34 @@ impl Component for RenameWindow {
                             Status::Missing(why) => mark(vec![(Level::Warning, note_text(&why))], false),
                             Status::Done | Status::Open => None,
                         };
-                        fine_row(&mut cells, &mut row, old, codes, tip, icon);
+                        fine_row(&mut cells, &mut row, old, codes, tip, icon, None);
                     }
                 }
                 for (c, sub) in item.companions.iter().enumerate() {
                     let timing = if self.config.timing.check { self.timing.get(&sub.from) } else { None };
                     let retime = matches!(timing, Some(Timing::Off { .. } | Timing::Unsure { .. }));
+                    // the timing reference: a pin instead of the tick; the right button marks it
+                    // (marked one by one, or ending as chosen for the show or season)
+                    let is_reference = self.is_source(plan, item, &sub.from);
+                    let menu = reference_menu(&sub.from, &item.src, episodist::sync::is_reference(&sub.from, &item.src));
                     if sub.from == sub.to && !retime {
                         let language = episodist::subtitles::subtitle_language(&sub.from);
-                        let icon = mark(timing_note(timing).into_iter().collect(), matches!(timing, Some(Timing::Checking)));
-                        fine_row(&mut cells, &mut row, file_name(&sub.from), language.as_deref().into_iter().collect(), None, icon);
+                        let icon = if is_reference { Some(pin()) } else { mark(timing_note(timing).into_iter().collect(), matches!(timing, Some(Timing::Checking))) };
+                        fine_row(&mut cells, &mut row, file_name(&sub.from), language.as_deref().into_iter().collect(), None, icon, Some(menu));
                         continue;
                     }
                     row += 1;
                     cells.push(line(row));
                     cells.push(check(sub.checked, row, indent, Box::new(move |on| Msg::CheckSubtitle(g, i, c, on))));
                     let notes: Vec<(Level, String)> = clash_note(&sub.clash).into_iter().chain(timing_note(timing)).collect();
-                    let icon = mark(notes, matches!(timing, Some(Timing::Checking)));
+                    let icon = if is_reference && notes.iter().all(|(l, _)| *l == Level::Fine) {
+                        Some(pin())
+                    } else {
+                        mark(notes, matches!(timing, Some(Timing::Checking)))
+                    };
                     let name = file_name(&sub.from);
                     let t = TextBlock::new().text(name.clone()).text_trimming(TextTrimming::CharacterEllipsis).vertical_alignment(VerticalAlignment::Center);
-                    cells.push(kind_name(None, t).grid_row(row).grid_column(2).margin(Thickness::new(indent, 0.0, 0.0, 0.0)).tip(name));
+                    cells.push(kind_name(None, t).grid_row(row).grid_column(2).margin(Thickness::new(indent, 0.0, 0.0, 0.0)).tip(name).menu(menu));
                     let language = episodist::subtitles::subtitle_language(&sub.from);
                     cells.push(details(row, &language.as_deref().into_iter().collect::<Vec<_>>(), None, None, icon));
                     cells.push(target(&sub.from, &sub.to, row));

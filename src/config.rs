@@ -122,11 +122,14 @@ pub struct Timing {
     pub check: bool,
     /// A line off by at most this many milliseconds counts as fitting
     pub tolerance_ms: i64,
+    /// Where a show's (TVmaze id "123") or season's ("123/2") timing comes from, instead of the
+    /// subtitles inside the videos: the subtitle files next to them ending so (".en.srt")
+    pub sources: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for Timing {
     fn default() -> Self {
-        Timing { check: false, tolerance_ms: 150 }
+        Timing { check: false, tolerance_ms: 150, sources: Default::default() }
     }
 }
 
