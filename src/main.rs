@@ -380,7 +380,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
             let t = std::time::Instant::now();
             let full = episodist::sync::embedded_from_mkv(&video)?;
-            println!("all of them: {:>7.2} s  {}", t.elapsed().as_secs_f64(), full.reference.as_ref().map_or("no text subtitles".to_string(), |r| r.summary()));
+            println!("all of them: {:>7.2} s  {}", t.elapsed().as_secs_f64(), full.reference.as_ref().map_or("no whole subtitles to compare with".to_string(), |r| r.summary()));
             Ok(ExitCode::SUCCESS)
         }
         Command::Sync { paths, tolerance, yes, video, reference } => sync(&paths, tolerance, yes, video.as_deref(), reference.as_deref()),

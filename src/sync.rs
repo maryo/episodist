@@ -596,6 +596,10 @@ pub fn embedded_from_mkv(video: &Path) -> Result<Embedded> {
             None => (None, false),
         };
         out.push(Track { language, text: t.text, forced: t.forced, guessed });
+        // forced ones (signs, foreign speech only) are no reference for whole subtitles
+        if t.forced || t.label.to_lowercase().contains("forced") {
+            continue;
+        }
         if best.as_ref().is_none_or(|b| spans.len() > b.spans.len()) {
             best = Some(Reference { spans, label: format!("track {} ({})", t.number, t.label) });
         }
@@ -609,6 +613,12 @@ pub fn reference_from_mkv(video: &Path) -> Result<Option<Reference>> {
 }
 
 impl Reference {
+    /// Whether it can tell the timing of `subs`: not when it has far fewer lines (less than 40 %:
+    /// partial subtitles, such as for signs only, which say nothing of the rest).
+    pub fn covers(&self, subs: &Subtitles) -> bool {
+        self.spans.len() * 10 >= subs.cues.len() * 4
+    }
+
     /// What it is made of, to compare: its label, how many lines, a checksum of their times.
     pub fn summary(&self) -> String {
         let sum: i64 = self.spans.iter().map(|s| s.start().as_i64() * 3 + s.end().as_i64()).fold(0i64, |a, b| a.wrapping_add(b));
@@ -667,7 +677,8 @@ pub fn embedded_known(video: &Path) -> Option<Embedded> {
 
 /// The video's kept file: its key (name, size, time; "v2": with the tracks) and where.
 fn embedded_file(video: &Path) -> Option<(String, std::path::PathBuf)> {
-    let key = format!("v2|{}", file_key(video));
+    // (v3: forced tracks are no reference any more)
+    let key = format!("v3|{}", file_key(video));
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in key.bytes() {
         h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);

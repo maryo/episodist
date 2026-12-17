@@ -764,7 +764,7 @@ fn fetch_subtitles(
                 let (level, note) = match &t.fit {
                     Some(Fit::Fine) => (Level::Fine, format!("{from} {}", tr("Časování sedí.", "The timing fits."))),
                     Some(Fit::Off { .. }) => (Level::Retime, format!("{from} {} {} {}", tr("Časování se srovná:", "The timing gets fixed:"), tr("posun", "shift"), seconds(t.shift))),
-                    _ => (Level::Info, format!("{from} {}", tr("Časování nejde ověřit (video nemá vlastní titulky).", "The timing cannot be checked (the video has no subtitles of its own)."))),
+                    _ => (Level::Info, format!("{from} {}", tr("Časování nejde ověřit (video nemá vlastní celé titulky).", "The timing cannot be checked (the video has no whole subtitles of its own)."))),
                 };
                 let ext = t.file.name.rsplit_once('.').map_or("srt", |(_, e)| e).to_lowercase();
                 Fetch::Found {
@@ -882,6 +882,9 @@ fn check_one(sub: &Path, video: &Path, tolerance: i64, references: &References) 
         Ok(s) => s,
         Err(e) => return Timing::Missing(format!("{}: {}", tr("Časování nejde ověřit", "The timing cannot be checked"), note_text(&format!("{e:#}")))),
     };
+    if !reference.covers(&subs) {
+        return Timing::Missing(tr("Titulky ve videu jsou jen částečné (např. jen nápisy), časování s nimi porovnat nejde.", "The video's own subtitles are partial (e.g. signs only): the timing cannot be compared with them.").into());
+    }
     let result = align(&subs, &reference, tolerance);
     match &result.fit {
         Fit::Fine => {

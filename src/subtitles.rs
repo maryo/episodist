@@ -163,19 +163,21 @@ pub fn pick(
         };
         let (fit, overlap, shift, fixed) = match reference {
             Some(r) => match subtitles_of(&file) {
-                Some(subs) => {
+                // (a reference of far fewer lines tells nothing: not checked)
+                Some(subs) if r.covers(&subs) => {
                     let s = align(&subs, r, tolerance);
                     let fixed = matches!(s.fit, Fit::Off { .. }).then(|| s.fixed(&subs));
                     (Some(s.fit.clone()), s.after, s.shift, fixed)
                 }
-                None => (None, 0.0, 0, None),
+                _ => (None, 0.0, 0, None),
             },
             None => (None, 0.0, 0, None),
         };
         let fine = matches!(fit, Some(Fit::Fine));
+        let unchecked = fit.is_none();
         tried.push(Tried { entry: entry.clone(), file, fit, overlap, shift, fixed });
-        // fits as it is: no need to download more
-        if fine || reference.is_none() {
+        // fits as it is, or cannot be checked: no need to download more
+        if fine || unchecked {
             break;
         }
     }
