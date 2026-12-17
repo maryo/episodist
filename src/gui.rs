@@ -3600,7 +3600,7 @@ impl Component for RenameWindow {
             3,
             "\u{E838}",
             tr("Přidat složku…", "Add folder…"),
-            Some(tr("Přidat složky se seriály (Ctrl+O)", "Add folders with shows (Ctrl+O)")),
+            Some(tr("Přidat složky se seriály [Ctrl+O]", "Add folders with shows [Ctrl+O]")),
             !self.loading && !self.moving,
             || Msg::Browse,
         ));
@@ -3611,8 +3611,8 @@ impl Component for RenameWindow {
                 "\u{E72C}",
                 tr("Načíst z TVmaze", "Reload from TVmaze"),
                 Some(tr(
-                    "Znovu načíst seriály a díly z TVmaze, jinak se pamatují hodinu až týden (F5)",
-                    "Load the shows and episodes from TVmaze again, otherwise kept for an hour to a week (F5)",
+                    "Znovu načíst seriály a díly z TVmaze, jinak se pamatují hodinu až týden [F5]",
+                    "Load the shows and episodes from TVmaze again, otherwise kept for an hour to a week [F5]",
                 )),
                 !self.loading && !self.moving && self.engine.is_some(),
                 || Msg::Refresh,
@@ -4972,7 +4972,7 @@ impl Component for RenameWindow {
         let subtitles_label = if saves == 0 && fixes > 0 { count(fix_name, fixes) } else { count(save_name, subtitles) };
         let subtitles_width = save_name.chars().count().max(fix_name.chars().count()) as f64 * 7.2 + 64.0;
         let subtitles_tip = if saves > 0 && fixes > 0 {
-            format!("{} ({saves}), {} ({fixes})\nCtrl+S", tr("Stáhnout", "Download"), tr("srovnat časování", "fix the timing"))
+            format!("{} ({saves}), {} ({fixes}) [Ctrl+S]", tr("Stáhnout", "Download"), tr("srovnat časování", "fix the timing"))
         } else {
             "Ctrl+S".to_string()
         };
