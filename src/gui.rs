@@ -946,9 +946,10 @@ enum Msg {
     /// The timing source chosen: subtitles (next to their videos) no longer the source, those
     /// that are now
     TimingSource(Vec<(PathBuf, PathBuf)>, Vec<(PathBuf, PathBuf)>),
-    /// The timing of these subtitles (next to these videos) asked for by hand: checked now, also
-    /// when checked before
-    CheckTiming(Vec<(PathBuf, PathBuf)>),
+    /// The timing of these subtitles (next to these videos) asked for by hand: checked now;
+    /// `again`: also when checked before (one file asked for), else only those not yet (a show
+    /// or season: changing the timing source has them checked again anyway)
+    CheckTiming(Vec<(PathBuf, PathBuf)>, bool),
     /// A show's ("123") or season's ("123/2") timing source chosen: the ending of its subtitle
     /// files (None: inside the videos); the files marked one by one there lose their marks
     SourceRule(String, Option<String>, Vec<(PathBuf, PathBuf)>),
@@ -1838,7 +1839,7 @@ impl RenameWindow {
         }
         Some(Menu::new(menu, context.callback(move |k: Key| {
             if k == Key::from("check") {
-                return Msg::CheckTiming(to_check.clone());
+                return Msg::CheckTiming(to_check.clone(), false);
             }
             let chosen = (1..=endings.len()).find(|n| k == Key::from(*n)).map(|n| endings[n - 1].clone());
             Msg::SourceRule(key.clone(), chosen, marked.clone())
@@ -3480,11 +3481,16 @@ impl Component for RenameWindow {
                 let _ = self.config.save(&self.config_path);
                 self.update(Msg::TimingSource(marked, Vec::new()), context);
             }
-            Msg::CheckTiming(list) => {
+            Msg::CheckTiming(list, again) => {
                 let tolerance = self.config.timing.tolerance_ms;
                 for (sub, video) in list {
-                    episodist::sync::forget_fit(&sub, &video, tolerance);
-                    self.timing.remove(&sub);
+                    if again {
+                        episodist::sync::forget_fit(&sub, &video, tolerance);
+                        self.timing.remove(&sub);
+                    } else if matches!(self.timing.get(&sub), Some(Timing::Missing(_))) {
+                        // could not be checked: tried again
+                        self.timing.remove(&sub);
+                    }
                     self.timing_asked.insert(sub);
                 }
                 self.start_timing(context);
@@ -3926,7 +3932,7 @@ impl Component for RenameWindow {
             items.push(MenuItem::item("one", label));
             Menu::new(items, context.callback(move |k: Key| {
                 if k == Key::from("check") {
-                    Msg::CheckTiming(one.clone())
+                    Msg::CheckTiming(one.clone(), true)
                 } else if is_reference {
                     Msg::TimingSource(one.clone(), Vec::new())
                 } else {
