@@ -4705,14 +4705,12 @@ impl Component for RenameWindow {
                             .into(),
                     ));
                 } else if others > 0 {
-                    let text = format!(
-                        "{} {others}",
-                        tr("Ověřují se jen titulky, které se přejmenují nebo stáhnou. Ostatní:", "Only subtitles being renamed or downloaded are checked. Others:")
-                    );
+                    let text = tr("Ověřují se jen titulky, které se přejmenují nebo stáhnou.", "Only subtitles being renamed or downloaded are checked.");
                     bars.push(bar(
                         vec![TextBlock::new().text(text).into()],
                         Button::new()
-                            .content(tr("Ověřit i ostatní", "Check the others too"))
+                            // how many, as on the buttons at the bottom ("Přejmenovat (2)")
+                            .content(format!("{} ({others})", tr("Ověřit i ostatní", "Check the others too")))
                             .on_click(context.callback(|()| Msg::TimingAll))
                             .into(),
                     ));
