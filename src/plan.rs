@@ -646,6 +646,36 @@ fn plan_file(src: &Path, kind: MediaKind, ctx: &FileCtx, opts: &Options, taken: 
         _ => dir,
     };
 
+    // Windows: a whole path of at most 259 characters (room kept for subtitles' tags and a
+    // number: ".cs.forced.2.srt"); a too long one gets the episode's title shortened ("…"),
+    // and is skipped when even that is not enough. Names Windows keeps for devices ("CON",
+    // "NUL") get "_".
+    let new_stem = if opts.windows_compatible {
+        const MOST: usize = 259;
+        const ROOM: usize = 20;
+        let length = |stem: &str| to_dir.to_string_lossy().encode_utf16().count() + 1 + stem.encode_utf16().count() + ROOM;
+        let mut stem = new_stem;
+        if length(&stem) > MOST {
+            let over = length(&stem) - MOST;
+            let title: Vec<char> = vars.title.chars().collect();
+            let keep = title.len().saturating_sub(over + 1);
+            let shortened = (keep > 0)
+                .then(|| format!("{}…", title[..keep].iter().collect::<String>().trim_end()))
+                .and_then(|t| render(&opts.template, &Vars { title: &t, ..vars }, true).ok())
+                .filter(|s| length(s) <= MOST);
+            match shortened {
+                Some(s) => stem = s,
+                None => return skip("the path would be too long for Windows (move the library higher up)".into()),
+            }
+        }
+        if crate::naming::is_reserved_name(&stem) {
+            stem.push('_');
+        }
+        stem
+    } else {
+        new_stem
+    };
+
     // The file itself
     let place_as = |src: &Path, candidates: Vec<String>, numbered: &dyn Fn(u32) -> String, taken: &mut HashSet<String>| {
         place(src, to_dir, candidates, numbered, opts.on_conflict, taken)

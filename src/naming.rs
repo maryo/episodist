@@ -284,6 +284,17 @@ pub fn render(template: &str, v: &Vars, windows: bool) -> Result<String, String>
 }
 
 /// Make a string usable as a file name. With `windows`, also on Windows (and therefore everywhere).
+/// A name Windows keeps for devices ("CON", "nul", "COM1"; also with an extension after it):
+/// no file may have it.
+pub fn is_reserved_name(stem: &str) -> bool {
+    let first = stem.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    matches!(first.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || ((first.starts_with("COM") || first.starts_with("LPT"))
+            && first.len() == 4
+            && first.as_bytes()[3].is_ascii_digit()
+            && first.as_bytes()[3] != b'0')
+}
+
 pub fn sanitize(s: &str, windows: bool) -> String {
     let mut o = String::with_capacity(s.len());
     for c in s.chars() {
@@ -708,5 +719,20 @@ mod tests {
         assert_eq!(render("{episode:2} - {title}[ [[{release}]]]", &v, true).unwrap(), "06 - Only Connect [1080p.WEB.H264-CAKES]");
         let v = Vars { release: "", ..v };
         assert_eq!(render("{episode:2} - {title}[ [[{release}]]]", &v, true).unwrap(), "06 - Only Connect");
+    }
+}
+
+#[cfg(test)]
+mod reserved_tests {
+    use super::is_reserved_name;
+
+    #[test]
+    fn device_names() {
+        for n in ["CON", "nul", "Com1", "LPT9", "aux.cs", "CON "] {
+            assert!(is_reserved_name(n), "{n}");
+        }
+        for n in ["01 - CON", "Console", "COM0", "COM10", "Nocturne"] {
+            assert!(!is_reserved_name(n), "{n}");
+        }
     }
 }

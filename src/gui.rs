@@ -477,6 +477,7 @@ fn note_text(text: &str) -> String {
             (r#"^(S\d+E\d+) has no title yet \("(.*)"\)$"#, "$1 zatím nemá název („$2“)"),
             (r"^(S\d+E\d+) is not on TVmaze$", "$1 na TVmaze není"),
             (r"^the template produced an empty name$", "ze šablony vyšel prázdný název"),
+            (r"^the path would be too long for Windows \(move the library higher up\)$", "cesta by byla na Windows příliš dlouhá (přesuň knihovnu výš)"),
             (r"^template: (.*)$", "šablona: $1"),
             (r"^paired with the only episode without subtitles$", "spárováno s jediným dílem bez titulků"),
             (r#"^another file would also be named "(.*)"$"#, "jiný soubor by se jmenoval také „$1“"),
