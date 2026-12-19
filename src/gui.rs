@@ -881,6 +881,8 @@ fn check_timing(
     });
 }
 
+type SavedDuringMove = (Vec<PathBuf>, Vec<(PathBuf, PathBuf)>, Vec<(PathBuf, PathBuf, bool, bool)>, Vec<String>);
+
 /// How one subtitle file fits its video.
 /// Per video, the ending of the subtitle files its timing comes from (chosen for its show or
 /// season; see `Config::timing.sources`).
@@ -995,6 +997,9 @@ enum Msg {
     // renamed and moved (the system shows its dialog when it takes a while): what was done, the
     // subtitles with fixed timing (file, old one in the Recycle Bin) and their problems
     Renamed(Slot<(Outcome, Vec<(PathBuf, PathBuf)>, Vec<PathBuf>)>),
+    /// Subtitles saved while files were being moved: created, timings fixed (where, the old
+    /// file in the bin), marks to give (see `pending_marks`), problems
+    SavedDuringMove(Slot<SavedDuringMove>),
     // check the subtitles' timing (remembered); one result; the tolerance in ms (Settings)
     TimingCheck(bool),
     // the check is over (done or stopped); stop it; check the subtitles that stay as they are too
@@ -1158,6 +1163,15 @@ struct RenameWindow {
     moving: bool,
     /// Renaming, moving or undoing in the background (its own: planning must not drop it)
     move_task: Option<ComponentTask>,
+    /// The files being moved now (to tell what is on its way where)
+    moving_ops: Vec<(PathBuf, PathBuf)>,
+    /// Subtitles saved while files are being moved (their own slot)
+    save_task: Option<ComponentTask>,
+    /// Subtitles being moved whose timing is to be fixed once they are in their place
+    retime_after_move: bool,
+    /// Marks to give subtitles saved during a move once the videos are in place: the
+    /// subtitles, their video there, fitting it, the timing source for it
+    pending_marks: Vec<(PathBuf, PathBuf, bool, bool)>,
     /// The renaming being undone (its files are shown where they come back)
     undoing: Option<episodist::history::Batch>,
     /// Asking Windows whether the menu entry is there, or adding / taking it out
@@ -1718,6 +1732,12 @@ impl RenameWindow {
 
     /// Found subtitles to save (checked): where, and the file (with fixed timing when that is on).
     fn fetch_writes(&self) -> Vec<(PathBuf, Arc<Vec<u8>>, Option<PathBuf>, Option<PathBuf>)> {
+        self.fetch_writes_moving(&HashMap::new())
+    }
+
+    /// As `fetch_writes`; videos being moved (`moving`: where they go) get theirs next to where
+    /// they go, by their new names.
+    fn fetch_writes_moving(&self, moving: &HashMap<PathBuf, PathBuf>) -> Vec<(PathBuf, Arc<Vec<u8>>, Option<PathBuf>, Option<PathBuf>)> {
         if !self.config.subtitles.download {
             return Vec::new();
         }
@@ -1725,17 +1745,19 @@ impl RenameWindow {
         for item in self.plans.iter().flat_map(|p| &p.items).filter(|i| !copy_done(i)) {
             for (code, _, _) in SUBTITLE_LANGUAGES {
                 let key = (item.src.clone(), *code);
+                let going = moving.get(&item.src);
                 if let Some(Fetch::Found { bytes, fixed, ext, level, made_for, .. }) = self.fetched.get(&key)
                     && !self.fetch_unchecked.contains(&key)
-                    && let Some(to) = self.fetch_target(item, code, ext)
+                    && let Some(to) = if going.is_some() { self.fetch_shown(item, code, ext) } else { self.fetch_target(item, code, ext) }
                 {
+                    let video = going.cloned().unwrap_or_else(|| item.src.clone());
                     let (file, fits) = match fixed {
                         Some(f) if self.config.timing.check => (f.clone(), true),
                         _ => (bytes.clone(), *level == Level::Fine),
                     };
                     // fitting: the video it fits, to remember that; made for it as they are: a reference
-                    let reference = (*made_for && fixed.is_none()).then(|| item.src.clone());
-                    out.push((to, file, fits.then(|| item.src.clone()), reference));
+                    let reference = (*made_for && fixed.is_none()).then(|| video.clone());
+                    out.push((to, file, fits.then(|| video.clone()), reference));
                 }
             }
         }
@@ -1954,9 +1976,23 @@ impl RenameWindow {
     /// get their timing fixed, all in their places now.
     fn do_run(&mut self, rename: bool, subtitles: bool, context: &ComponentContext<Self>) {
         if self.moving {
+            // the subtitles need not wait for the files being moved
+            if subtitles && !rename {
+                self.save_during_move(context);
+            }
+            return;
+        }
+        if self.save_task.is_some() {
             return;
         }
         let ops = if rename { operations(&self.plans) } else { Vec::new() };
+        self.moving_ops = ops
+            .iter()
+            .filter_map(|o| match o {
+                episodist::fsops::Op::Move { from, to, .. } => Some((from.clone(), to.clone())),
+                _ => None,
+            })
+            .collect();
         let (retimes, writes) = if subtitles { (self.retimes(), self.fetch_writes()) } else { (Vec::new(), Vec::new()) };
         if ops.is_empty() && retimes.is_empty() && writes.is_empty() {
             return;
@@ -2004,8 +2040,84 @@ impl RenameWindow {
         }));
     }
 
+    /// Saves the found subtitles while files are being moved: next to where their videos go (by
+    /// their new names), at once; timings of subtitles not being moved fixed at once, of those
+    /// being moved once they are in their place (see `retime_after_move`).
+    fn save_during_move(&mut self, context: &ComponentContext<Self>) {
+        if self.save_task.is_some() {
+            return;
+        }
+        let moving: HashMap<PathBuf, PathBuf> = self.moving_ops.iter().cloned().collect();
+        let (later, now): (Vec<_>, Vec<_>) = self.retimes().into_iter().partition(|(at, _)| moving.contains_key(at));
+        if !later.is_empty() {
+            self.retime_after_move = true;
+        }
+        let writes = self.fetch_writes_moving(&moving);
+        if now.is_empty() && writes.is_empty() {
+            return;
+        }
+        // saved: not offered again (as after renaming)
+        let unchecked = self.fetch_unchecked.clone();
+        self.fetched.retain(|k, f| !matches!(f, Fetch::Found { .. }) || unchecked.contains(k));
+        let owner = own_window().0 as isize;
+        self.save_task = Some(context.spawn_background(move |_| {
+            let (mut created, mut retimed, mut marks, mut errors) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for (at, fixed) in now {
+                if !at.exists() {
+                    continue;
+                }
+                match episodist::sync::replace_with(&at, &fixed, owner) {
+                    Ok(bin) => retimed.push((at, bin)),
+                    Err(e) => errors.push(format!("{}: {e}", at.display())),
+                }
+            }
+            for (to, file, fits, reference) in writes {
+                if let Some(dir) = to.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                let to = episodist::fsops::free_name(&to);
+                match std::fs::write(&to, file.as_slice()) {
+                    Ok(()) => {
+                        if let Some(video) = fits.clone().or_else(|| reference.clone()) {
+                            marks.push((to.clone(), video, fits.is_some(), reference.is_some()));
+                        }
+                        created.push(to);
+                    }
+                    Err(e) => errors.push(format!("{}: {e}", to.display())),
+                }
+            }
+            Msg::SavedDuringMove(Arc::new(Mutex::new(Some((created, retimed, marks, errors)))))
+        }));
+    }
+
+    /// Gives saved subtitles their marks (fitting their video, its timing source).
+    fn give_marks(&self, marks: &[(PathBuf, PathBuf, bool, bool)]) {
+        let tolerance = self.config.timing.tolerance_ms;
+        for (sub, video, fits, reference) in marks {
+            if *fits {
+                episodist::sync::remember_fit(sub, video, tolerance);
+            }
+            if *reference {
+                episodist::sync::set_reference(sub, video, true);
+            }
+        }
+    }
+
     fn after_rename(&mut self, out: Outcome, retimed: Vec<(PathBuf, PathBuf)>, created: Vec<PathBuf>, context: &ComponentContext<Self>) {
         let Outcome { moved: done, trashed, errors, in_bin } = out;
+        self.moving_ops.clear();
+        // what was found of subtitles' timing stays with them under their new names
+        for (from, to) in &done {
+            if let Some(t) = self.timing.remove(from) {
+                self.timing.insert(to.clone(), t);
+            }
+            if self.timing_asked.remove(from) {
+                self.timing_asked.insert(to.clone());
+            }
+        }
+        // subtitles saved meanwhile: their videos are in place now
+        let marks = std::mem::take(&mut self.pending_marks);
+        self.give_marks(&marks);
         // a timing source's files renamed to another ending (".en.srt" to ".srt", the code left
         // out): the show's or season's choice follows them, when all of them there were renamed
         // so, alike (one renamed alone: no)
@@ -2139,7 +2251,7 @@ impl RenameWindow {
     /// library may copy across drives: the system's dialog shows then).
     fn do_undo(&mut self, context: &ComponentContext<Self>) {
         let Some(h) = self.history.clone() else { return };
-        if self.moving {
+        if self.moving || self.save_task.is_some() {
             return;
         }
         self.moving = true;
@@ -2466,7 +2578,7 @@ impl RenameWindow {
         const S: u32 = 0x53;
         match (key, control) {
             (ENTER, true) if !self.loading && !self.moving => self.do_run(true, false, context),
-            (S, true) if !self.loading && !self.moving => self.do_run(false, true, context),
+            (S, true) if !self.loading && self.save_task.is_none() => self.do_run(false, true, context),
             (O, true) if !self.loading && !self.moving => self.update(Msg::Browse, context),
             (F5, _) if !self.paths.is_empty() && !self.moving => self.update(Msg::Refresh, context),
             (ENTER, false) if self.custom.is_some() => self.update(Msg::CustomDone, context),
@@ -2832,6 +2944,10 @@ impl Component for RenameWindow {
             inspect_task: None,
             moving: false,
             move_task: None,
+            moving_ops: Vec::new(),
+            save_task: None,
+            retime_after_move: false,
+            pending_marks: Vec::new(),
             undoing: None,
             menu_task: None,
             history: episodist::history::default_path(),
@@ -2881,6 +2997,12 @@ impl Component for RenameWindow {
 
     fn update(&mut self, message: Msg, context: &ComponentContext<Self>) {
         match message {
+            Msg::Planned(slot) if self.retime_after_move && !self.moving => {
+                // the subtitles moved meanwhile are in their place: their timing fixed now
+                self.retime_after_move = false;
+                self.update(Msg::Planned(slot), context);
+                self.do_run(false, true, context);
+            }
             Msg::Planned(slot) => {
                 self.loading = false;
                 match take(&slot) {
@@ -3272,6 +3394,27 @@ impl Component for RenameWindow {
                 }
             }
             Msg::Structure(None) => {}
+            Msg::SavedDuringMove(slot) => {
+                if let Some((created, retimed, marks, errors)) = take(&slot) {
+                    self.save_task = None;
+                    // their videos may still be on the way: marked once they are there
+                    if self.moving {
+                        self.pending_marks.extend(marks);
+                    } else {
+                        self.give_marks(&marks);
+                    }
+                    let saved = created.len() + retimed.len();
+                    if let Some(h) = &self.history
+                        && saved > 0
+                        && episodist::history::record(h, Vec::new(), Vec::new(), retimed, created).is_ok()
+                    {
+                        self.last_renamed = saved;
+                    }
+                    if !errors.is_empty() {
+                        self.error = Some(note_text(&errors.join("\n")));
+                    }
+                }
+            }
             Msg::Renamed(slot) => {
                 if let Some((out, retimed, created)) = take(&slot) {
                     self.moving = false;
@@ -3576,7 +3719,7 @@ impl Component for RenameWindow {
                         FontIcon::new().glyph("\u{E7A7}").font_size(14.0),
                         TextBlock::new().text(tr("Vrátit změny", "Undo changes")),
                     )))
-                    .is_enabled(!self.loading)
+                    .is_enabled(!self.loading && !self.moving && self.save_task.is_none())
                     .on_click(context.callback(|()| Msg::Undo))
                     .tip(format!(
                         "{} ({} {})",
@@ -5005,7 +5148,8 @@ impl Component for RenameWindow {
                     .style(if rename == 0 && subtitles > 0 { ButtonStyle::Accent } else { ButtonStyle::Default })
                     .content(subtitles_label)
                     .height(BUTTON_HEIGHT)
-                    .is_enabled(!self.loading && !self.moving && subtitles > 0)
+                    // also while files are being moved (the subtitles need not wait)
+                    .is_enabled(!self.loading && self.save_task.is_none() && subtitles > 0)
                     .on_click(context.callback(|()| Msg::SaveSubtitles))
                     .tip(subtitles_tip),
             ));
