@@ -1383,8 +1383,9 @@ impl RenameWindow {
                     .filter(|i| matches!(i.action, Action::Rename(_)))
                     .chain(&p.items)
                     .filter_map(|i| i.episode.clone())
-                    // an episode with a title shows the format best
-                    .min_by_key(|e| e.title.is_empty())?;
+                    // an episode with a title shows the format best; of those the first (not the
+                    // one the files happened to come in first: Explorer gives the clicked one first)
+                    .min_by_key(|e| (e.title.is_empty(), e.season, e.episodes.first().copied().unwrap_or(0)))?;
                 let show = p.show.as_ref()?;
                 Some((show.name.clone(), show.year(), ep))
             })
