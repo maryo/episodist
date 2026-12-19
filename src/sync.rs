@@ -473,6 +473,20 @@ pub fn quick_tracks(video: &Path) -> Vec<Track> {
     tracks
 }
 
+/// How long an MKV video is, in minutes, from its header (quick). None: not an MKV, or its
+/// header says no length.
+pub fn video_minutes(video: &Path) -> Option<f64> {
+    use matroska_demuxer::MatroskaFile;
+    let ext = video.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if !matches!(ext.as_str(), "mkv" | "mka" | "webm") {
+        return None;
+    }
+    let file = std::fs::File::open(video).ok()?;
+    let mkv = MatroskaFile::open(std::io::BufReader::with_capacity(1 << 16, file)).ok()?;
+    let ticks = mkv.info().duration()?;
+    Some(ticks * mkv.info().timestamp_scale().get() as f64 / 60e9)
+}
+
 /// The languages an MKV's subtitle tracks say they are in (forced ones and those that say no
 /// language left out), from its header only: quick, the video itself is not read.
 pub fn header_languages(video: &Path) -> Vec<String> {

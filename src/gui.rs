@@ -629,6 +629,8 @@ struct Settings {
     /// The library's folders (files moved there when moving is on)
     library: Option<episodist::plan::Library>,
     on_conflict: OnConflict,
+    /// OpenSubtitles' key as set (see `opensubtitles::app_key`)
+    opensubtitles_key: String,
 }
 
 struct Ambiguous {
@@ -650,6 +652,9 @@ fn plan_all(engine: &Engine, s: &Settings, progress: &dyn Fn(usize, usize, &str)
         found.lock().unwrap().push((dir.to_path_buf(), hint.clone(), candidates.to_vec()));
         None
     };
+    // which show a file is, by its content (OpenSubtitles), when its name leaves several
+    let opensubtitles = episodist::opensubtitles::app_key(&s.opensubtitles_key).map(|k| episodist::opensubtitles::OpenSubtitles::new(&k));
+    let identify = |p: &Path| opensubtitles.as_ref().and_then(|o| o.show_of_file(p).ok().flatten());
     let mut opts = Options {
         rules: &engine.rules,
         keep_names: false,
@@ -666,6 +671,7 @@ fn plan_all(engine: &Engine, s: &Settings, progress: &dyn Fn(usize, usize, &str)
         taken: Default::default(),
         remembered: &remembered,
         choose: &mut choose,
+        identify: &identify,
     };
     let mut plans = Vec::new();
     let total = engine.groups.len();
@@ -1214,6 +1220,7 @@ impl RenameWindow {
                 move_files: self.config.library.move_files,
             }),
             on_conflict: self.config.naming.on_conflict,
+            opensubtitles_key: self.config.subtitles.opensubtitles_key.clone(),
         }
     }
 

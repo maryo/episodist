@@ -367,6 +367,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let t = std::time::Instant::now();
             let quick = episodist::sync::quick_tracks(&video);
             println!("a few lines: {:>7.2} s  {:?}", t.elapsed().as_secs_f64(), quick.iter().map(|t| t.language.clone().unwrap_or("?".into())).collect::<Vec<_>>());
+            println!("length:      {:?} min", episodist::sync::video_minutes(&video));
             let t = std::time::Instant::now();
             let cues = episodist::sync::cue_times(&video);
             match &cues {
@@ -577,6 +578,9 @@ fn rename(req: Request, rules: &Rules, config: &mut Config, config_path: &Path) 
     let mut choose = |dir: &Path, hint: &ShowHint, candidates: &[Show]| {
         if interactive && !dry_run { ask_show(dir, hint, candidates) } else { None }
     };
+    // which show a file is, by its content (OpenSubtitles), when its name leaves several
+    let opensubtitles = episodist::opensubtitles::app_key(&config.subtitles.opensubtitles_key).map(|k| episodist::opensubtitles::OpenSubtitles::new(&k));
+    let identify = |p: &Path| opensubtitles.as_ref().and_then(|o| o.show_of_file(p).ok().flatten());
     let mut opts = Options {
         rules,
         keep_names: false,
@@ -597,6 +601,7 @@ fn rename(req: Request, rules: &Rules, config: &mut Config, config_path: &Path) 
         taken: Default::default(),
         remembered: &remembered,
         choose: &mut choose,
+        identify: &identify,
     };
 
     let mut plans = Vec::new();
@@ -816,6 +821,9 @@ fn download_subtitles(paths: &[PathBuf], dry_run: bool, language: &str, rules: &
     let shows = config.shows.clone();
     let remembered = |name: &str| shows.get(&episodist::naming::norm(name)).map(|s| s.id);
     let mut choose = |_: &Path, _: &ShowHint, _: &[Show]| None;
+    // which show a file is, by its content (OpenSubtitles), when its name leaves several
+    let opensubtitles = episodist::opensubtitles::app_key(&config.subtitles.opensubtitles_key).map(|k| episodist::opensubtitles::OpenSubtitles::new(&k));
+    let identify = |p: &Path| opensubtitles.as_ref().and_then(|o| o.show_of_file(p).ok().flatten());
     let mut opts = Options {
         rules,
         keep_names: false,
@@ -832,6 +840,7 @@ fn download_subtitles(paths: &[PathBuf], dry_run: bool, language: &str, rules: &
         taken: Default::default(),
         remembered: &remembered,
         choose: &mut choose,
+        identify: &identify,
     };
     let mut memo = Memo::default();
     let mut failed = false;

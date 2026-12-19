@@ -175,6 +175,32 @@ impl OpenSubtitles {
         parse_search(&body)
     }
 
+    /// The IMDb id ("tt2384811") of the show a video file belongs to, as known from subtitles
+    /// uploaded for exactly this file (its hash); None: none were. One search (kept a month),
+    /// no download.
+    pub fn show_of_file(&self, video: &Path) -> Result<Option<String>> {
+        let h = hash(video)?;
+        let query = format!("moviehash={h}");
+        let name = format!("file-{:016x}.json", fnv(&query));
+        let body = match self.kept(&name, std::time::Duration::from_secs(30 * 86_400)) {
+            Some(b) => b,
+            None => {
+                self.wait_turn();
+                let r = self.agent.get(&format!("{}?{query}", self.url("subtitles"))).set("Api-Key", &self.key).set("Accept", "application/json").call();
+                let r = match r {
+                    Ok(r) => r,
+                    Err(ureq::Error::Status(code, _)) => bail!("OpenSubtitles: the search answered {code}"),
+                    Err(e) => return Err(anyhow!(e)).context("OpenSubtitles: cannot connect"),
+                };
+                let mut b = Vec::new();
+                r.into_reader().take(20 << 20).read_to_end(&mut b)?;
+                self.keep(&name, &b);
+                b
+            }
+        };
+        Ok(parse_show_of_file(&body))
+    }
+
     /// Downloads subtitles (as SRT). Without logging in the API allows a few a day.
     pub fn download(&self, file_id: u64) -> Result<Vec<u8>> {
         let name = format!("download-{file_id}");
@@ -223,6 +249,26 @@ fn fnv(s: &str) -> u64 {
 
 /// The search's answer: data[].attributes with language, release, files[0].file_id …; machine
 /// or AI translations left out.
+/// The show's IMDb id from a search by hash: of the subtitles made for exactly that file (the
+/// episode's show, else the item itself), when they all say the same.
+fn parse_show_of_file(body: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let mut ids: Vec<u64> = v["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|i| &i["attributes"])
+        .filter(|a| a["moviehash_match"].as_bool() == Some(true))
+        .filter_map(|a| a["feature_details"]["parent_imdb_id"].as_u64().or(a["feature_details"]["imdb_id"].as_u64()))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    match ids.as_slice() {
+        [one] => Some(format!("tt{one:07}")),
+        _ => None,
+    }
+}
+
 fn parse_search(body: &[u8]) -> Result<Vec<Offer>> {
     let v: serde_json::Value = serde_json::from_slice(body).context("OpenSubtitles: cannot read the search answer")?;
     let mut out = Vec::new();

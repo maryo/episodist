@@ -209,6 +209,9 @@ pub struct Options<'a> {
     /// TVmaze id remembered for a show name (config.json)
     pub remembered: &'a dyn Fn(&str) -> Option<u64>,
     pub choose: &'a mut ChooseShow<'a>,
+    /// The IMDb id of the show a video file is, by its content (OpenSubtitles), when the name
+    /// leaves several shows
+    pub identify: &'a dyn Fn(&Path) -> Option<String>,
 }
 
 fn file_name(p: &Path) -> String {
@@ -377,7 +380,10 @@ pub fn plan_group(client: &Client, group: &Group, opts: &mut Options) -> Result<
         })
         .collect();
 
-    let (show, episodes, reason) = match detect(client, &hint, &siblings)? {
+    // the group's own videos (not others in the folder): the first one known says it
+    let videos: Vec<&PathBuf> = group.files.iter().filter(|(_, k)| *k == MediaKind::Video).map(|(p, _)| p).take(3).collect();
+    let identify = || videos.iter().find_map(|v| (opts.identify)(v));
+    let (show, episodes, reason) = match detect(client, &hint, &siblings, &identify)? {
         Detection::Found { show, episodes, reason } => {
             let reason = if opts.show_id.is_none() && hint.tvmaze_id.is_some() && opts.show_name.is_none() {
                 "remembered choice".to_string()

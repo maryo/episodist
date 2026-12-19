@@ -30,7 +30,9 @@ pub enum Detection {
 
 const MAX_CANDIDATES: usize = 5;
 
-pub fn detect(client: &Client, hint: &ShowHint, siblings: &[Sibling]) -> Result<Detection> {
+/// `identify`: the IMDb id of the show the folder's files are, by their content (OpenSubtitles:
+/// subtitles uploaded for exactly such a file); asked only when the name leaves several shows.
+pub fn detect(client: &Client, hint: &ShowHint, siblings: &[Sibling], identify: &dyn Fn() -> Option<String>) -> Result<Detection> {
     if let Some(id) = hint.tvmaze_id {
         return Ok(Detection::Found {
             show: client.show(id)?,
@@ -63,6 +65,9 @@ pub fn detect(client: &Client, hint: &ShowHint, siblings: &[Sibling]) -> Result<
             if let [one] = exact.as_slice() {
                 return Ok(found(one.clone(), "exact shorter name"));
             }
+            if let Some(show) = by_file(&exact, identify) {
+                return Ok(show);
+            }
             return Ok(Detection::Ambiguous(exact.into_iter().take(MAX_CANDIDATES).collect()));
         }
         return Ok(Detection::NotFound);
@@ -83,6 +88,7 @@ pub fn detect(client: &Client, hint: &ShowHint, siblings: &[Sibling]) -> Result<
     }
 
     // Several (or no) exact matches: look at episodes already in the folder.
+    let all = shows.clone();
     let pool: Vec<Show> = if exact.is_empty() { shows } else { exact };
     let pool: Vec<Show> = pool.into_iter().take(MAX_CANDIDATES).collect();
 
@@ -107,7 +113,18 @@ pub fn detect(client: &Client, hint: &ShowHint, siblings: &[Sibling]) -> Result<
         }
     }
 
+    // Still several: the files themselves (only one of those found by the name is taken)
+    if let Some(show) = by_file(&all, identify) {
+        return Ok(show);
+    }
     Ok(Detection::Ambiguous(pool))
+}
+
+/// The one of `shows` the files are by their content (see `detect`).
+fn by_file(shows: &[Show], identify: &dyn Fn() -> Option<String>) -> Option<Detection> {
+    let imdb = identify()?;
+    let show = shows.iter().find(|s| s.externals.imdb.as_deref() == Some(imdb.as_str()))?;
+    Some(found(show.clone(), "subtitles uploaded for exactly these files (OpenSubtitles)"))
 }
 
 /// The name cut at its last separator (" - ", "–", "_", ".", "("), then again: at most two.
