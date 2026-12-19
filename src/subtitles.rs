@@ -186,11 +186,15 @@ pub fn pick(
     {
         return Err(e);
     }
+    // fitting first; of those to fix, the one needing the least: no frame rate change, fewest
+    // parts, smallest shift (the share over the video's subtitles only then: a version shifted
+    // in two parts can cover a little more and yet be the worse one)
+    let overlap = |t: &Tried| (t.overlap * 1000.0) as i64;
     let rank = |t: &Tried| match &t.fit {
-        Some(Fit::Fine) => (2, (t.overlap * 1000.0) as i64),
-        Some(Fit::Off { .. }) => (1, (t.overlap * 1000.0) as i64),
-        Some(Fit::Unsure) => (-1, 0),
-        None => (0, 0),
+        Some(Fit::Fine) => (2, 0, 0, 0, overlap(t)),
+        Some(Fit::Off { shift, parts, speed }) => (1, i64::from(speed.is_none()), -(*parts as i64), -shift.abs(), overlap(t)),
+        Some(Fit::Unsure) => (-1, 0, 0, 0, 0),
+        None => (0, 0, 0, 0, 0),
     };
     tried.sort_by_key(|t| std::cmp::Reverse(rank(t)));
     Ok(tried.into_iter().find(|t| !matches!(t.fit, Some(Fit::Unsure))))
