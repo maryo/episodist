@@ -58,6 +58,28 @@ fn keep_minimum_size() {
         unsafe {
             let _ = SetWindowSubclass(hwnd, Some(proc), 1, 0);
         }
+        set_window_icon(hwnd);
+    }
+}
+
+/// The window's own icons, the program's (its resource 1): Alt+Tab shows the window's, which a
+/// WinUI window doesn't set (the taskbar and Explorer take the program's).
+fn set_window_icon(hwnd: windows::Win32::Foundation::HWND) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, SM_CXICON, SM_CXSMICON, SM_CYICON,
+        SM_CYSMICON, SendMessageW, WM_SETICON,
+    };
+    use windows::core::PCWSTR;
+    unsafe {
+        let Ok(module) = GetModuleHandleW(PCWSTR::null()) else { return };
+        for (which, cx, cy) in [(ICON_BIG, SM_CXICON, SM_CYICON), (ICON_SMALL, SM_CXSMICON, SM_CYSMICON)] {
+            let icon = LoadImageW(Some(module.into()), PCWSTR(1 as *const u16), IMAGE_ICON, GetSystemMetrics(cx), GetSystemMetrics(cy), LR_DEFAULTCOLOR);
+            if let Ok(icon) = icon {
+                SendMessageW(hwnd, WM_SETICON, Some(WPARAM(which as usize)), Some(LPARAM(icon.0 as isize)));
+            }
+        }
     }
 }
 
