@@ -780,14 +780,16 @@ fn queue_file() -> Option<PathBuf> {
     episodist::download::work_dir().map(|w| w.join("queue.json"))
 }
 
-/// Whether this window runs the queue on disk (the first one opened; others leave it).
-fn queue_owner() -> bool {
-    static LOCK: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| {
-        let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(queue_file()?.with_extension("lock")).ok()?;
-        f.try_lock().ok().map(|()| f)
-    })
-    .is_some()
+/// A job's lock (held by the window downloading it): None when another window holds it.
+fn job_lock(job: &Job) -> Option<std::fs::File> {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in job.release.title.bytes().chain(format!("{:?}", job.keys).bytes()) {
+        h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+    }
+    let dir = queue_file()?.parent()?.join("locks");
+    std::fs::create_dir_all(&dir).ok()?;
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(format!("{h:016x}.lock"))).ok()?;
+    f.try_lock().ok().map(|()| f)
 }
 
 /// The downloads not finished (see `Job`).
@@ -1285,6 +1287,10 @@ enum Msg {
     /// How a download goes (its episodes)
     Downloaded(Slot<(Vec<(u64, u32, u32)>, Downloading)>),
     DownloadsDone,
+    /// Episodes another window downloads (taken off this one's list)
+    DownloadsElsewhere(Vec<(u64, u32, u32)>),
+    /// The queue on disk looked at: downloads nobody goes on with are taken up
+    QueueCheck,
     FetchDone,
     CheckFetch(PathBuf, &'static str, bool),
     FetchStop,
@@ -1421,6 +1427,10 @@ struct RenameWindow {
     /// How downloads go (by episode)
     downloads: HashMap<(u64, u32, u32), Downloading>,
     download_task: Option<ComponentTask>,
+    /// Looks at the queue on disk now and then
+    queue_ticker: Option<ComponentTask>,
+    /// Shows' names by id, of the downloads (for their bars)
+    job_shows: HashMap<u64, String>,
     /// Each running or waiting download's control (by episode; one release: the same for its
     /// episodes)
     download_controls: HashMap<(u64, u32, u32), Arc<episodist::download::Control>>,
@@ -2349,10 +2359,12 @@ impl RenameWindow {
                     .collect();
             }
         }
+        for j in &jobs {
+            self.job_shows.insert(j.keys[0].0, j.show.clone());
+        }
         let mut queue = queue_load();
         queue.extend(jobs.iter().cloned());
         queue_save(&queue);
-        let _ = queue_owner();
         self.run_jobs(jobs, context);
     }
 
@@ -2378,6 +2390,16 @@ impl RenameWindow {
             };
             for (job, control) in jobs.into_iter().zip(controls) {
                 let keys = job.keys.clone();
+                // another window downloads it: not here
+                let Some(_lock) = job_lock(&job) else {
+                    let _ = report.clone().complete(Msg::DownloadsElsewhere(keys.clone()));
+                    continue;
+                };
+                // done by another window meanwhile (off the queue): not again
+                if !queue_load().iter().any(|j| j.keys == keys && j.release.title == job.release.title) {
+                    let _ = report.clone().complete(Msg::DownloadsElsewhere(keys.clone()));
+                    continue;
+                }
                 // cancelled before its turn
                 if control.cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     queue_forget(keys[0]);
@@ -3883,6 +3905,8 @@ impl Component for RenameWindow {
             hunt_pick: HashMap::new(),
             downloads: HashMap::new(),
             download_task: None,
+            queue_ticker: None,
+            job_shows: HashMap::new(),
             download_controls: HashMap::new(),
             fetch_stop: Arc::default(),
             fetch_total: 0,
@@ -3944,11 +3968,14 @@ impl Component for RenameWindow {
         // is the context menu entry there? (asked in the background: PowerShell takes a moment)
         me.menu_task = Some(context.spawn_background(|_| Msg::MenuState(crate::install::is_installed())));
         me.load(context);
-        // downloads not finished (the window closed): they go on, in one window only
-        let queue = queue_load();
-        if !queue.is_empty() && queue_owner() {
-            me.run_jobs(queue, context);
-        }
+        // downloads not finished (their window closed): they go on here (each in one window
+        // only: the one holding its lock); looked for again now and then
+        me.update(Msg::QueueCheck, context);
+        let tick = context.completion();
+        me.queue_ticker = Some(context.spawn_background(move |_| loop {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            let _ = tick.clone().complete(Msg::QueueCheck);
+        }));
         me
     }
 
@@ -4559,6 +4586,24 @@ impl Component for RenameWindow {
                     }
                 }
             }
+            Msg::DownloadsElsewhere(keys) => {
+                for k in keys {
+                    self.downloads.remove(&k);
+                    self.download_controls.remove(&k);
+                }
+            }
+            Msg::QueueCheck => {
+                if self.download_task.is_none() {
+                    // the jobs nobody holds (their window closed), not done here meanwhile
+                    let orphans: Vec<Job> = queue_load().into_iter().filter(|j| job_lock(j).is_some()).collect();
+                    if !orphans.is_empty() {
+                        for j in &orphans {
+                            self.job_shows.insert(j.keys[0].0, j.show.clone());
+                        }
+                        self.run_jobs(orphans, context);
+                    }
+                }
+            }
             Msg::DownloadsDone => {
                 self.download_task = None;
                 self.download_controls.clear();
@@ -4580,6 +4625,8 @@ impl Component for RenameWindow {
                 if !done.is_empty() {
                     self.load(context);
                 }
+                // others left on the queue meanwhile (another window closed)
+                self.update(Msg::QueueCheck, context);
             }
             Msg::Fetched(slot) => {
                 if let Some((video, language, f)) = take(&slot) {
@@ -6245,20 +6292,37 @@ impl Component for RenameWindow {
                 .flatten()
                 .collect();
             let hidden: Vec<((u64, u32, u32), &Downloading)> = self.downloads.iter().filter(|(k, d)| d.is_running() && !shown.contains(k)).map(|(k, d)| (*k, d)).collect();
-            if !hidden.is_empty() {
-                let (done, total, playable) = hidden.iter().fold((0i64, 0i64, 0usize), |(a, b, p), (_, d)| match d {
+            // one bar a show (its seasons together)
+            let mut shows: Vec<u64> = hidden.iter().map(|(k, _)| k.0).collect();
+            shows.sort_unstable();
+            shows.dedup();
+            for show in shows {
+                let mine: Vec<&((u64, u32, u32), &Downloading)> = hidden.iter().filter(|(k, _)| k.0 == show).collect();
+                let (done, total, playable) = mine.iter().fold((0i64, 0i64, 0usize), |(a, b, p), (_, d)| match d {
                     Downloading::Going(g) => (a + g.done, b + g.total, p + g.playable.len()),
                     _ => (a, b, p),
                 });
-                let keys: Vec<(u64, u32, u32)> = hidden.iter().map(|(k, _)| *k).collect();
+                let keys: Vec<(u64, u32, u32)> = mine.iter().map(|(k, _)| *k).collect();
                 let paused = keys.iter().all(|k| self.download_paused(*k));
+                let mut seasons: Vec<u32> = keys.iter().map(|k| k.1).collect();
+                seasons.sort_unstable();
+                seasons.dedup();
                 let n = keys.len();
                 let what = match n {
                     1 => tr("díl", "episode").to_string(),
                     2..=4 => tr("díly", "episodes").to_string(),
                     _ => tr("dílů", "episodes").to_string(),
                 };
-                let mut text = format!("{} {n} {what}", if paused { tr("Pozastaveno:", "Paused:") } else { tr("Stahuje se", "Downloading") });
+                let name = self
+                    .job_shows
+                    .get(&show)
+                    .cloned()
+                    .or_else(|| self.plans.iter().filter_map(|p| p.show.as_ref()).find(|s| s.id == show).map(|s| s.name.clone()))
+                    .unwrap_or_default();
+                let season_list = seasons.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
+                let season_word = if seasons.len() == 1 { tr("série", "season") } else { tr("série", "seasons") };
+                let mut text = format!("{name} · {season_word} {season_list} · {n} {what}");
+                text += &if paused { format!(" · {}", tr("pozastaveno", "paused")) } else { String::new() };
                 if total > 0 {
                     text += &format!(" · {:.0} %", (done as f64 * 100.0 / total as f64).floor());
                 }
@@ -6284,11 +6348,12 @@ impl Component for RenameWindow {
                                         .spacing(4.0)
                                         .vertical_alignment(VerticalAlignment::Center)
                                         .children(vec![
-                                            TextBlock::new().text(text).into(),
+                                            TextBlock::new().text(text).text_trimming(TextTrimming::CharacterEllipsis).into(),
                                             ProgressBar::new().maximum(total.max(1) as f64).value(done as f64).into(),
                                         ] as Vec<View>),
                                     Button::new()
                                         .grid_column(2)
+                                        .min_width(110.0)
                                         .content(if paused { tr("Pokračovat", "Go on") } else { tr("Pozastavit", "Pause") })
                                         .on_click(context.callback(move |()| Msg::DownloadPause(pause_keys.clone(), !paused))),
                                     Button::new()
