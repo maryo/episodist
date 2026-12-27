@@ -1041,12 +1041,68 @@ pub fn source_file(video: &Path, ending: &str) -> Option<std::path::PathBuf> {
 /// video's own whole subtitles.
 pub fn reference_for(video: &Path, ending: Option<&str>) -> Result<Option<Reference>> {
     if let Some(r) = reference_beside(video) {
+        remember_source(video, &r);
         return Ok(Some(r));
     }
     if let Some(f) = ending.and_then(|e| source_file(video, e)) {
-        return Ok(Reference::from_subtitles(&f).ok());
+        let r = Reference::from_subtitles(&f).ok();
+        if let Some(r) = &r {
+            remember_source(video, r);
+        }
+        return Ok(r);
+    }
+    // the source chosen is not there (left behind when the video was moved): its times as read
+    // before
+    let marked = content_key(video).is_some_and(|v| with_references(|m| m.contains_key(&v)));
+    if ending.is_some() || marked {
+        if let Some(r) = remembered_source(video) {
+            return Ok(Some(r));
+        }
     }
     reference_cached(video)
+}
+
+fn sources_file() -> Option<std::path::PathBuf> {
+    Some(crate::tvmaze::DiskCache::default_dir()?.join("timing-sources.json"))
+}
+
+type Remembered = std::collections::HashMap<String, (String, Vec<(i64, i64)>)>;
+
+fn with_sources<T>(f: impl FnOnce(&mut Remembered) -> T) -> T {
+    static KNOWN: std::sync::Mutex<Option<Remembered>> = std::sync::Mutex::new(None);
+    let mut guard = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(|| sources_file().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default());
+    f(map)
+}
+
+/// Keeps the times of `video`'s timing source (by the video's size and time: also after it is
+/// moved), so they serve when the source file is not beside it any more.
+fn remember_source(video: &Path, r: &Reference) {
+    let Some(v) = content_key(video) else { return };
+    let spans: Vec<(i64, i64)> = r.spans.iter().map(|s| (s.start().as_i64(), s.end().as_i64())).collect();
+    with_sources(|m| {
+        if m.get(&v).is_some_and(|(l, s)| *l == r.label && *s == spans) {
+            return;
+        }
+        m.insert(v, (r.label.clone(), spans));
+        if let Some(p) = sources_file() {
+            if let Some(dir) = p.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(p, serde_json::to_string(m).unwrap_or_default());
+        }
+    });
+}
+
+/// Whether the times of a timing source of `video` are kept (it can be checked without it).
+pub fn has_kept_source(video: &Path) -> bool {
+    content_key(video).is_some_and(|v| with_sources(|m| m.contains_key(&v)))
+}
+
+/// The times of `video`'s timing source as kept (see `remember_source`).
+fn remembered_source(video: &Path) -> Option<Reference> {
+    let v = content_key(video)?;
+    with_sources(|m| m.get(&v).cloned()).map(|(label, spans)| Reference { spans: spans.into_iter().map(|(a, b)| span(a, b)).collect(), label: format!("{label} (kept)") })
 }
 
 /// Removes the kept times not used for half a year.

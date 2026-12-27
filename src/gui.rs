@@ -1094,6 +1094,8 @@ enum Msg {
     Planned(Slot<Result<Planned, String>>),
     Check(usize, usize, bool),
     CheckSubtitle(usize, usize, usize, bool),
+    /// Picture subtitles moved with their videos (Settings)
+    MovePictures(bool),
     /// The timing source chosen: subtitles (next to their videos) no longer the source, those
     /// that are now
     TimingSource(Vec<(PathBuf, PathBuf)>, Vec<(PathBuf, PathBuf)>),
@@ -1248,6 +1250,8 @@ struct RenameWindow {
     paths: Vec<PathBuf>,
     /// Unchecked by hand before files were dropped, to stay unchecked after the new plan
     unchecked: Vec<PathBuf>,
+    /// Picture subtitles checked by hand (else left unchecked, see Settings)
+    pictures_on: HashSet<PathBuf>,
     /// Files given by name that are no video or subtitles: listed, not renamed
     ignored: Vec<episodist::plan::Ignored>,
     /// Next load asks TVmaze again instead of the answers kept from earlier runs
@@ -2428,6 +2432,8 @@ impl RenameWindow {
     fn has_source(&self, plan: &GroupPlan, item: &episodist::plan::Item) -> bool {
         item.companions.iter().any(|c| self.is_source(plan, item, &c.from))
             || self.header_tracks.get(&item.src).is_some_and(|t| t.iter().any(|t| t.text && !t.forced))
+            // a source read before, left behind when the video was moved
+            || episodist::sync::has_kept_source(&item.src)
     }
 
     /// The subtitle's timing is to be fixed (found off, or not sure: shown as a row to check).
@@ -3074,7 +3080,7 @@ impl RenameWindow {
         // the lines of the tab shown (by their place in all of them), and where each goes
         let rows: Vec<i32> = match self.settings_tab {
             1 => vec![1, 2],
-            2 => vec![4, 10, 5, 6, 7],
+            2 => vec![4, 10, 11, 5, 6, 7],
             _ => vec![0, 3, 8, 9],
         };
         let at = |n: i32| rows.iter().position(|r| *r == n).unwrap_or(0) as i32;
@@ -3242,6 +3248,18 @@ impl RenameWindow {
                                 "Titulky uvnitř videa (MKV) ve zvoleném jazyce: když stačí, nic se nestahuje. Obrázkové (PGS) se počítají, jen když mají označený jazyk; některé televize je ale neukážou, pak zvol „jen textové“. „Stáhnout i tak“: titulky se stáhnou vedle videa vždy.",
                                 "Subtitles inside the video (MKV) in a wanted language: when they are enough, nothing is downloaded. Picture ones (PGS) count only when they say their language; some TVs do not show them, then pick “only text ones”. “Download anyway”: subtitles are downloaded next to the video all the same.",
                             ), 50))),
+                        (11, CheckBox::new()
+                            .grid_row(at(11))
+                            .grid_column(1)
+                            .grid_column_span(2)
+                            .is_checked(self.config.subtitles.move_pictures)
+                            .content(tr("Přesouvat i obrázkové titulky", "Move picture subtitles too"))
+                            .on_is_checked_changed(context.callback(|v: Option<bool>| Msg::MovePictures(v.unwrap_or(false))))
+                            .tip(wrap(tr(
+                                "Obrázkové titulky (VobSub .idx a .sub, Blu-ray .sup) se s videem nepřesouvají ani nepřejmenovávají, pokud je nezaškrtneš: mnohé televize je neukážou. Jako zdroj časování poslouží i tak; jejich časy si program pamatuje.",
+                                "Picture subtitles (VobSub .idx and .sub, Blu-ray .sup) are not moved or renamed with the video unless you check them: many TVs do not show them. They serve as the timing source all the same; their times are kept.",
+                            ), 50))
+                            .into()),
                         (5, heading("titulky.com").grid_row(at(5)).vertical_alignment(VerticalAlignment::Top).margin(Thickness::new(0.0, 6.0, 0.0, 0.0)).into()),
                         (5, self.site_login("titulky.com", tr("Jméno (VIP účet)", "Name (VIP account)"), context).grid_row(at(5)).grid_column(1).grid_column_span(2).into()),
                         (6, heading("OpenSubtitles").grid_row(at(6)).vertical_alignment(VerticalAlignment::Top).margin(Thickness::new(0.0, 6.0, 0.0, 0.0)).into()),
@@ -3395,6 +3413,7 @@ impl Component for RenameWindow {
             engine: None,
             paths: input.paths.clone(),
             unchecked: Vec::new(),
+            pictures_on: HashSet::new(),
             ignored: Vec::new(),
             refresh: false,
             look_again: false,
@@ -3502,6 +3521,14 @@ impl Component for RenameWindow {
                             }
                             for c in &mut item.companions {
                                 if self.unchecked.contains(&c.from) {
+                                    c.checked = false;
+                                }
+                            }
+                        }
+                        // picture subtitles stay where they are, unless wanted (Settings, or by hand)
+                        if !self.config.subtitles.move_pictures {
+                            for c in planned.plans.iter_mut().flat_map(|p| &mut p.items).flat_map(|i| &mut i.companions) {
+                                if c.from != c.to && !self.pictures_on.contains(&c.from) && episodist::plan::is_picture_subtitle(&c.from) {
                                     c.checked = false;
                                 }
                             }
@@ -3755,6 +3782,12 @@ impl Component for RenameWindow {
             Msg::CheckSubtitle(g, i, c, on) => {
                 if let Some(c) = self.plans.get_mut(g).and_then(|p| p.items.get_mut(i)).and_then(|it| it.companions.get_mut(c)) {
                     c.checked = on;
+                    // pictures checked by hand stay so through a new plan
+                    if on {
+                        self.pictures_on.insert(c.from.clone());
+                    } else {
+                        self.pictures_on.remove(&c.from);
+                    }
                 }
             }
             Msg::Format(Some(n)) if n == self.formats.len() => {
@@ -4189,6 +4222,11 @@ impl Component for RenameWindow {
                 }
             }
             Msg::Inside(None) => {}
+            Msg::MovePictures(on) => {
+                self.config.subtitles.move_pictures = on;
+                let _ = self.config.save(&self.config_path);
+                self.replan(context);
+            }
             Msg::SettingsTab(name) => {
                 if let Some(i) = SETTINGS_TABS.iter().position(|(cs, en)| tr(cs, en) == name) {
                     self.settings_tab = i;
