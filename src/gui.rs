@@ -334,6 +334,27 @@ fn progress_text(g: &episodist::download::Progress) -> View {
     Border::new().background(Color::transparent()).content(StackPanel::new().orientation(Orientation::Horizontal).spacing(3.0).children(parts)).tip(tip).into()
 }
 
+/// Seasons as said: "1. série", "1. a 2. série", "1., 2. a 3. série"; "season 1", "seasons 1
+/// and 2" ("Season 1" at the start of a line).
+fn seasons_label(seasons: &[u32], first: bool) -> String {
+    let joined = |items: Vec<String>, and: &str| match items.as_slice() {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} {and} {last}", rest.join(", ")),
+    };
+    if czech() {
+        format!("{} série", joined(seasons.iter().map(|s| format!("{s}.")).collect(), "a"))
+    } else {
+        let word = match (seasons.len(), first) {
+            (1, true) => "Season",
+            (1, false) => "season",
+            (_, true) => "Seasons",
+            _ => "seasons",
+        };
+        format!("{word} {}", joined(seasons.iter().map(u32::to_string).collect(), "and"))
+    }
+}
+
 /// A release (or a choice) as text with a small ▾, as high as a row: a click opens `menu`.
 fn chooser(text: &str, menu: Menu) -> View {
     Button::new()
@@ -5582,7 +5603,7 @@ impl Component for RenameWindow {
                                 seasons.sort_unstable();
                                 seasons.dedup();
                                 let text = match seasons.as_slice() {
-                                    [s] => format!("{} {s}", tr("Série", "Season")),
+                                    [s] => seasons_label(&[*s], true),
                                     _ => String::new(),
                                 };
                                 TextBlock::new()
@@ -6260,9 +6281,7 @@ impl Component for RenameWindow {
                     .cloned()
                     .or_else(|| self.plans.iter().filter_map(|p| p.show.as_ref()).find(|s| s.id == show).map(|s| s.name.clone()))
                     .unwrap_or_default();
-                let season_list = seasons.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
-                let season_word = if seasons.len() == 1 { tr("série", "season") } else { tr("série", "seasons") };
-                let mut text = format!("{name} · {season_word} {season_list} · {n} {what}");
+                let mut text = format!("{name} · {} · {n} {what}", seasons_label(&seasons, false));
                 text += &if paused { format!(" · {}", tr("pozastaveno", "paused")) } else { String::new() };
                 if total > 0 {
                     text += &format!(" · {:.0} %", (done as f64 * 100.0 / total as f64).floor());
