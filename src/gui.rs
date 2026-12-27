@@ -383,10 +383,15 @@ fn with_menu(menu: Option<Menu>, view: impl Into<View>) -> View {
 
 /// What a subtitle file's name has after its video's name: ".en.srt", ".srt" (None: named
 /// otherwise).
-/// The ending of `sub` (see `subtitle_suffix`) when it can be a timing source: text subtitles,
-/// or a VobSub's .idx with its .sub (not the .sub itself, nor pictures it cannot read).
+/// The ending of `sub` (see `subtitle_suffix`) when it can be a timing source: text subtitles
+/// whose times can be read, or a VobSub's .idx with its .sub (not the .sub itself, nor pictures
+/// it cannot read).
 fn source_ending(sub: &Path, video: &Path) -> Option<String> {
     if episodist::plan::is_picture_subtitle(sub) && !episodist::sync::is_whole_vobsub(sub) {
+        return None;
+    }
+    // a text .sub: when its times can be read (MicroDVD's frame rate known)
+    if sub.extension().is_some_and(|e| e.eq_ignore_ascii_case("sub")) && !episodist::plan::is_picture_subtitle(sub) && !episodist::sync::readable_text_sub(sub, video) {
         return None;
     }
     subtitle_suffix(sub, video)
@@ -1068,7 +1073,7 @@ fn check_one(sub: &Path, video: &Path, tolerance: i64, ending: Option<&str>, ref
     let Some(reference) = reference else {
         return Timing::Missing(tr("Není s čím časování porovnat: video nemá vlastní celé titulky. Titulky, které sedí, můžeš pravým tlačítkem označit jako vzor.", "Nothing to compare the timing with: the video has no whole subtitles of its own. Subtitles that fit can be marked as the reference with the right button.").into());
     };
-    let subs = match Subtitles::read(sub) {
+    let subs = match Subtitles::read_for(sub, Some(video)) {
         Ok(s) => s,
         Err(e) => return Timing::Missing(format!("{}: {}", tr("Časování nejde ověřit", "The timing cannot be checked"), note_text(&format!("{e:#}")))),
     };

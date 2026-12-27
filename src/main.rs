@@ -863,7 +863,7 @@ fn sync(paths: &[PathBuf], tolerance: i64, yes: bool, video: Option<&Path>, refe
             continue;
         };
         let started = std::time::Instant::now();
-        let subs = match Subtitles::read(sub) {
+        let subs = match Subtitles::read_for(sub, Some(&video)) {
             Ok(s) => s,
             Err(e) => {
                 println!("  ! {e:#}");

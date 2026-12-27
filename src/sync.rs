@@ -16,7 +16,7 @@ struct Cue {
     at: (std::ops::Range<usize>, std::ops::Range<usize>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Format {
     /// 00:01:02,345 --> 00:01:04,000
     Srt,
@@ -24,6 +24,10 @@ enum Format {
     Vtt,
     /// Dialogue: 0,0:01:02.34,0:01:04.00,…
     Ass,
+    /// {1490}{1540}Text: frames, at this many a second (MicroDVD .sub)
+    MicroDvd(f64),
+    /// 00:01:02.34,00:01:04.00 (SubViewer .sub)
+    SubViewer,
 }
 
 /// A subtitle file: the bytes as they are (any encoding) and its lines' times.
@@ -35,12 +39,19 @@ pub struct Subtitles {
 
 impl Subtitles {
     pub fn read(path: &Path) -> Result<Subtitles> {
+        Self::read_for(path, None)
+    }
+
+    /// As `read`; `video` (the one they are for) tells a MicroDVD .sub's frame rate when the file
+    /// does not say it.
+    pub fn read_for(path: &Path, video: Option<&Path>) -> Result<Subtitles> {
         let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         let format = match ext.as_str() {
             "srt" => Format::Srt,
             "vtt" => Format::Vtt,
             "ass" | "ssa" => Format::Ass,
+            "sub" => text_sub_format(&bytes, video)?,
             _ => bail!("cannot read the times of .{ext} subtitles"),
         };
         let cues = parse(&bytes, format);
@@ -95,6 +106,31 @@ fn parse(bytes: &[u8], format: Format) -> Vec<Cue> {
                 }
             }
         }
+        Format::MicroDvd(fps) => {
+            // "{1}{1}23.976" (the frame rate, said in the file) is no line
+            let re = regex::bytes::Regex::new(r"(?m)^[ \t]*\{(\d+)\}\{(\d+)\}(.*)$").unwrap();
+            for c in re.captures_iter(bytes) {
+                let (a, b) = (c.get(1).unwrap(), c.get(2).unwrap());
+                let frame = |m: &regex::bytes::Match| std::str::from_utf8(m.as_bytes()).ok()?.parse::<i64>().ok();
+                let text = String::from_utf8_lossy(c.get(3).unwrap().as_bytes());
+                if let (Some(s), Some(e)) = (frame(&a), frame(&b)) {
+                    if s <= 1 && e <= 1 && text.trim().parse::<f64>().is_ok() {
+                        continue;
+                    }
+                    let ms = |f: i64| (f as f64 * 1000.0 / fps).round() as i64;
+                    cues.push(Cue { start: ms(s), end: ms(e), at: (a.range(), b.range()) });
+                }
+            }
+        }
+        Format::SubViewer => {
+            let re = regex::bytes::Regex::new(r"(?m)^[ \t]*(\d{1,2}:\d{2}:\d{2}\.\d{2,3}),(\d{1,2}:\d{2}:\d{2}\.\d{2,3})").unwrap();
+            for c in re.captures_iter(bytes) {
+                let (a, b) = (c.get(1).unwrap(), c.get(2).unwrap());
+                if let (Some(s), Some(e)) = (time_ms(a.as_bytes()), time_ms(b.as_bytes())) {
+                    cues.push(Cue { start: s, end: e, at: (a.range(), b.range()) });
+                }
+            }
+        }
         Format::Ass => {
             let re = regex::bytes::Regex::new(r"(?m)^Dialogue:[^,\r\n]*,[ \t]*(\d+:\d{2}:\d{2}[.:]\d{1,3})[ \t]*,[ \t]*(\d+:\d{2}:\d{2}[.:]\d{1,3})").unwrap();
             for c in re.captures_iter(bytes) {
@@ -133,7 +169,55 @@ fn format_time(ms: i64, format: Format, like: &str) -> String {
         Format::Vtt if like.matches(':').count() == 1 && h == 0 => format!("{m:02}:{s:02}.{f:03}"),
         Format::Vtt => format!("{h:02}:{m:02}:{s:02}.{f:03}"),
         Format::Ass => format!("{h}:{m:02}:{s:02}.{:02}", f / 10),
+        Format::MicroDvd(fps) => format!("{}", (ms as f64 * fps / 1000.0).round() as i64),
+        Format::SubViewer => format!("{h:02}:{m:02}:{s:02}.{:02}", f / 10),
     }
+}
+
+/// Which text kind a .sub is: MicroDVD (frames: its frame rate from its first line, "{1}{1}25",
+/// else from `video`) or SubViewer (times). Pictures (VobSub) are no text.
+fn text_sub_format(bytes: &[u8], video: Option<&Path>) -> Result<Format> {
+    if bytes.starts_with(&[0, 0, 1, 0xBA]) {
+        bail!("VobSub pictures: their times come with their .idx");
+    }
+    let micro = regex::bytes::Regex::new(r"(?m)^[ \t]*\{(\d+)\}\{(\d+)\}(.*)$").unwrap();
+    if let Some(first) = micro.captures(bytes) {
+        let said = std::str::from_utf8(first.get(3).unwrap().as_bytes()).ok().and_then(|t| t.trim().parse::<f64>().ok());
+        let small = |i: usize| std::str::from_utf8(first.get(i).unwrap().as_bytes()).ok().and_then(|t| t.parse::<i64>().ok()).is_some_and(|n| n <= 1);
+        let fps = said
+            .filter(|f| small(1) && small(2) && (10.0..=120.0).contains(f))
+            .or_else(|| video.and_then(video_fps))
+            .context("MicroDVD subtitles count frames, and the frame rate is not known (neither in the file nor in the video)")?;
+        return Ok(Format::MicroDvd(fps));
+    }
+    let viewer = regex::bytes::Regex::new(r"(?m)^[ \t]*\d{1,2}:\d{2}:\d{2}\.\d{2,3},\d{1,2}:\d{2}:\d{2}\.\d{2,3}").unwrap();
+    if viewer.is_match(bytes) {
+        return Ok(Format::SubViewer);
+    }
+    bail!("an unknown kind of .sub")
+}
+
+/// Whether a .sub's times can be read (a text kind whose frame rate, if it counts frames, is
+/// known); pictures need their .idx (see `is_whole_vobsub`).
+pub fn readable_text_sub(path: &Path, video: &Path) -> bool {
+    let mut head = Vec::new();
+    let read = std::fs::File::open(path).and_then(|f| std::io::Read::read_to_end(&mut std::io::Read::take(f, 64 << 10), &mut head));
+    read.is_ok() && text_sub_format(&head, Some(video)).is_ok()
+}
+
+/// A video's frame rate, from its header (MKV: its video track's frame duration).
+pub fn video_fps(video: &Path) -> Option<f64> {
+    use matroska_demuxer::{MatroskaFile, TrackType};
+    let ext = video.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if !matches!(ext.as_str(), "mkv" | "webm") {
+        return None;
+    }
+    let file = std::fs::File::open(video).ok()?;
+    let mkv = MatroskaFile::open(std::io::BufReader::with_capacity(1 << 16, file)).ok()?;
+    let ns = mkv.tracks().iter().find(|t| t.track_type() == TrackType::Video)?.default_duration()?.get();
+    let fps = 1e9 / ns as f64;
+    // 23.976… as written (24000/1001)
+    Some(if (fps - 23.976).abs() < 0.01 { 24000.0 / 1001.0 } else if (fps - 29.97).abs() < 0.01 { 30000.0 / 1001.0 } else { fps })
 }
 
 /// A subtitle track inside a video.
@@ -686,6 +770,11 @@ impl Reference {
     /// Another subtitle file to compare with (one known to fit the video): text ones, or
     /// VobSub (pictures: their times from the .idx, their ends from the .sub).
     pub fn from_subtitles(path: &Path) -> Result<Reference> {
+        Self::from_subtitles_for(path, None)
+    }
+
+    /// As `from_subtitles`, for `video` (a MicroDVD's frame rate).
+    pub fn from_subtitles_for(path: &Path, video: Option<&Path>) -> Result<Reference> {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         if let Some(idx) = vobsub_index(path) {
             let spans = vobsub_spans(&idx)?;
@@ -694,7 +783,7 @@ impl Reference {
             }
             return Ok(Reference { spans, label: name });
         }
-        let subs = Subtitles::read(path)?;
+        let subs = Subtitles::read_for(path, video)?;
         Ok(Reference { spans: subs.spans(), label: name })
     }
 }
@@ -1052,7 +1141,7 @@ pub fn reference_beside(video: &Path) -> Option<Reference> {
         .filter(|p| p.extension().is_some_and(|e| matches!(e.to_string_lossy().to_lowercase().as_str(), "srt" | "ass" | "ssa" | "sub" | "vtt" | "idx")))
         .collect();
     list.sort();
-    list.into_iter().find(|p| is_reference(p, video)).and_then(|p| Reference::from_subtitles(&p).ok())
+    list.into_iter().find(|p| is_reference(p, video)).and_then(|p| Reference::from_subtitles_for(&p, Some(video)).ok())
 }
 
 /// The subtitle file next to `video` ending so (its name the video's, then ".en.srt").
@@ -1071,7 +1160,7 @@ pub fn reference_for(video: &Path, ending: Option<&str>) -> Result<Option<Refere
         return Ok(Some(r));
     }
     if let Some(f) = ending.and_then(|e| source_file(video, e)) {
-        let r = Reference::from_subtitles(&f).ok();
+        let r = Reference::from_subtitles_for(&f, Some(video)).ok();
         if let Some(r) = &r {
             remember_source(video, r);
         }
@@ -1588,5 +1677,56 @@ mod vobsub_tests {
         println!("{}", r.summary());
         let shown: Vec<i64> = r.spans.iter().map(|s| s.end().as_i64() - s.start().as_i64()).collect();
         println!("lines {}, first durations {:?}", shown.len(), &shown[..10.min(shown.len())]);
+    }
+}
+
+#[cfg(test)]
+mod text_sub_tests {
+    use super::*;
+
+    #[test]
+    fn micro_dvd_with_its_rate() {
+        let bytes = b"{1}{1}25\n{250}{300}Hello\n{500}{550}World|again\n".to_vec();
+        let format = text_sub_format(&bytes, None).unwrap();
+        assert_eq!(format, Format::MicroDvd(25.0));
+        let cues = parse(&bytes, format);
+        assert_eq!(cues.iter().map(|c| (c.start, c.end)).collect::<Vec<_>>(), vec![(10_000, 12_000), (20_000, 22_000)]);
+        // moved by a second: frames again, the rest as it was
+        let subs = Subtitles { bytes: bytes.clone(), format, cues };
+        let out = subs.retimed(&[(11_000, 13_000), (21_000, 23_000)]);
+        assert_eq!(String::from_utf8(out).unwrap(), "{1}{1}25\n{275}{325}Hello\n{525}{575}World|again\n");
+    }
+
+    #[test]
+    fn micro_dvd_without_a_rate_needs_the_video() {
+        assert!(text_sub_format(b"{250}{300}Hello\n", None).is_err());
+    }
+
+    #[test]
+    fn sub_viewer() {
+        let bytes = b"[INFORMATION]\n00:00:10.00,00:00:12.50\nHello\n\n00:00:20.00,00:00:22.00\nWorld\n".to_vec();
+        let format = text_sub_format(&bytes, None).unwrap();
+        assert_eq!(format, Format::SubViewer);
+        let cues = parse(&bytes, format);
+        assert_eq!(cues.iter().map(|c| (c.start, c.end)).collect::<Vec<_>>(), vec![(10_000, 12_500), (20_000, 22_000)]);
+        let subs = Subtitles { bytes: bytes.clone(), format, cues };
+        let out = String::from_utf8(subs.retimed(&[(11_000, 13_500), (21_000, 23_000)])).unwrap();
+        assert!(out.contains("00:00:11.00,00:00:13.50") && out.contains("00:00:21.00,00:00:23.00"), "{out}");
+    }
+
+    #[test]
+    fn vobsub_sub_is_no_text() {
+        assert!(text_sub_format(&[0, 0, 1, 0xBA, 0x44], None).is_err());
+    }
+}
+
+#[cfg(test)]
+mod video_fps_tests {
+    /// A real video (EPISODIST_VIDEO=…\x.mkv): its frame rate.
+    #[test]
+    #[ignore]
+    fn real_video_fps() {
+        let p = std::path::PathBuf::from(std::env::var("EPISODIST_VIDEO").unwrap());
+        println!("fps {:?}", super::video_fps(&p));
     }
 }
