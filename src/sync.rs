@@ -1054,10 +1054,10 @@ pub fn reference_for(video: &Path, ending: Option<&str>) -> Result<Option<Refere
     // the source chosen is not there (left behind when the video was moved): its times as read
     // before
     let marked = content_key(video).is_some_and(|v| with_references(|m| m.contains_key(&v)));
-    if ending.is_some() || marked {
-        if let Some(r) = remembered_source(video) {
-            return Ok(Some(r));
-        }
+    if (ending.is_some() || marked)
+        && let Some(r) = remembered_source(video)
+    {
+        return Ok(Some(r));
     }
     reference_cached(video)
 }
