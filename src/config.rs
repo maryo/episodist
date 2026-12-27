@@ -101,8 +101,8 @@ pub struct SubtitleDownload {
     pub opensubtitles_key: String,
     /// Whether subtitles inside the video are enough (none downloaded then)
     pub inside: Inside,
-    /// Picture subtitles (VobSub, PGS) moved and renamed with their videos (else left unchecked)
-    pub move_pictures: bool,
+    /// Subtitles in languages not wanted moved and renamed with their videos (else unchecked)
+    pub move_others: bool,
 }
 
 /// Subtitles inside a video (MKV), in a language wanted:

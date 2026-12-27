@@ -216,6 +216,15 @@ fn decode(bytes: &[u8]) -> String {
 
 /// The language of a subtitle file by what it says (SRT, VTT, ASS/SSA), when it can be told.
 pub fn file_language(path: &Path) -> Option<String> {
+    // VobSub: its index says it ("id: en, index: 0")
+    if let Some(idx) = vobsub_index(path) {
+        let text = String::from_utf8_lossy(&std::fs::read(idx).ok()?).into_owned();
+        let id = text.lines().find_map(|l| l.trim().strip_prefix("id:"))?.split(',').next()?.trim().to_lowercase();
+        return short_language(&id).or_else(|| (id.len() == 2).then_some(id));
+    }
+    if crate::plan::is_picture_subtitle(path) {
+        return None;
+    }
     let bytes = std::fs::read(path).ok()?;
     let text = decode(&bytes);
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();

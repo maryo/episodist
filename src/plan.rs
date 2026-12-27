@@ -206,6 +206,8 @@ pub struct Options<'a> {
     pub template: String,
     pub windows_compatible: bool,
     pub subtitle_language: SubtitleLanguage,
+    /// The language wanted first ("cs"): with codes left out, only its subtitles go without one
+    pub main_language: Option<String>,
     pub allow_placeholder: bool,
     /// Use generic titles of aired episodes ("Odcinek 3") instead of leaving the title out
     pub keep_generic_titles: bool,
@@ -703,9 +705,10 @@ fn plan_file(src: &Path, kind: MediaKind, ctx: &FileCtx, opts: &Options, taken: 
             }
         }
         MediaKind::Subtitle => {
-            let tags = with_language(src, &new_stem, tags.clone(), &ext, opts.subtitle_language);
+            let mode = code_mode(src, opts);
+            let tags = with_language(src, &new_stem, tags.clone(), &ext, mode);
             let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
-            let (candidates, numbered) = subtitle_names(&new_stem, &tags, &ext, opts.subtitle_language);
+            let (candidates, numbered) = subtitle_names(&new_stem, &tags, &ext, mode);
             match place_as(src, candidates, &numbered, taken) {
                 Ok(d) => d,
                 Err(why) => return skip(why),
@@ -724,9 +727,10 @@ fn plan_file(src: &Path, kind: MediaKind, ctx: &FileCtx, opts: &Options, taken: 
             let rest = file_name(&sub)[prefix.len()..].to_string();
             let (rest_stem, sub_ext) = rest.rsplit_once('.').unwrap_or(("", rest.as_str()));
             let sub_tags: Vec<&str> = rest_stem.split('.').filter(|t| !t.is_empty()).collect();
-            let sub_tags = with_language(&sub, &new_stem, sub_tags, sub_ext, opts.subtitle_language);
+            let mode = code_mode(&sub, opts);
+            let sub_tags = with_language(&sub, &new_stem, sub_tags, sub_ext, mode);
             let sub_tags: Vec<&str> = sub_tags.iter().map(String::as_str).collect();
-            let (candidates, numbered) = subtitle_names(&new_stem, &sub_tags, sub_ext, opts.subtitle_language);
+            let (candidates, numbered) = subtitle_names(&new_stem, &sub_tags, sub_ext, mode);
             match place_as(&sub, candidates, &numbered, taken) {
                 // also when named right already (its timing may still need fixing)
                 Ok((to, clash)) => companions.push(Companion { from: sub, to, checked: true, clash }),
@@ -813,6 +817,19 @@ fn with_language(sub: &Path, _new_stem: &str, tags: Vec<&str>, _ext: &str, lang:
         out.insert(0, l);
     }
     out
+}
+
+/// Whether a subtitle's language code is left out: as asked, but only for the language wanted
+/// first (or one that cannot be told); others keep theirs ("06 - Title.en.srt"), so one name
+/// without a code is the main language's.
+fn code_mode(sub: &Path, opts: &Options) -> SubtitleLanguage {
+    if opts.subtitle_language != SubtitleLanguage::Remove {
+        return opts.subtitle_language;
+    }
+    match (opts.main_language.as_deref(), crate::subtitles::subtitle_language(sub)) {
+        (Some(main), Some(l)) if l != main => SubtitleLanguage::Keep,
+        _ => SubtitleLanguage::Remove,
+    }
 }
 
 fn subtitle_names(new_stem: &str, tags: &[&str], ext: &str, lang: SubtitleLanguage) -> (Vec<String>, impl Fn(u32) -> String) {

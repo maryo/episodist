@@ -765,6 +765,7 @@ struct Settings {
     template: String,
     windows_compatible: bool,
     subtitle_language: SubtitleLanguage,
+    main_language: Option<String>,
     keep_generic_titles: bool,
     ignore_minor_differences: bool,
     /// Show ids by normalized show name: chosen in this window, then remembered in config.json
@@ -804,6 +805,7 @@ fn plan_all(engine: &Engine, s: &Settings, progress: &dyn Fn(usize, usize, &str)
         template: s.template.clone(),
         windows_compatible: s.windows_compatible,
         subtitle_language: s.subtitle_language,
+        main_language: s.main_language.clone(),
         allow_placeholder: false,
         keep_generic_titles: s.keep_generic_titles,
         ignore_minor_differences: s.ignore_minor_differences,
@@ -1094,8 +1096,8 @@ enum Msg {
     Planned(Slot<Result<Planned, String>>),
     Check(usize, usize, bool),
     CheckSubtitle(usize, usize, usize, bool),
-    /// Picture subtitles moved with their videos (Settings)
-    MovePictures(bool),
+    /// Subtitles in other languages moved with their videos (Settings)
+    MoveOthers(bool),
     /// The timing source chosen: subtitles (next to their videos) no longer the source, those
     /// that are now
     TimingSource(Vec<(PathBuf, PathBuf)>, Vec<(PathBuf, PathBuf)>),
@@ -1250,8 +1252,8 @@ struct RenameWindow {
     paths: Vec<PathBuf>,
     /// Unchecked by hand before files were dropped, to stay unchecked after the new plan
     unchecked: Vec<PathBuf>,
-    /// Picture subtitles checked by hand (else left unchecked, see Settings)
-    pictures_on: HashSet<PathBuf>,
+    /// Subtitles in other languages checked by hand (else left unchecked, see Settings)
+    others_on: HashSet<PathBuf>,
     /// Files given by name that are no video or subtitles: listed, not renamed
     ignored: Vec<episodist::plan::Ignored>,
     /// Next load asks TVmaze again instead of the answers kept from earlier runs
@@ -1404,6 +1406,7 @@ impl RenameWindow {
             template: self.template.clone(),
             windows_compatible: self.config.naming.windows_compatible,
             subtitle_language: if self.remove_language { SubtitleLanguage::Remove } else { SubtitleLanguage::Keep },
+            main_language: self.subtitle_languages().into_iter().next(),
             keep_generic_titles: self.config.naming.keep_generic_titles,
             ignore_minor_differences: self.config.naming.ignore_minor_differences,
             ids,
@@ -3252,12 +3255,12 @@ impl RenameWindow {
                             .grid_row(at(11))
                             .grid_column(1)
                             .grid_column_span(2)
-                            .is_checked(self.config.subtitles.move_pictures)
-                            .content(tr("Přesouvat i obrázkové titulky", "Move picture subtitles too"))
-                            .on_is_checked_changed(context.callback(|v: Option<bool>| Msg::MovePictures(v.unwrap_or(false))))
+                            .is_checked(self.config.subtitles.move_others)
+                            .content(tr("Přesouvat i titulky v jiných jazycích", "Move subtitles in other languages too"))
+                            .on_is_checked_changed(context.callback(|v: Option<bool>| Msg::MoveOthers(v.unwrap_or(false))))
                             .tip(wrap(tr(
-                                "Obrázkové titulky (VobSub .idx a .sub, Blu-ray .sup) se s videem nepřesouvají ani nepřejmenovávají, pokud je nezaškrtneš: mnohé televize je neukážou. Jako zdroj časování poslouží i tak; jejich časy si program pamatuje.",
-                                "Picture subtitles (VobSub .idx and .sub, Blu-ray .sup) are not moved or renamed with the video unless you check them: many TVs do not show them. They serve as the timing source all the same; their times are kept.",
+                                "Titulky v jazycích, které výše nejsou zaškrtnuté, se s videem nepřesouvají ani nepřejmenovávají, pokud je nezaškrtneš. Jako zdroj časování poslouží i tak; jejich časy si program pamatuje.",
+                                "Subtitles in languages not checked above are not moved or renamed with the video unless you check them. They serve as the timing source all the same; their times are kept.",
                             ), 50))
                             .into()),
                         (5, heading("titulky.com").grid_row(at(5)).vertical_alignment(VerticalAlignment::Top).margin(Thickness::new(0.0, 6.0, 0.0, 0.0)).into()),
@@ -3408,12 +3411,18 @@ impl Component for RenameWindow {
     type Message = Msg;
 
     fn create(input: &Input, context: &ComponentContext<Self>) -> Self {
-        let config = Config::load(&input.config_path).unwrap_or_default();
+        let mut config = Config::load(&input.config_path).unwrap_or_default();
+        // the subtitle languages: the language of Windows the first time, then kept as they are
+        // (not following a change of the system's language)
+        if config.subtitles.languages.is_empty() {
+            config.subtitles.languages = vec![if czech() { "cs" } else { "en" }.to_string()];
+            let _ = config.save(&input.config_path);
+        }
         let mut me = Self {
             engine: None,
             paths: input.paths.clone(),
             unchecked: Vec::new(),
-            pictures_on: HashSet::new(),
+            others_on: HashSet::new(),
             ignored: Vec::new(),
             refresh: false,
             look_again: false,
@@ -3525,10 +3534,15 @@ impl Component for RenameWindow {
                                 }
                             }
                         }
-                        // picture subtitles stay where they are, unless wanted (Settings, or by hand)
-                        if !self.config.subtitles.move_pictures {
+                        // subtitles in languages not wanted stay where they are, unless wanted after
+                        // all (Settings, or checked by hand); those whose language cannot be told go
+                        if !self.config.subtitles.move_others {
+                            let wanted = self.subtitle_languages();
                             for c in planned.plans.iter_mut().flat_map(|p| &mut p.items).flat_map(|i| &mut i.companions) {
-                                if c.from != c.to && !self.pictures_on.contains(&c.from) && episodist::plan::is_picture_subtitle(&c.from) {
+                                if c.from != c.to
+                                    && !self.others_on.contains(&c.from)
+                                    && episodist::subtitles::subtitle_language(&c.from).is_some_and(|l| !wanted.contains(&l))
+                                {
                                     c.checked = false;
                                 }
                             }
@@ -3782,11 +3796,11 @@ impl Component for RenameWindow {
             Msg::CheckSubtitle(g, i, c, on) => {
                 if let Some(c) = self.plans.get_mut(g).and_then(|p| p.items.get_mut(i)).and_then(|it| it.companions.get_mut(c)) {
                     c.checked = on;
-                    // pictures checked by hand stay so through a new plan
+                    // (other languages') checked by hand stay so through a new plan
                     if on {
-                        self.pictures_on.insert(c.from.clone());
+                        self.others_on.insert(c.from.clone());
                     } else {
-                        self.pictures_on.remove(&c.from);
+                        self.others_on.remove(&c.from);
                     }
                 }
             }
@@ -4222,8 +4236,8 @@ impl Component for RenameWindow {
                 }
             }
             Msg::Inside(None) => {}
-            Msg::MovePictures(on) => {
-                self.config.subtitles.move_pictures = on;
+            Msg::MoveOthers(on) => {
+                self.config.subtitles.move_others = on;
                 let _ = self.config.save(&self.config_path);
                 self.replan(context);
             }
