@@ -280,7 +280,17 @@ const SUBTITLE_LANGUAGES: &[(&str, &str, &str)] = &[("cs", "Čeština", "Czech")
 const AUTO_FETCH: usize = 30;
 
 /// Settings' tabs: general; the library; subtitles.
-const SETTINGS_TABS: &[(&str, &str)] = &[("Obecné", "General"), ("Knihovna", "Library"), ("Titulky", "Subtitles")];
+const SETTINGS_TABS: &[(&str, &str)] = &[("Obecné", "General"), ("Knihovna", "Library"), ("Titulky", "Subtitles"), ("Torrenty", "Torrents")];
+
+/// The qualities a release may be, best first (Settings' checkboxes).
+const QUALITIES: &[&str] = &["2160p", "1080p", "720p", "480p"];
+
+/// The codec orders offered in Settings: (name, order).
+const CODEC_ORDERS: &[(&str, &str, &[&str])] = &[
+    ("H.265 nejdřív (menší soubory)", "H.265 first (smaller files)", &["H.265", "H.264", "AV1"]),
+    ("H.264 nejdřív (každá televize)", "H.264 first (every TV)", &["H.264", "H.265 8bit", "H.265 10bit", "AV1"]),
+    ("AV1 nejdřív (nejmenší, nové televize)", "AV1 first (smallest, newer TVs)", &["AV1", "H.265", "H.264"]),
+];
 
 /// The buttons in Settings are all this wide (the widest of them).
 const SETTINGS_BUTTON: f64 = 120.0;
@@ -300,8 +310,9 @@ fn progress_text(g: &episodist::download::Progress) -> View {
         Some(s) => format!("{} {s} s", tr("zbývá", "left")),
         None => tr("nic nepřichází", "nothing comes").to_string(),
     };
+    let playable = if g.playable.is_empty() { String::new() } else { format!("\n{}", tr("Už jde přehrát (začátek i konec jsou stažené).", "Can be played already (its start and end are there).")) };
     let tip = format!(
-        "{:.1} / {:.1} MB  ·  {:.1} MB/s  ·  {left}\n{} {}, {} {}",
+        "{:.1} / {:.1} MB  ·  {:.1} MB/s  ·  {left}\n{} {}, {} {}{playable}",
         g.done as f64 / 1e6,
         g.total as f64 / 1e6,
         g.rate as f64 / 1e6,
@@ -312,6 +323,10 @@ fn progress_text(g: &episodist::download::Progress) -> View {
     );
     let text = TextBlock::new().text(percent).font_size(12.0).opacity(if g.paused { 0.6 } else { 1.0 }).vertical_alignment(VerticalAlignment::Center);
     let mut parts: Vec<View> = Vec::new();
+    // can be played already (its start and end there): ▶
+    if !g.playable.is_empty() {
+        parts.push(glyph_text("\u{E768}", 10.0, Color::rgb(0x2E, 0x9E, 0x44).into()).vertical_alignment(VerticalAlignment::Center).into());
+    }
     if g.paused {
         parts.push(glyph_text("\u{E769}", 10.0, ThemeBrush::PrimaryText.into()).opacity(0.6).vertical_alignment(VerticalAlignment::Center).into());
     }
@@ -747,6 +762,54 @@ struct MissingEpisode {
     title: String,
 }
 
+/// A release to download for some episodes, with the ones to try instead when its sound is
+/// not the one wanted; kept on disk until done, so a download stopped by closing the window goes
+/// on the next time.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct Job {
+    release: episodist::prowlarr::Release,
+    alternatives: Vec<episodist::prowlarr::Release>,
+    show: String,
+    keys: Vec<(u64, u32, u32)>,
+    targets: Vec<episodist::download::Wanted>,
+    sound: Vec<String>,
+    languages: Vec<String>,
+}
+
+fn queue_file() -> Option<PathBuf> {
+    episodist::download::work_dir().map(|w| w.join("queue.json"))
+}
+
+/// Whether this window runs the queue on disk (the first one opened; others leave it).
+fn queue_owner() -> bool {
+    static LOCK: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| {
+        let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(queue_file()?.with_extension("lock")).ok()?;
+        f.try_lock().ok().map(|()| f)
+    })
+    .is_some()
+}
+
+/// The downloads not finished (see `Job`).
+fn queue_load() -> Vec<Job> {
+    queue_file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+fn queue_save(jobs: &[Job]) {
+    let Some(f) = queue_file() else { return };
+    if let Some(dir) = f.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(f, serde_json::to_string(jobs).unwrap_or_default());
+}
+
+/// Takes a job (its first episode's key) off the queue on disk.
+fn queue_forget(key: (u64, u32, u32)) {
+    let mut q = queue_load();
+    q.retain(|j| !j.keys.contains(&key));
+    queue_save(&q);
+}
+
 /// How an episode's download goes.
 #[derive(Clone, Debug)]
 enum Downloading {
@@ -1123,6 +1186,14 @@ enum Msg {
     /// The box to add a subtitle language: in it (its list open) or left; its text
     LangFocus(bool),
     LangText(String),
+    /// Settings, Torrents: Prowlarr's address, its key; a quality allowed or not; the sound
+    /// wanted; a codec order (of `CODEC_ORDERS`); groups preferred or (true) left out
+    ProwlarrUrl(String),
+    ProwlarrKey(String),
+    Quality(&'static str, bool),
+    Sound(Vec<String>),
+    Codecs(usize),
+    Groups(String, bool),
     /// The timing source chosen: subtitles (next to their videos) no longer the source, those
     /// that are now
     TimingSource(Vec<(PathBuf, PathBuf)>, Vec<(PathBuf, PathBuf)>),
@@ -1279,6 +1350,8 @@ struct RenameWindow {
     unchecked: Vec<PathBuf>,
     /// Subtitles in other languages checked by hand (else left unchecked, see Settings)
     others_on: HashSet<PathBuf>,
+    /// Settings' boxes of groups preferred and left out, as typed
+    groups_text: (Option<String>, Option<String>),
     /// The box to add a subtitle language (Settings): focused, its text
     lang_focus: bool,
     lang_text: String,
@@ -2227,7 +2300,8 @@ impl RenameWindow {
             return;
         }
         // (release, its episodes and where they go)
-        let mut jobs: Vec<(episodist::prowlarr::Release, String, Vec<(u64, u32, u32)>, Vec<episodist::download::Wanted>, Vec<String>)> = Vec::new();
+        let languages = self.subtitle_languages();
+        let mut jobs: Vec<Job> = Vec::new();
         for (k, release) in wanted {
             let (show_id, season, episode) = k;
             let Some(plan) = self.plans.iter().find(|p| p.show.as_ref().is_some_and(|s| s.id == show_id) && p.items.iter().any(|i| i.episode.as_ref().is_some_and(|e| e.season == season))) else { continue };
@@ -2253,24 +2327,46 @@ impl RenameWindow {
                     .chain(original.clone())
                     .collect()
             };
-            match jobs.iter_mut().find(|j| j.0.title == release.title) {
+            match jobs.iter_mut().find(|j| j.release.title == release.title) {
                 Some(j) => {
-                    j.2.push(k);
-                    j.3.push(target);
+                    j.keys.push(k);
+                    j.targets.push(target);
                 }
-                None => jobs.push((release, show.name.clone(), vec![k], vec![target], sound)),
+                None => jobs.push(Job { release, alternatives: Vec::new(), show: show.name.clone(), keys: vec![k], targets: vec![target], sound, languages: languages.clone() }),
             }
         }
+        // the releases to try instead (sound not the one wanted): the others with all its
+        // episodes, best first
+        for j in &mut jobs {
+            let (show_id, season, _) = j.keys[0];
+            if let Some(Hunt::Done { found, show, language, .. }) = self.hunts.get(&(show_id, season)) {
+                let episodes: Vec<u32> = j.keys.iter().map(|k| k.2).collect();
+                j.alternatives = episodist::release::ranked(found, show, language.as_deref(), season, &episodes, &self.config.torrents.prefs)
+                    .into_iter()
+                    .filter(|c| c.release.title != j.release.title && (c.info.is_season_pack() || episodes.iter().all(|e| c.info.episodes.contains(e))))
+                    .map(|c| c.release)
+                    .take(5)
+                    .collect();
+            }
+        }
+        let mut queue = queue_load();
+        queue.extend(jobs.iter().cloned());
+        queue_save(&queue);
+        let _ = queue_owner();
+        self.run_jobs(jobs, context);
+    }
+
+    /// Downloads `jobs`, one after another, in the background (see `start_downloads`).
+    fn run_jobs(&mut self, jobs: Vec<Job>, context: &ComponentContext<Self>) {
         for j in &jobs {
-            for k in &j.2 {
+            for k in &j.keys {
                 self.downloads.insert(*k, Downloading::Waiting);
             }
         }
-        let languages = self.subtitle_languages();
         let mut controls = Vec::new();
         for j in &jobs {
             let c = Arc::new(episodist::download::Control::default());
-            for k in &j.2 {
+            for k in &j.keys {
                 self.download_controls.insert(*k, c.clone());
             }
             controls.push(c);
@@ -2280,28 +2376,64 @@ impl RenameWindow {
             let tell = |keys: &[(u64, u32, u32)], d: Downloading| {
                 let _ = report.clone().complete(Msg::Downloaded(Arc::new(Mutex::new(Some((keys.to_vec(), d))))));
             };
-            for ((release, show, keys, targets, sound), control) in jobs.into_iter().zip(controls) {
+            for (job, control) in jobs.into_iter().zip(controls) {
+                let keys = job.keys.clone();
                 // cancelled before its turn
                 if control.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    queue_forget(keys[0]);
                     continue;
                 }
-                let Some(source) = episodist::download::Source::of(&release) else {
-                    tell(&keys, Downloading::Failed(tr("vydání nemá odkaz", "the release has no link").into()));
-                    continue;
-                };
-                let last = std::cell::Cell::new(std::time::Instant::now() - std::time::Duration::from_secs(5));
-                let got = episodist::download::download(&source, &release.title, &show, &targets, &languages, &sound, &|g| {
-                    // now and then (each message redraws the window)
-                    if last.get().elapsed() >= std::time::Duration::from_millis(900) {
-                        last.set(std::time::Instant::now());
-                        tell(&keys, Downloading::Going(g.clone()));
+                // the release, then those to try instead when its sound is not the one wanted
+                let mut set_aside: Vec<PathBuf> = Vec::new();
+                let mut outcome: Option<Result<(episodist::prowlarr::Release, episodist::download::Outcome), String>> = None;
+                for release in std::iter::once(job.release.clone()).chain(job.alternatives.iter().cloned()) {
+                    if release.title != job.release.title {
+                        // shown as the one taken now
+                        let _ = report.clone().complete(Msg::HuntPickAll(keys.iter().map(|k| (*k, release.title.clone())).collect()));
                     }
-                }, &control);
+                    let Some(source) = episodist::download::Source::of(&release) else {
+                        outcome = Some(Err(tr("vydání nemá odkaz", "the release has no link").into()));
+                        continue;
+                    };
+                    let last = std::cell::Cell::new(std::time::Instant::now() - std::time::Duration::from_secs(5));
+                    let got = episodist::download::download(&source, &release.title, &job.show, &job.targets, &job.languages, &job.sound, &|g| {
+                        // now and then (each message redraws the window)
+                        if last.get().elapsed() >= std::time::Duration::from_millis(900) {
+                            last.set(std::time::Instant::now());
+                            tell(&keys, Downloading::Going(g.clone()));
+                        }
+                    }, &control);
+                    match got {
+                        Ok(done) => {
+                            outcome = Some(Ok((release, done)));
+                            break;
+                        }
+                        Err(e) => match e.downcast_ref::<episodist::download::NoSound>() {
+                            Some(n) => {
+                                set_aside.extend(n.kept.iter().cloned());
+                                outcome = Some(Err(format!("{e:#}")));
+                            }
+                            None => {
+                                outcome = Some(Err(format!("{e:#}")));
+                                break;
+                            }
+                        },
+                    }
+                }
                 if control.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    episodist::download::discard(&set_aside);
+                    queue_forget(keys[0]);
                     continue;
                 }
-                match got {
-                    Ok(done) => {
+                // stopped (the window closing): kept on the queue, goes on next time
+                if control.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    continue;
+                }
+                queue_forget(keys[0]);
+                match outcome {
+                    Some(Ok((release, done))) => {
+                        // what the releases of the wrong sound left goes
+                        episodist::download::discard(&set_aside);
                         // what they were released as (as for files renamed): the group for the
                         // season's next ones, the subtitles that fit
                         let moves: Vec<(PathBuf, PathBuf)> = done
@@ -2316,7 +2448,11 @@ impl RenameWindow {
                         episodist::origins::remember(&moves);
                         tell(&keys, Downloading::Done)
                     }
-                    Err(e) => tell(&keys, Downloading::Failed(format!("{e:#}"))),
+                    Some(Err(e)) => {
+                        episodist::download::discard(&set_aside);
+                        tell(&keys, Downloading::Failed(e))
+                    }
+                    None => {}
                 }
             }
             Msg::DownloadsDone
@@ -3174,6 +3310,7 @@ impl RenameWindow {
         let rows: Vec<i32> = match self.settings_tab {
             1 => vec![1, 2],
             2 => vec![4, 10, 11, 5, 6, 7],
+            3 => vec![20, 21, 22, 23, 24, 25],
             _ => vec![0, 3, 8, 9],
         };
         let at = |n: i32| rows.iter().position(|r| *r == n).unwrap_or(0) as i32;
@@ -3493,6 +3630,144 @@ impl RenameWindow {
                             .content(tr("Vymazat", "Empty"))
                             .is_enabled(self.cache_size > 0)
                             .on_click(context.callback(|()| Msg::CacheClear)).into()),
+                        (20, heading("Prowlarr").grid_row(at(20)).vertical_alignment(VerticalAlignment::Top).margin(Thickness::new(0.0, 6.0, 0.0, 0.0)).into()),
+                        (20, {
+                            let t = &self.config.torrents;
+                            let state = match episodist::prowlarr::find(t.prowlarr_url.as_deref(), t.prowlarr_key.as_deref()) {
+                                Some(p) if p.found && t.prowlarr_url.as_deref().is_none_or(|u| u.trim().is_empty()) => format!("{} ({})", tr("Nalezen na tomto počítači", "Found on this computer"), p.url),
+                                Some(_) => tr("Zadaný ručně", "Set by hand").to_string(),
+                                None => tr("Nenalezen: zadej adresu a klíč", "Not found: give its address and key").to_string(),
+                            };
+                            StackPanel::new()
+                                .grid_row(at(20))
+                                .grid_column(1)
+                                .grid_column_span(2)
+                                .spacing(6.0)
+                                .children(vec![
+                                    TextBlock::new().text(state).opacity(0.8).margin(Thickness::new(0.0, 6.0, 0.0, 0.0)).into(),
+                                    TextBox::new()
+                                        .placeholder_text(tr("Adresa (jinde: http://nas:9696)", "Address (elsewhere: http://nas:9696)"))
+                                        .text(t.prowlarr_url.clone().unwrap_or_default())
+                                        .on_text_changed(context.callback(|v: std::rc::Rc<str>| Msg::ProwlarrUrl(v.to_string())))
+                                        .into(),
+                                    TextBox::new()
+                                        .placeholder_text(tr("API klíč (Prowlarr → Settings → General)", "API key (Prowlarr → Settings → General)"))
+                                        .text(t.prowlarr_key.clone().unwrap_or_default())
+                                        .on_text_changed(context.callback(|v: std::rc::Rc<str>| Msg::ProwlarrKey(v.to_string())))
+                                        .into(),
+                                ] as Vec<View>)
+                                .tip(wrap(tr(
+                                    "Prowlarr hledá vydání ve zdrojích, které si v něm nastavíš. Na tomto počítači se najde sám; jinde zadej jeho adresu a API klíč.",
+                                    "Prowlarr looks for releases in the sources you set up in it. On this computer it is found by itself; elsewhere give its address and API key.",
+                                ), 50))
+                                .into()
+                        }),
+                        (21, heading(tr("Kvalita", "Quality")).grid_row(at(21)).vertical_alignment(VerticalAlignment::Center).into()),
+                        (21, StackPanel::new()
+                            .grid_row(at(21))
+                            .grid_column(1)
+                            .grid_column_span(2)
+                            .orientation(Orientation::Horizontal)
+                            .spacing(12.0)
+                            .children(
+                                QUALITIES
+                                    .iter()
+                                    .map(|&q| -> View {
+                                        CheckBox::new()
+                                            .min_width(0.0)
+                                            .is_checked(self.config.torrents.prefs.qualities.iter().any(|x| x.eq_ignore_ascii_case(q)))
+                                            .content(q)
+                                            .on_is_checked_changed(context.callback(move |v: Option<bool>| Msg::Quality(q, v.unwrap_or(false))))
+                                            .into()
+                                    })
+                                    .collect::<Vec<View>>(),
+                            )
+                            .tip(wrap(tr(
+                                "Jen tyhle kvality se stahují; vyšší má přednost. Celá série se stahuje v jedné kvalitě.",
+                                "Only these qualities are downloaded; the higher first. A whole season comes in one quality.",
+                            ), 50))
+                            .into()),
+                        (22, heading(tr("Zvuk", "Sound")).grid_row(at(22)).vertical_alignment(VerticalAlignment::Center).into()),
+                        (22, {
+                            // the original; a dub in one of the subtitle languages (else the original); any
+                            let langs: Vec<(String, String)> = self
+                                .subtitle_languages()
+                                .iter()
+                                .filter_map(|l| SUBTITLE_LANGUAGES.iter().find(|(c, _, _)| c == l))
+                                .map(|(_, cs, en)| (en.to_lowercase(), tr(cs, en).to_string()))
+                                .collect();
+                            let mut options: Vec<(Vec<String>, String)> = vec![(vec!["original".into()], tr("Originální", "Original").to_string())];
+                            for (code, name) in &langs {
+                                options.push((vec![code.clone(), "original".into()], format!("{name}, {}", tr("jinak originální", "else the original"))));
+                            }
+                            options.push((vec!["any".into()], tr("Jakýkoli", "Any").to_string()));
+                            let now = &self.config.torrents.prefs.sounds;
+                            let at_now = options.iter().position(|(v, _)| v.iter().map(|x| x.to_lowercase()).eq(now.iter().map(|x| x.to_lowercase())));
+                            let values: Vec<Vec<String>> = options.iter().map(|(v, _)| v.clone()).collect();
+                            ComboBox::new()
+                                .grid_row(at(22))
+                                .grid_column(1)
+                                .horizontal_alignment(HorizontalAlignment::Stretch)
+                                .items_source(options.iter().map(|(_, n)| n.clone()).collect::<Vec<String>>())
+                                .selected_index(at_now)
+                                .on_selection_changed(context.callback(move |i: Option<usize>| match i.and_then(|i| values.get(i)) {
+                                    Some(v) => Msg::Sound(v.clone()),
+                                    None => Msg::Nothing,
+                                }))
+                                .tip(wrap(tr(
+                                    "Jaký zvuk musí stažené video mít. Pozná se z hlavičky videa, jakmile je stažený jeho začátek; špatné vydání se zahodí a zkusí se další.",
+                                    "The sound a downloaded video must have. Told from the video's header as soon as its start is there; a wrong release is dropped and the next one tried.",
+                                ), 50))
+                                .into()
+                        }),
+                        (23, heading(tr("Kodek", "Codec")).grid_row(at(23)).vertical_alignment(VerticalAlignment::Center).into()),
+                        (23, {
+                            let now = &self.config.torrents.prefs.codecs;
+                            let at_now = CODEC_ORDERS.iter().position(|(_, _, o)| o.iter().map(|x| x.to_lowercase()).eq(now.iter().map(|x| x.to_lowercase())));
+                            let mut names: Vec<String> = CODEC_ORDERS.iter().map(|(cs, en, _)| tr(cs, en).to_string()).collect();
+                            // set otherwise (by hand in config.json): shown as it is
+                            if at_now.is_none() {
+                                names.push(format!("{}: {}", tr("Vlastní", "Own"), now.join(", ")));
+                            }
+                            ComboBox::new()
+                                .grid_row(at(23))
+                                .grid_column(1)
+                                .horizontal_alignment(HorizontalAlignment::Stretch)
+                                .items_source(names)
+                                .selected_index(Some(at_now.unwrap_or(CODEC_ORDERS.len())))
+                                .on_selection_changed(context.callback(|i: Option<usize>| match i.filter(|i| *i < CODEC_ORDERS.len()) {
+                                    Some(i) => Msg::Codecs(i),
+                                    None => Msg::Nothing,
+                                }))
+                                .tip(wrap(tr(
+                                    "Kterému kodeku dát přednost. Dostupnost (seedy) rozhoduje dřív; starší televize nemusí přehrát H.265 10bit ani AV1.",
+                                    "Which codec comes first. Availability (seeders) counts before it; an older TV may not play H.265 10-bit or AV1.",
+                                ), 50))
+                                .into()
+                        }),
+                        (24, heading(tr("Oblíbené skupiny", "Preferred groups")).grid_row(at(24)).vertical_alignment(VerticalAlignment::Center).into()),
+                        (24, TextBox::new()
+                            .grid_row(at(24))
+                            .grid_column(1)
+                            .grid_column_span(2)
+                            .placeholder_text("NTb, FLUX, CAKES")
+                            .text(self.groups_text.0.clone().unwrap_or_else(|| self.config.torrents.prefs.groups.join(", ")))
+                            .on_text_changed(context.callback(|v: std::rc::Rc<str>| Msg::Groups(v.to_string(), false)))
+                            .tip(wrap(tr(
+                                "Skupiny, jejichž vydání mají přednost (první nejvíc). Skupina, kterou série už v knihovně má, má přednost vždy.",
+                                "Groups whose releases come first (the first most). The group a season has in the library always comes first.",
+                            ), 50))
+                            .into()),
+                        (25, heading(tr("Vynechat skupiny", "Groups left out")).grid_row(at(25)).vertical_alignment(VerticalAlignment::Center).into()),
+                        (25, TextBox::new()
+                            .grid_row(at(25))
+                            .grid_column(1)
+                            .grid_column_span(2)
+                            .placeholder_text("YIFY, RARBG")
+                            .text(self.groups_text.1.clone().unwrap_or_else(|| self.config.torrents.prefs.avoided_groups.join(", ")))
+                            .on_text_changed(context.callback(|v: std::rc::Rc<str>| Msg::Groups(v.to_string(), true)))
+                            .tip(tr("Vydání těchto skupin se nikdy nestáhnou.", "Releases of these groups are never downloaded."))
+                            .into()),
                         ]
                         .into_iter()
                         .filter(|(n, _): &(i32, View)| rows.contains(n))
@@ -3581,6 +3856,7 @@ impl Component for RenameWindow {
             paths: input.paths.clone(),
             unchecked: Vec::new(),
             others_on: HashSet::new(),
+            groups_text: (None, None),
             lang_focus: false,
             lang_text: String::new(),
             ignored: Vec::new(),
@@ -3668,6 +3944,11 @@ impl Component for RenameWindow {
         // is the context menu entry there? (asked in the background: PowerShell takes a moment)
         me.menu_task = Some(context.spawn_background(|_| Msg::MenuState(crate::install::is_installed())));
         me.load(context);
+        // downloads not finished (the window closed): they go on, in one window only
+        let queue = queue_load();
+        if !queue.is_empty() && queue_owner() {
+            me.run_jobs(queue, context);
+        }
         me
     }
 
@@ -4413,6 +4694,49 @@ impl Component for RenameWindow {
             }
             Msg::Inside(None) => {}
             Msg::LangFocus(on) => self.lang_focus = on,
+            Msg::ProwlarrUrl(v) => {
+                self.config.torrents.prowlarr_url = Some(v).filter(|v| !v.trim().is_empty());
+                let _ = self.config.save(&self.config_path);
+            }
+            Msg::ProwlarrKey(v) => {
+                self.config.torrents.prowlarr_key = Some(v).filter(|v| !v.trim().is_empty());
+                let _ = self.config.save(&self.config_path);
+            }
+            Msg::Quality(q, on) => {
+                let list = &mut self.config.torrents.prefs.qualities;
+                list.retain(|x| !x.eq_ignore_ascii_case(q));
+                if on {
+                    list.push(q.to_string());
+                }
+                // best first
+                list.sort_by_key(|x| QUALITIES.iter().position(|q| q.eq_ignore_ascii_case(x)).unwrap_or(QUALITIES.len()));
+                let _ = self.config.save(&self.config_path);
+            }
+            Msg::Sound(v) => {
+                self.config.torrents.prefs.sounds = v;
+                let _ = self.config.save(&self.config_path);
+            }
+            Msg::Codecs(i) => {
+                if let Some((_, _, order)) = CODEC_ORDERS.get(i) {
+                    self.config.torrents.prefs.codecs = order.iter().map(|x| x.to_string()).collect();
+                    let _ = self.config.save(&self.config_path);
+                }
+            }
+            Msg::Groups(v, avoided) => {
+                // the text as typed stays (a comma being typed is not taken away)
+                if avoided {
+                    self.groups_text.1 = Some(v.clone());
+                } else {
+                    self.groups_text.0 = Some(v.clone());
+                }
+                let list: Vec<String> = v.split([',', ';']).map(str::trim).filter(|x| !x.is_empty()).map(str::to_string).collect();
+                if avoided {
+                    self.config.torrents.prefs.avoided_groups = list;
+                } else {
+                    self.config.torrents.prefs.groups = list;
+                }
+                let _ = self.config.save(&self.config_path);
+            }
             Msg::LangText(t) => self.lang_text = t,
             Msg::MoveOthers(on) => {
                 self.config.subtitles.move_others = on;
@@ -5908,6 +6232,73 @@ impl Component for RenameWindow {
                             .into(),
                     ));
                 }
+            }
+            // downloads not shown in the list (going on from before the window was opened): how
+            // they go, all together
+            let shown: HashSet<(u64, u32, u32)> = self
+                .hunts
+                .iter()
+                .filter_map(|((show, season), h)| match h {
+                    Hunt::Done { missing, .. } => Some(missing.iter().map(move |m| (*show, *season, m.episode))),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            let hidden: Vec<((u64, u32, u32), &Downloading)> = self.downloads.iter().filter(|(k, d)| d.is_running() && !shown.contains(k)).map(|(k, d)| (*k, d)).collect();
+            if !hidden.is_empty() {
+                let (done, total, playable) = hidden.iter().fold((0i64, 0i64, 0usize), |(a, b, p), (_, d)| match d {
+                    Downloading::Going(g) => (a + g.done, b + g.total, p + g.playable.len()),
+                    _ => (a, b, p),
+                });
+                let keys: Vec<(u64, u32, u32)> = hidden.iter().map(|(k, _)| *k).collect();
+                let paused = keys.iter().all(|k| self.download_paused(*k));
+                let n = keys.len();
+                let what = match n {
+                    1 => tr("díl", "episode").to_string(),
+                    2..=4 => tr("díly", "episodes").to_string(),
+                    _ => tr("dílů", "episodes").to_string(),
+                };
+                let mut text = format!("{} {n} {what}", if paused { tr("Pozastaveno:", "Paused:") } else { tr("Stahuje se", "Downloading") });
+                if total > 0 {
+                    text += &format!(" · {:.0} %", (done as f64 * 100.0 / total as f64).floor());
+                }
+                if playable > 0 {
+                    text += &format!(" · {} {playable}", tr("už jde přehrát:", "can be played:"));
+                }
+                let (pause_keys, cancel_keys) = (keys.clone(), keys);
+                bars.push(
+                    Border::new()
+                        .background(Color::argb(0x26, 0x2E, 0x9E, 0x44))
+                        .border_brush(ThemeBrush::CardStroke)
+                        .border_thickness(Thickness::uniform(1.0))
+                        .corner_radius(CornerRadius::uniform(6.0))
+                        .padding(Thickness::new(10.0, 6.0, 8.0, 6.0))
+                        .content(
+                            Grid::new()
+                                .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto, GridLength::Auto])
+                                .column_spacing(10.0)
+                                .children((
+                                    glyph_text("\u{E896}", 16.0, Color::rgb(0x2E, 0x9E, 0x44).into()).vertical_alignment(VerticalAlignment::Center),
+                                    StackPanel::new()
+                                        .grid_column(1)
+                                        .spacing(4.0)
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .children(vec![
+                                            TextBlock::new().text(text).into(),
+                                            ProgressBar::new().maximum(total.max(1) as f64).value(done as f64).into(),
+                                        ] as Vec<View>),
+                                    Button::new()
+                                        .grid_column(2)
+                                        .content(if paused { tr("Pokračovat", "Go on") } else { tr("Pozastavit", "Pause") })
+                                        .on_click(context.callback(move |()| Msg::DownloadPause(pause_keys.clone(), !paused))),
+                                    Button::new()
+                                        .grid_column(3)
+                                        .content(tr("Zrušit", "Cancel"))
+                                        .on_click(context.callback(move |()| Msg::DownloadCancel(cancel_keys.clone()))),
+                                )),
+                        )
+                        .into(),
+                );
             }
             // many episodes lacking subtitles (a whole library): looked for only when asked
             if self.config.subtitles.download && self.fetch_others > 0 && self.fetch_task.is_none() {

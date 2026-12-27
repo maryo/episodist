@@ -32,7 +32,7 @@ impl Source {
 
 /// Where an episode goes: its final path without the extension (the torrent's file says it:
 /// "…\\Season 1\\03 - Sabrina" + ".mkv").
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Wanted {
     pub season: u32,
     pub episode: u32,
@@ -54,6 +54,8 @@ pub struct Progress {
     pub metadata: bool,
     /// Paused (by `Control::pause`)
     pub paused: bool,
+    /// The videos that can be played already (their start and end there, under their names)
+    pub playable: Vec<PathBuf>,
 }
 
 impl Progress {
@@ -272,16 +274,22 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
         let _ = manager.session().remove_torrent(&handle, RemoveFlags::DELETE_PARTFILE);
         bail!("the torrent has none of the episodes wanted");
     }
-    // each one at its place ("….mkv.part"), the folders made; then only they are downloaded
+    // each one at its place ("….mkv.part"; a video playable already before, under its name),
+    // the folders made; then only they are downloaded
+    let mut playable: Vec<PathBuf> = Vec::new();
     for (i, to) in &picked {
         if let Some(dir) = to.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        handle.rename_file(*i, &part_of(to).to_string_lossy())?;
+        let early = !part_of(to).exists() && to.exists() && is_video(to) && playable_kept(to);
+        if early {
+            playable.push(to.clone());
+        }
+        handle.rename_file(*i, &if early { to.clone() } else { part_of(to) }.to_string_lossy())?;
     }
     std::thread::sleep(Duration::from_millis(500));
     // what is there already (a download stopped before) is checked and kept: it goes on from there
-    if picked.iter().any(|(_, to)| part_of(to).exists()) {
+    if picked.iter().any(|(_, to)| part_of(to).exists()) || !playable.is_empty() {
         handle.force_recheck()?;
     }
     let mut priorities = vec![0u8; files.len()];
@@ -329,6 +337,11 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
                 std::thread::sleep(Duration::from_millis(500));
                 for (_, to) in &picked {
                     let _ = std::fs::remove_file(part_of(to));
+                    // (named already to be played: not whole, goes too)
+                    if playable.contains(to) {
+                        let _ = std::fs::remove_file(to);
+                        forget_playable(to);
+                    }
                 }
             }
             bail!("stopped");
@@ -342,6 +355,23 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
         }
         let have = handle.file_progress(false)?;
         let done: i64 = picked.iter().map(|(i, _)| have.get(*i as usize).copied().unwrap_or(0)).sum();
+        // a video whose start and end are there (and its sound told, when asked): under its name
+        // already, so it can be played (a player or DMS reads what is there; past it, it waits)
+        for (i, to) in &picked {
+            if playable.contains(to) || !is_video(to) || to.exists() || unchecked.iter().any(|(j, _)| j == i) {
+                continue;
+            }
+            let f = &entries[*i as usize];
+            if f.size <= 0 {
+                continue;
+            }
+            let (first, last) = ((f.offset / piece) as i32, ((f.offset + f.size - 1) / piece) as i32);
+            let ends = (first..(first + 8).min(last + 1)).chain(last.saturating_sub(3).max(first)..=last);
+            if ends.into_iter().all(|p| handle.have_piece(p).unwrap_or(false)) && handle.rename_file(*i, &to.to_string_lossy()).is_ok() {
+                remember_playable(to);
+                playable.push(to.clone());
+            }
+        }
         // its start there (its first 4 MB): what its header says of the sound
         let mut told = Vec::new();
         for &(i, first) in &unchecked {
@@ -400,6 +430,7 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
                 peers: (s.num_peers - s.num_seeds).max(0),
                 metadata: false,
                 paused,
+                playable: playable.clone(),
             });
         }
         if done >= total {
@@ -428,6 +459,12 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
     }
     let mut out = Outcome::default();
     for (_, to) in picked {
+        // named already (playable while downloading): whole now
+        if playable.contains(&to) {
+            forget_playable(&to);
+            out.files.push(to);
+            continue;
+        }
         let part = part_of(&to);
         let to = if to.exists() { crate::fsops::free_name(&to) } else { to };
         std::fs::rename(&part, &to).with_context(|| format!("cannot name {}", to.display()))?;
@@ -437,6 +474,47 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
         let _ = std::fs::remove_file(file);
     }
     Ok(out)
+}
+
+fn is_video(p: &Path) -> bool {
+    p.extension().is_some_and(|e| VIDEO.contains(&e.to_string_lossy().to_lowercase().as_str()))
+}
+
+/// Videos named already while still downloading (to be played): kept in the work folder's
+/// list, so a download going on later knows the file under that name is not whole.
+fn playable_file() -> Option<PathBuf> {
+    work_dir().map(|w| w.join("playable.json"))
+}
+
+fn playable_list() -> Vec<String> {
+    playable_file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+fn save_playable(list: &[String]) {
+    if let Some(f) = playable_file() {
+        let _ = std::fs::write(f, serde_json::to_string(list).unwrap_or_default());
+    }
+}
+
+fn remember_playable(p: &Path) {
+    let mut l = playable_list();
+    let k = p.to_string_lossy().into_owned();
+    if !l.contains(&k) {
+        l.push(k);
+        save_playable(&l);
+    }
+}
+
+fn forget_playable(p: &Path) {
+    let mut l = playable_list();
+    let k = p.to_string_lossy().into_owned();
+    l.retain(|x| *x != k);
+    save_playable(&l);
+}
+
+/// Whether `p` is a video named early by a download not finished (see `remember_playable`).
+pub fn playable_kept(p: &Path) -> bool {
+    playable_list().iter().any(|x| Path::new(x) == p)
 }
 
 /// Moves a file to another drive (rename cannot): copied, then removed.
