@@ -122,6 +122,9 @@ pub enum Inside {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Torrents {
+    /// Finding and downloading missing episodes and new shows shown in the window; None: when
+    /// Prowlarr is found on this computer
+    pub enabled: Option<bool>,
     /// Prowlarr's address ("http://nas:9696"); None: the one on this computer, found by itself
     pub prowlarr_url: Option<String>,
     /// Its API key (with the address; one on this computer is found with its key)

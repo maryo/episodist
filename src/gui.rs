@@ -336,6 +336,19 @@ fn progress_text(g: &episodist::download::Progress) -> View {
 
 /// Seasons as said: "1. série", "1. a 2. série", "1., 2. a 3. série"; "season 1", "seasons 1
 /// and 2" ("Season 1" at the start of a line).
+/// What can be had of a season no allowed quality has whole: in the quality with the most of
+/// its episodes, the best release of each (episode, release).
+fn partial_pick(hunt: &Hunt, season: u32, prefs: &episodist::release::Prefs) -> Vec<(u32, episodist::release::Candidate)> {
+    use episodist::release::Choice;
+    let Hunt::Done { found, choice: Choice::Incomplete { have }, show, language, .. } = hunt else { return Vec::new() };
+    let Some((quality, episodes)) = have.iter().max_by_key(|(_, e)| e.len()) else { return Vec::new() };
+    let ranked = episodist::release::ranked(found, show, language.as_deref(), season, episodes, prefs);
+    episodes
+        .iter()
+        .filter_map(|&e| ranked.iter().find(|c| c.info.quality.as_deref() == Some(quality.as_str()) && c.info.episodes.contains(&e)).map(|c| (e, c.clone())))
+        .collect()
+}
+
 /// "3 dílů" after "ze" / "of 3 episodes": how many, in the genitive (2 dílů, 1 dílu).
 fn episodes_of(n: usize) -> String {
     match (czech(), n) {
@@ -559,6 +572,107 @@ fn short_release(release: &str) -> String {
         None if rest == "?" => String::new(),
         None => rest.to_string(),
     }
+}
+
+impl RenameWindow {
+    /// ⤓ by a show's or season's name: its missing episodes looked for (when that is on).
+    fn find_button(&self, sections: &[usize], column: i32, context: &ViewContext<RenameWindow>) -> View {
+        if !self.torrents_on() {
+            return Border::new().grid_column(column).into();
+        }
+        let sections = sections.to_vec();
+        Button::new()
+            .grid_column(column)
+            .horizontal_alignment(HorizontalAlignment::Left)
+            .style(ButtonStyle::Subtle)
+            .padding(Thickness::new(6.0, 4.0, 6.0, 4.0))
+            .content(FontIcon::new().glyph("\u{E896}").font_size(12.0))
+            .opacity(0.6)
+            .is_enabled(!self.loading)
+            .on_click(context.callback(move |()| Msg::FindMissing(sections.clone())))
+            .tip(tr("Najít chybějící díly (Prowlarr)", "Find missing episodes (Prowlarr)"))
+            .into()
+    }
+}
+
+/// Looks for the missing episodes of `seasons` of `show` (those aired that `present` lacks),
+/// each season's releases through Prowlarr and what to take of them; told season by season.
+#[allow(clippy::too_many_arguments)]
+fn hunt_seasons(
+    engine: &Engine,
+    show: &episodist::tvmaze::Show,
+    seasons: &[u32],
+    present: &HashMap<u32, Vec<u32>>,
+    groups: &HashMap<u32, String>,
+    prowlarr: Option<&episodist::prowlarr::Prowlarr>,
+    prefs: &episodist::release::Prefs,
+    tell: &dyn Fn(u32, Hunt),
+) {
+        let episodes = match engine.client.episodes(show.id) {
+            Ok(e) => e,
+            Err(e) => {
+                for &s in seasons {
+                    tell(s, Hunt::Failed(format!("TVmaze: {e:#}")));
+                }
+                return;
+            }
+        };
+        let today = episodist::plan::days_ago(0);
+        let mut sources: Option<Result<usize, String>> = None;
+        for &season in seasons {
+            let have = present.get(&season).cloned().unwrap_or_default();
+            let missing: Vec<MissingEpisode> = episodes
+                .iter()
+                .filter(|e| e.season == season && e.airdate.as_deref().is_some_and(|d| d <= today.as_str()))
+                .filter_map(|e| Some(MissingEpisode { episode: e.number?, title: e.name.clone() }))
+                .filter(|m| !have.contains(&m.episode))
+                .collect();
+            if missing.is_empty() {
+                tell(season, Hunt::Complete);
+                continue;
+            }
+            let Some(p) = &prowlarr else {
+                tell(
+                    season,
+                    Hunt::Failed(
+                        tr(
+                            "Prowlarr nebyl nalezen. Nainstaluj ho (prowlarr.com) a přidej v něm zdroje, nebo zadej jeho adresu v nastavení (Torrenty).",
+                            "Prowlarr was not found. Install it (prowlarr.com) and add sources in it, or give its address in Settings (Torrents).",
+                        )
+                        .into(),
+                    ),
+                );
+                continue;
+            };
+            // its sources: none set up, nothing can be found (said once, the first season)
+            match sources.get_or_insert_with(|| p.indexers().map_err(|e| format!("{e:#}"))) {
+                Ok(0) => {
+                    tell(season, Hunt::Failed(tr("V Prowlarru nejsou zapnuté žádné zdroje (Indexers): přidej je v jeho okně.", "Prowlarr has no sources (Indexers) on: add them in its window.").into()));
+                    continue;
+                }
+                Err(e) => {
+                    tell(season, Hunt::Failed(e.clone()));
+                    continue;
+                }
+                Ok(_) => {}
+            }
+            let numbers: Vec<u32> = missing.iter().map(|m| m.episode).collect();
+            let w = episodist::prowlarr::Wanted {
+                show: &show.name,
+                imdb: show.externals.imdb.as_deref(),
+                tvdb: show.externals.thetvdb,
+                tvmaze: Some(show.id),
+                season,
+                episode: (numbers.len() == 1).then(|| numbers[0]),
+            };
+            match p.find_episode(&w) {
+                Ok(found) => {
+                    let choice = episodist::release::choose(&found, &show.name, show.language.as_deref(), season, &numbers, &prefs, groups.get(&season).map(String::as_str));
+                    tell(season, Hunt::Done { missing, found, choice, show: show.name.clone(), language: show.language.clone() });
+                }
+                Err(e) => tell(season, Hunt::Failed(format!("{e:#}"))),
+            }
+        }
 }
 
 /// ⟳ by a show's name: its episodes and missing subtitles asked for again.
@@ -830,6 +944,22 @@ fn ensure_agent() -> bool {
         }
     }
     false
+}
+
+/// The "Download a show" dialog: the show looked for by name, its seasons (aired episodes),
+/// those checked, what was found for each.
+#[derive(Default)]
+struct NewShow {
+    text: String,
+    focus: bool,
+    found: Vec<episodist::tvmaze::Show>,
+    show: Option<episodist::tvmaze::Show>,
+    /// Season, its aired episodes (number, title)
+    seasons: Vec<(u32, Vec<(u32, String)>)>,
+    chosen: HashSet<u32>,
+    hunts: HashMap<u32, Hunt>,
+    busy: bool,
+    error: Option<String>,
 }
 
 /// Looking for a season's missing episodes (key: the show's TVmaze id and the season).
@@ -1193,8 +1323,27 @@ enum Msg {
     LangText(String),
     /// Settings, Torrents: Prowlarr's address, its key; a quality allowed or not; the sound
     /// wanted; a codec order (of `CODEC_ORDERS`); groups preferred or (true) left out
+    /// The "Download a show" dialog: open, closed; its box's text and focus; shows found for
+    /// it; one picked (by its label); its episodes; a season checked; look; what was found for a
+    /// season; download
+    NewShowOpen,
+    NewShowClose,
+    NewShowText(String),
+    NewShowFocus(bool),
+    NewShowFound(Slot<Vec<episodist::tvmaze::Show>>),
+    NewShowPick(String),
+    NewShowEpisodes(Slot<Result<Vec<episodist::tvmaze::Episode>, String>>),
+    NewShowSeason(u32, bool),
+    NewShowFind,
+    NewShowHunted(Slot<(u32, Hunt)>),
+    NewShowDownload,
     /// Settings: downloads start after logging in, or not
     Autostart(bool),
+    /// Settings: the torrent features on or off; what Prowlarr is like (found, its sources)
+    TorrentsOn(bool),
+    ProwlarrState(String),
+    /// A web page opened in the browser
+    OpenLink(&'static str),
     ProwlarrUrl(String),
     ProwlarrKey(String),
     Quality(&'static str, bool),
@@ -1360,6 +1509,12 @@ struct RenameWindow {
     others_on: HashSet<PathBuf>,
     /// Whether downloads start after logging in (the Task Scheduler's task; read when Settings open)
     autostart: bool,
+    /// Prowlarr on this computer (found by itself): the torrent features are on by default then
+    prowlarr_here: bool,
+    /// What Prowlarr is like (Settings): found or not, how many sources it has
+    prowlarr_state: Option<String>,
+    /// The "Download a show" dialog (when open)
+    new_show: Option<NewShow>,
     /// Settings' boxes of groups preferred and left out, as typed
     groups_text: (Option<String>, Option<String>),
     /// The box to add a subtitle language (Settings): focused, its text
@@ -1486,6 +1641,8 @@ struct RenameWindow {
     remove_language: bool,
     loading: bool,
     error: Option<String>,
+    /// A note that is no error (a folder with nothing to rename)
+    info: Option<String>,
     /// The show whose name is replaced by a box to pick another one ("Change…")
     changing: Option<usize>,
     /// The window's width: narrow, the buttons show only their icons
@@ -1600,9 +1757,20 @@ impl RenameWindow {
             Ok((_, groups, ignored)) if groups.is_empty() && ignored.is_empty() => {
                 self.engine = None;
                 self.plans.clear();
-                self.error = Some(tr("Nenašel jsem žádné epizody ani titulky.", "No episode or subtitle files found.").into());
+                // (not an error: a folder of something else; said as a note)
+                self.error = None;
+                self.info = Some(match self.paths.as_slice() {
+                    [one] => {
+                        let name = one.file_name().map_or_else(|| one.display().to_string(), |n| n.to_string_lossy().into_owned());
+                        if czech() { format!("Ve složce „{name}“ nejsou žádné díly ani titulky.") } else { format!("There are no episodes or subtitles in “{name}”.") }
+                    }
+                    more => {
+                        if czech() { format!("V otevřených složkách ({}) nejsou žádné díly ani titulky.", more.len()) } else { format!("There are no episodes or subtitles in the {} folders opened.", more.len()) }
+                    }
+                });
             }
             Ok((rules, groups, ignored)) => {
+                self.info = None;
                 self.ignored = ignored;
                 let client = episodist::tvmaze::new_client(std::mem::take(&mut self.refresh)).refresh_shows(std::mem::take(&mut self.refresh_shows));
                 self.engine = Some(Arc::new(Engine { client, rules, groups }));
@@ -2185,7 +2353,10 @@ impl RenameWindow {
             items.push(MenuItem::item(n + 1, tick(label, on)));
         }
         let title = if season { tr("Zdroj časování série", "Timing source of the season") } else { tr("Zdroj časování", "Timing source") };
-        let mut menu = vec![MenuItem::item("find", tr("Najít chybějící díly", "Find missing episodes"))];
+        let mut menu = Vec::new();
+        if self.torrents_on() {
+            menu.push(MenuItem::item("find", tr("Najít chybějící díly", "Find missing episodes")));
+        }
         // the seasons' downloads running or waiting
         let going: Vec<(u64, u32, u32)> = self.downloads.iter().filter(|(k, d)| k.0 == show && seasons.contains(&k.1) && d.is_running()).map(|(k, _)| *k).collect();
         let all_paused = !going.is_empty() && going.iter().all(|k| self.download_paused(*k));
@@ -2430,49 +2601,7 @@ impl RenameWindow {
             let tell = |season: u32, h: Hunt| {
                 let _ = report.clone().complete(Msg::Hunted(Arc::new(Mutex::new(Some(((show.id, season), h))))));
             };
-            let episodes = match engine.client.episodes(show.id) {
-                Ok(e) => e,
-                Err(e) => {
-                    for &s in &seasons {
-                        tell(s, Hunt::Failed(format!("TVmaze: {e:#}")));
-                    }
-                    return Msg::Nothing;
-                }
-            };
-            let today = episodist::plan::days_ago(0);
-            for &season in &seasons {
-                let have = present.get(&season).cloned().unwrap_or_default();
-                let missing: Vec<MissingEpisode> = episodes
-                    .iter()
-                    .filter(|e| e.season == season && e.airdate.as_deref().is_some_and(|d| d <= today.as_str()))
-                    .filter_map(|e| Some(MissingEpisode { episode: e.number?, title: e.name.clone() }))
-                    .filter(|m| !have.contains(&m.episode))
-                    .collect();
-                if missing.is_empty() {
-                    tell(season, Hunt::Complete);
-                    continue;
-                }
-                let Some(p) = &prowlarr else {
-                    tell(season, Hunt::Failed(tr("Prowlarr nebyl nalezen (nastavení → Torrenty).", "Prowlarr was not found (Settings → Torrents).").into()));
-                    continue;
-                };
-                let numbers: Vec<u32> = missing.iter().map(|m| m.episode).collect();
-                let w = episodist::prowlarr::Wanted {
-                    show: &show.name,
-                    imdb: show.externals.imdb.as_deref(),
-                    tvdb: show.externals.thetvdb,
-                    tvmaze: Some(show.id),
-                    season,
-                    episode: (numbers.len() == 1).then(|| numbers[0]),
-                };
-                match p.find_episode(&w) {
-                    Ok(found) => {
-                        let choice = episodist::release::choose(&found, &show.name, show.language.as_deref(), season, &numbers, &prefs, groups.get(&season).map(String::as_str));
-                        tell(season, Hunt::Done { missing, found, choice, show: show.name.clone(), language: show.language.clone() });
-                    }
-                    Err(e) => tell(season, Hunt::Failed(format!("{e:#}"))),
-                }
-            }
+            hunt_seasons(&engine, &show, &seasons, &present, &groups, prowlarr.as_ref(), &prefs, &tell);
             Msg::Nothing
         }));
     }
@@ -2546,6 +2675,35 @@ impl RenameWindow {
     /// Whether `item`'s subtitles have something to be compared with: a timing source chosen
     /// or marked there, or text subtitles of its own (not forced; whole or not is told only when
     /// read).
+    /// Finds out what Prowlarr is like (Settings): where, and how many sources it has.
+    fn check_prowlarr(&mut self, context: &ComponentContext<Self>) {
+        self.prowlarr_here = episodist::prowlarr::find(None, None).is_some();
+        let t = self.config.torrents.clone();
+        let report = context.completion();
+        std::thread::spawn(move || {
+            let text = match episodist::prowlarr::find(t.prowlarr_url.as_deref(), t.prowlarr_key.as_deref()) {
+                None => tr("Nenalezen na tomto počítači; jinde zadej jeho adresu a klíč.", "Not found on this computer; elsewhere give its address and key.").to_string(),
+                Some(p) => {
+                    let place = if p.found && t.prowlarr_url.as_deref().is_none_or(|u| u.trim().is_empty()) { tr("Na tomto počítači", "On this computer") } else { tr("Zadaný ručně", "Set by hand") };
+                    match p.indexers() {
+                        Ok(0) => format!("{place}: {}", tr("nemá zapnuté žádné zdroje (Indexers), přidej je v jeho okně", "no sources (Indexers) on, add them in its window")),
+                        Ok(n) => format!("{place}: {n} {}", if n == 1 { tr("zdroj", "source") } else if (2..=4).contains(&n) { tr("zdroje", "sources") } else { tr("zdrojů", "sources") }),
+                        Err(e) => format!("{place}: {}", note_text(&format!("{e:#}"))),
+                    }
+                }
+            };
+            let _ = report.complete(Msg::ProwlarrState(text));
+        });
+    }
+
+    /// Whether finding and downloading episodes is on (Settings; by default when Prowlarr is on
+    /// this computer or given by hand).
+    fn torrents_on(&self) -> bool {
+        // (by default: Prowlarr found here, or one given by hand)
+        let given = self.config.torrents.prowlarr_url.as_deref().is_some_and(|u| !u.trim().is_empty());
+        self.config.torrents.enabled.unwrap_or(self.prowlarr_here || given)
+    }
+
     /// How the library names its season folders (its structure), when there is a library.
     fn season_folders(&self) -> Option<&str> {
         self.config.library.root.as_ref().map(|_| self.config.library.structure.as_str())
@@ -3238,7 +3396,8 @@ impl RenameWindow {
         let rows: Vec<i32> = match self.settings_tab {
             1 => vec![1, 2],
             2 => vec![4, 10, 11, 5, 6, 7],
-            3 => vec![20, 26, 21, 22, 23, 24, 25],
+            3 if !self.torrents_on() => vec![27],
+            3 => vec![27, 20, 26, 21, 22, 23, 24, 25],
             _ => vec![0, 3, 8, 9],
         };
         let at = |n: i32| rows.iter().position(|r| *r == n).unwrap_or(0) as i32;
@@ -3558,21 +3717,42 @@ impl RenameWindow {
                             .content(tr("Vymazat", "Empty"))
                             .is_enabled(self.cache_size > 0)
                             .on_click(context.callback(|()| Msg::CacheClear)).into()),
+                        (27, heading(tr("Torrenty", "Torrents")).grid_row(at(27)).vertical_alignment(VerticalAlignment::Center).into()),
+                        (27, CheckBox::new()
+                            .grid_row(at(27))
+                            .grid_column(1)
+                            .grid_column_span(2)
+                            .is_checked(self.torrents_on())
+                            .content(tr("Hledat a stahovat chybějící díly i nové seriály", "Find and download missing episodes and new shows"))
+                            .on_is_checked_changed(context.callback(|v: Option<bool>| Msg::TorrentsOn(v.unwrap_or(false))))
+                            .tip(wrap(tr(
+                                "Vyhledává vydání přes Prowlarr (zdroje si v něm nastavíš sám) a stahuje je rovnou do knihovny pod správnými názvy. Vypnuté: v okně nic z toho není.",
+                                "Looks for releases through Prowlarr (you set up its sources yourself) and downloads them straight into the library under the right names. Off: none of it is in the window.",
+                            ), 50))
+                            .into()),
                         (20, heading("Prowlarr").grid_row(at(20)).vertical_alignment(VerticalAlignment::Top).margin(Thickness::new(0.0, 6.0, 0.0, 0.0)).into()),
                         (20, {
                             let t = &self.config.torrents;
-                            let state = match episodist::prowlarr::find(t.prowlarr_url.as_deref(), t.prowlarr_key.as_deref()) {
-                                Some(p) if p.found && t.prowlarr_url.as_deref().is_none_or(|u| u.trim().is_empty()) => format!("{} ({})", tr("Nalezen na tomto počítači", "Found on this computer"), p.url),
-                                Some(_) => tr("Zadaný ručně", "Set by hand").to_string(),
-                                None => tr("Nenalezen: zadej adresu a klíč", "Not found: give its address and key").to_string(),
-                            };
+                            let found = episodist::prowlarr::find(t.prowlarr_url.as_deref(), t.prowlarr_key.as_deref());
+                            let state = self.prowlarr_state.clone().unwrap_or_else(|| tr("Zjišťuji…", "Finding out…").to_string());
                             StackPanel::new()
                                 .grid_row(at(20))
                                 .grid_column(1)
                                 .grid_column_span(2)
                                 .spacing(6.0)
                                 .children(vec![
-                                    TextBlock::new().text(state).opacity(0.8).margin(Thickness::new(0.0, 6.0, 0.0, 0.0)).into(),
+                                    StackPanel::new()
+                                        .orientation(Orientation::Horizontal)
+                                        .spacing(8.0)
+                                        .margin(Thickness::new(0.0, 6.0, 0.0, 0.0))
+                                        .children({
+                                            let mut v: Vec<View> = vec![TextBlock::new().text(state).opacity(0.8).text_wrapping(TextWrapping::Wrap).vertical_alignment(VerticalAlignment::Center).into()];
+                                            if found.is_none() {
+                                                v.push(HyperlinkButton::new().content(tr("Stáhnout Prowlarr", "Download Prowlarr")).on_click(context.callback(|()| Msg::OpenLink("https://prowlarr.com/#downloads-v1-windows"))).into());
+                                            }
+                                            v
+                                        })
+                                        .into(),
                                     TextBox::new()
                                         .placeholder_text(tr("Adresa (jinde: http://nas:9696)", "Address (elsewhere: http://nas:9696)"))
                                         .text(t.prowlarr_url.clone().unwrap_or_default())
@@ -3728,6 +3908,220 @@ impl RenameWindow {
             .on_closed(context.callback(|_: ContentDialogResult| Msg::SettingsClosed))
     }
 
+    /// TVmaze and the rules: the window's (when folders are open), else made now (an empty
+    /// window, for the "Download a show" dialog).
+    fn any_engine(&self) -> Option<Arc<Engine>> {
+        if let Some(e) = &self.engine {
+            return Some(e.clone());
+        }
+        let rules = Rules::new(&self.config.advanced.episode_patterns, &self.config.folders.season_patterns).ok()?;
+        Some(Arc::new(Engine { client: episodist::tvmaze::new_client(false), rules, groups: Vec::new() }))
+    }
+
+    /// The sound's languages a show's video may have (checked by its header); "any": none.
+    fn sound_for(&self, show: &episodist::tvmaze::Show) -> Vec<String> {
+        let original = show.language.as_deref().and_then(episodist::sync::language_code).map(str::to_string);
+        let sounds = &self.config.torrents.prefs.sounds;
+        if sounds.iter().any(|x| x.eq_ignore_ascii_case("any")) {
+            return Vec::new();
+        }
+        sounds
+            .iter()
+            .filter_map(|x| if x.eq_ignore_ascii_case("original") { original.clone() } else { episodist::sync::language_code(x).map(str::to_string) })
+            .chain(original.clone())
+            .collect()
+    }
+
+    /// Sends what the "Download a show" dialog found to the downloading process: each episode
+    /// into its season's folder in the library, named by the format.
+    fn download_new_show(&mut self, context: &ComponentContext<Self>) {
+        use episodist::release::Choice;
+        let Some(n) = &self.new_show else { return };
+        let Some(show) = n.show.clone() else { return };
+        let (Some(root), Some(engine)) = (self.config.library.root.clone(), self.any_engine()) else { return };
+        let library = episodist::plan::Library { root, structure: self.config.library.structure.clone(), move_files: true };
+        let sound = self.sound_for(&show);
+        let languages = self.subtitle_languages();
+        let mut jobs: Vec<Job> = Vec::new();
+        for (&season, hunt) in &n.hunts {
+            // (a season no allowed quality has whole: what there is of it)
+            let part = partial_pick(hunt, season, &self.config.torrents.prefs);
+            let (pack, episodes, missing) = match hunt {
+                Hunt::Done { missing, choice: Choice::Picked { pack, episodes, .. }, .. } => (pack.clone(), episodes.clone(), missing),
+                Hunt::Done { missing, choice: Choice::Incomplete { .. }, .. } if !part.is_empty() => (None, part, missing),
+                _ => continue,
+            };
+            let Some(dir) = episodist::plan::library_dir(&library, &show, season, &engine.rules, self.config.naming.windows_compatible) else { continue };
+            for m in missing {
+                let release = match &pack {
+                    Some(c) => c.release.clone(),
+                    None => match episodes.iter().find(|(e, _)| *e == m.episode) {
+                        Some((_, c)) => c.release.clone(),
+                        None => continue,
+                    },
+                };
+                let part = episodist::naming::release_part(&release.title, "").to_string();
+                let title = if episodist::naming::is_placeholder(&m.title) { "" } else { m.title.as_str() };
+                let vars = episodist::naming::Vars { show: &show.name, year: show.year(), season, episodes: &[m.episode], title, airdate: None, release: &part };
+                let Ok(stem) = episodist::naming::render(&self.template, &vars, self.config.naming.windows_compatible) else { continue };
+                let k = (show.id, season, m.episode);
+                let target = episodist::download::Wanted { season, episode: m.episode, stem: dir.join(stem) };
+                match jobs.iter_mut().find(|j| j.release.title == release.title) {
+                    Some(j) => {
+                        j.keys.push(k);
+                        j.targets.push(target);
+                    }
+                    None => jobs.push(Job { release, alternatives: Vec::new(), show: show.name.clone(), keys: vec![k], targets: vec![target], sound: sound.clone(), languages: languages.clone() }),
+                }
+            }
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        self.job_shows.insert(show.id, show.name.clone());
+        self.new_show = None;
+        let report = context.completion();
+        std::thread::spawn(move || {
+            let sent = if ensure_agent() { episodist::queue::add(&jobs) } else { Err(anyhow::anyhow!("the downloading process cannot be started")) };
+            if let Err(e) = sent {
+                let _ = report.complete(Msg::AgentFailed(format!("{e:#}")));
+            }
+        });
+    }
+
+    /// The "Download a show" dialog: the show by name, its seasons, what is found, Download.
+    fn new_show_view(&self, context: &ViewContext<Self>) -> ContentDialog {
+        use episodist::release::Choice;
+        let empty = NewShow::default();
+        let n = self.new_show.as_ref().unwrap_or(&empty);
+        let mut parts: Vec<View> = Vec::new();
+        // the show: typed, picked from what TVmaze finds
+        let suggestions: Vec<String> = if n.focus { n.found.iter().map(|s| s.label()).collect() } else { Vec::new() };
+        parts.push(
+            Border::new()
+                .on_got_focus(context.callback(|f: FocusEventInfo| if f.state == ElementFocusState::Programmatic { Msg::Nothing } else { Msg::NewShowFocus(true) }))
+                .on_lost_focus(context.callback(|_| Msg::NewShowFocus(false)))
+                .content(
+                    AutoSuggestBox::new()
+                        .placeholder_text(tr("Název seriálu", "The show's name"))
+                        .text(n.text.clone())
+                        .items_source(suggestions)
+                        .on_text_changed(context.callback(|t: std::rc::Rc<str>| Msg::NewShowText(t.to_string())))
+                        .on_suggestion_chosen(context.callback(|t: std::rc::Rc<str>| Msg::NewShowPick(t.to_string()))),
+                )
+                .into(),
+        );
+        if self.config.library.root.is_none() {
+            parts.push(
+                TextBlock::new()
+                    .text(tr("Nejdřív nastav knihovnu (Nastavení → Knihovna): díly se stahují do ní.", "Set the library first (Settings → Library): episodes are downloaded into it."))
+                    .text_wrapping(TextWrapping::Wrap)
+                    .foreground(ThemeBrush::SystemCritical)
+                    .into(),
+            );
+        }
+        if n.busy {
+            parts.push(ProgressRing::new().is_active(true).width(20.0).height(20.0).horizontal_alignment(HorizontalAlignment::Left).into());
+        }
+        if let Some(e) = &n.error {
+            parts.push(TextBlock::new().text(note_text(e)).text_wrapping(TextWrapping::Wrap).foreground(ThemeBrush::SystemCritical).into());
+        }
+        // its seasons (aired episodes), each with what was found for it
+        let mut episodes_to_get = 0usize;
+        for (season, list) in &n.seasons {
+            let season = *season;
+            let count = match (czech(), list.len()) {
+                (true, 1) => "1 díl".to_string(),
+                (true, n @ 2..=4) => format!("{n} díly"),
+                (true, n) => format!("{n} dílů"),
+                (false, 1) => "1 episode".to_string(),
+                (false, n) => format!("{n} episodes"),
+            };
+            let label = format!("{} ({count})", seasons_label(&[season], true, self.season_folders()));
+            parts.push(
+                CheckBox::new()
+                    .is_checked(n.chosen.contains(&season))
+                    .content(label)
+                    .on_is_checked_changed(context.callback(move |v: Option<bool>| Msg::NewShowSeason(season, v.unwrap_or(false))))
+                    .into(),
+            );
+            let note: Option<(String, bool)> = match n.hunts.get(&season) {
+                None => None,
+                Some(Hunt::Searching) => Some((tr("Hledám…", "Looking…").to_string(), false)),
+                Some(Hunt::Complete) => Some((tr("Nic nechybí.", "Nothing is missing.").to_string(), false)),
+                Some(Hunt::Failed(why)) => Some((note_text(why), true)),
+                Some(Hunt::Done { missing, choice, language, .. }) => match choice {
+                    Choice::Picked { pack: Some(c), doubts, .. } => {
+                        episodes_to_get += missing.len();
+                        let info = &c.info;
+                        let desc = [info.quality, info.source, info.codec].into_iter().flatten().collect::<Vec<_>>().join(" ");
+                        let mut t = format!("{} {} ({desc})", tr("Celá řada:", "Whole season:"), c.release.title);
+                        if !doubts.is_empty() {
+                            t += &format!("\n{} {}", tr("Pozor:", "Note:"), doubts.iter().map(doubt_text).collect::<Vec<_>>().join(", "));
+                        }
+                        let _ = language;
+                        Some((t, false))
+                    }
+                    Choice::Picked { episodes, doubts, .. } => {
+                        episodes_to_get += episodes.len();
+                        let mut groups: Vec<String> = episodes.iter().filter_map(|(_, c)| c.info.group.clone()).collect();
+                        groups.sort();
+                        groups.dedup();
+                        let mut t = format!("{} {} {}, {}", episodes.len(), tr("z", "of"), episodes_of(missing.len()), groups.join(", "));
+                        if !doubts.is_empty() {
+                            t += &format!("\n{} {}", tr("Pozor:", "Note:"), doubts.iter().map(doubt_text).collect::<Vec<_>>().join(", "));
+                        }
+                        Some((t, false))
+                    }
+                    Choice::Incomplete { .. } => {
+                        let part = partial_pick(n.hunts.get(&season).unwrap(), season, &self.config.torrents.prefs);
+                        if part.is_empty() {
+                            Some((tr("Nenalezeno v povolené kvalitě.", "Not found in an allowed quality.").to_string(), true))
+                        } else {
+                            episodes_to_get += part.len();
+                            let quality = part[0].1.info.quality.clone().unwrap_or_default();
+                            let lacking: Vec<String> = missing.iter().map(|m| m.episode).filter(|e| !part.iter().any(|(p, _)| p == e)).map(|e| e.to_string()).collect();
+                            Some((format!("{} {} {} ({quality}), {} {}", part.len(), tr("z", "of"), episodes_of(missing.len()), tr("chybí", "missing"), lacking.join(", ")), false))
+                        }
+                    }
+                },
+            };
+            if let Some((t, bad)) = note {
+                let tb = TextBlock::new().text(t).text_wrapping(TextWrapping::Wrap).margin(Thickness::new(28.0, -6.0, 0.0, 4.0)).opacity(0.8);
+                parts.push(if bad { tb.foreground(ThemeBrush::SystemCritical).into() } else { tb.into() });
+            }
+        }
+        let can_find = n.show.is_some() && !n.chosen.is_empty() && !n.hunts.values().any(|h| matches!(h, Hunt::Searching));
+        let buttons = StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(8.0)
+            .horizontal_alignment(HorizontalAlignment::Right)
+            .margin(Thickness::new(0.0, 16.0, 0.0, 0.0))
+            .children(vec![
+                Button::new().min_width(SETTINGS_BUTTON).content(tr("Najít", "Find")).is_enabled(can_find).on_click(context.callback(|()| Msg::NewShowFind)).into(),
+                Button::new()
+                    .min_width(SETTINGS_BUTTON)
+                    .style(ButtonStyle::Accent)
+                    .content(if episodes_to_get > 0 { format!("{} ({episodes_to_get})", tr("Stáhnout", "Download")) } else { tr("Stáhnout", "Download").to_string() })
+                    .is_enabled(episodes_to_get > 0 && self.config.library.root.is_some())
+                    .on_click(context.callback(|()| Msg::NewShowDownload))
+                    .into(),
+                Button::new().min_width(SETTINGS_BUTTON).content(tr("Zavřít", "Close")).on_click(context.callback(|()| Msg::NewShowClose)).into(),
+            ] as Vec<View>);
+        ContentDialog::new()
+            .is_open(true)
+            .title(tr("Stáhnout seriál", "Download a show"))
+            .content(
+                Grid::new().width(460.0).rows([GridLength::Auto, GridLength::Auto]).children((
+                    ScrollViewer::new()
+                        .max_height((self.height - 200.0).max(160.0))
+                        .content(StackPanel::new().spacing(10.0).children(parts)),
+                    buttons.grid_row(1),
+                )),
+            )
+            .on_closed(context.callback(|_: ContentDialogResult| Msg::NewShowClose))
+    }
+
     /// The own format, typed right where the format box is: the box, Use / ✕, the name it makes.
     fn custom_view(&self, text: &str, context: &ViewContext<Self>) -> View {
         let valid = validate(text);
@@ -3798,7 +4192,10 @@ impl Component for RenameWindow {
             unchecked: Vec::new(),
             others_on: HashSet::new(),
             groups_text: (None, None),
+            new_show: None,
             autostart: false,
+            prowlarr_here: episodist::prowlarr::find(None, None).is_some(),
+            prowlarr_state: None,
             lang_focus: false,
             lang_text: String::new(),
             ignored: Vec::new(),
@@ -3866,6 +4263,7 @@ impl Component for RenameWindow {
             chosen: HashMap::new(),
             loading: false,
             error: None,
+            info: None,
             changing: None,
             width: 780.0,
             height: 540.0,
@@ -3993,6 +4391,7 @@ impl Component for RenameWindow {
                 self.pending.clear();
                 self.engine = None;
                 self.error = None;
+                self.info = None;
                 self.notice = None;
                 self.changing = None;
                 self.open.clear();
@@ -4436,6 +4835,7 @@ impl Component for RenameWindow {
             Msg::SettingsOpen => {
                 self.cache_size = episodist::tvmaze::cache_size();
                 self.autostart = crate::autostart::enabled();
+                self.check_prowlarr(context);
                 for site in ["titulky.com", "opensubtitles.com"] {
                     let l = self.logins.entry(site).or_default();
                     l.logged_in = episodist::secrets::load(site).ok().flatten().map(|(user, _)| user);
@@ -4690,6 +5090,119 @@ impl Component for RenameWindow {
             }
             Msg::Inside(None) => {}
             Msg::LangFocus(on) => self.lang_focus = on,
+            Msg::NewShowOpen => self.new_show = Some(NewShow::default()),
+            Msg::NewShowClose => self.new_show = None,
+            Msg::NewShowFocus(on) => {
+                if let Some(n) = &mut self.new_show {
+                    n.focus = on;
+                }
+            }
+            Msg::NewShowText(t) => {
+                let Some(n) = &mut self.new_show else { return };
+                n.text = t.clone();
+                // TVmaze asked for shows of that name (a few letters at least)
+                if t.trim().chars().count() >= 2
+                    && let Some(engine) = self.any_engine()
+                {
+                    let report = context.completion();
+                    std::thread::spawn(move || {
+                        let found = engine.client.search(t.trim()).unwrap_or_default();
+                        let _ = report.complete(Msg::NewShowFound(Arc::new(Mutex::new(Some(found)))));
+                    });
+                }
+            }
+            Msg::NewShowFound(slot) => {
+                if let (Some(n), Some(found)) = (&mut self.new_show, take(&slot)) {
+                    n.found = found;
+                }
+            }
+            Msg::NewShowPick(label) => {
+                let Some(n) = &mut self.new_show else { return };
+                let Some(show) = n.found.iter().find(|s| s.label() == label).cloned() else { return };
+                n.text = show.label();
+                n.show = Some(show.clone());
+                n.seasons.clear();
+                n.chosen.clear();
+                n.hunts.clear();
+                n.error = None;
+                n.busy = true;
+                if let Some(engine) = self.any_engine() {
+                    let report = context.completion();
+                    std::thread::spawn(move || {
+                        let e = engine.client.episodes(show.id).map_err(|e| format!("TVmaze: {e:#}"));
+                        let _ = report.complete(Msg::NewShowEpisodes(Arc::new(Mutex::new(Some(e)))));
+                    });
+                }
+            }
+            Msg::NewShowEpisodes(slot) => {
+                let Some(n) = &mut self.new_show else { return };
+                n.busy = false;
+                match take(&slot) {
+                    Some(Ok(episodes)) => {
+                        let today = episodist::plan::days_ago(0);
+                        let mut seasons: Vec<(u32, Vec<(u32, String)>)> = Vec::new();
+                        for e in episodes.iter().filter(|e| e.airdate.as_deref().is_some_and(|d| d <= today.as_str())) {
+                            let Some(number) = e.number else { continue };
+                            match seasons.iter_mut().find(|(s, _)| *s == e.season) {
+                                Some((_, list)) => list.push((number, e.name.clone())),
+                                None => seasons.push((e.season, vec![(number, e.name.clone())])),
+                            }
+                        }
+                        seasons.sort_by_key(|(s, _)| *s);
+                        // (season 0: specials, not offered)
+                        seasons.retain(|(s, _)| *s > 0);
+                        n.seasons = seasons;
+                    }
+                    Some(Err(e)) => n.error = Some(e),
+                    None => {}
+                }
+            }
+            Msg::NewShowSeason(season, on) => {
+                if let Some(n) = &mut self.new_show {
+                    if on {
+                        n.chosen.insert(season);
+                    } else {
+                        n.chosen.remove(&season);
+                    }
+                    n.hunts.remove(&season);
+                }
+            }
+            Msg::NewShowFind => {
+                let engine = self.any_engine();
+                let (Some(engine), Some(n)) = (engine, &mut self.new_show) else { return };
+                let Some(show) = n.show.clone() else { return };
+                let mut seasons: Vec<u32> = n.chosen.iter().copied().collect();
+                seasons.sort_unstable();
+                for s in &seasons {
+                    n.hunts.insert(*s, Hunt::Searching);
+                }
+                // what the library has of the show already (its season folders): not again
+                let present: HashMap<u32, Vec<u32>> = HashMap::new();
+                let prowlarr = episodist::prowlarr::find(self.config.torrents.prowlarr_url.as_deref(), self.config.torrents.prowlarr_key.as_deref());
+                let prefs = self.config.torrents.prefs.clone();
+                let report = context.completion();
+                std::thread::spawn(move || {
+                    let tell = |season: u32, h: Hunt| {
+                        let _ = report.clone().complete(Msg::NewShowHunted(Arc::new(Mutex::new(Some((season, h))))));
+                    };
+                    hunt_seasons(&engine, &show, &seasons, &present, &HashMap::new(), prowlarr.as_ref(), &prefs, &tell);
+                });
+            }
+            Msg::NewShowHunted(slot) => {
+                if let (Some(n), Some((season, h))) = (&mut self.new_show, take(&slot)) {
+                    n.hunts.insert(season, h);
+                }
+            }
+            Msg::NewShowDownload => self.download_new_show(context),
+            Msg::TorrentsOn(on) => {
+                self.config.torrents.enabled = Some(on);
+                let _ = self.config.save(&self.config_path);
+                self.check_prowlarr(context);
+            }
+            Msg::ProwlarrState(s) => self.prowlarr_state = Some(s),
+            Msg::OpenLink(url) => {
+                let _ = std::process::Command::new("explorer").arg(url).spawn();
+            }
             Msg::Autostart(on) => {
                 let done = if on { crate::autostart::enable() } else { crate::autostart::disable() };
                 match done {
@@ -4916,6 +5429,16 @@ impl Component for RenameWindow {
             ));
             // Empty the window, to start again with other folders.
             header_parts.push(tool(5, "\u{E894}", tr("Vyprázdnit", "Empty"), None, !self.loading && !self.moving, || Msg::Clear));
+        }
+        // Download a show (when that is on): an icon by Settings'
+        if self.torrents_on() {
+            header_parts.push(
+                Button::new()
+                    .content(StackPanel::new().orientation(Orientation::Horizontal).children((FontIcon::new().glyph("\u{E896}").font_size(14.0), TextBlock::new().text(""))))
+                    .on_click(context.callback(|()| Msg::NewShowOpen))
+                    .is_enabled(!self.moving)
+                    .tip(tr("Stáhnout seriál…", "Download a show…")),
+            );
         }
         // Settings: only an icon (not used often)
         header_parts.push(
@@ -5501,10 +6024,11 @@ impl Component for RenameWindow {
                                     // the name shortened (…) when there is no room, ✎ and ⟳ always there
                                     Grid::new()
                                         .horizontal_alignment(HorizontalAlignment::Left)
-                                        .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
+                                        .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto, GridLength::Auto])
                                         .column_spacing(4.0)
                                         .vertical_alignment(VerticalAlignment::Center)
                                         .children((
+                                            self.find_button(&seasons, 3, context),
                                             TextBlock::new()
                                                 .text(name)
                                                 .font_weight(FontWeight::SEMI_BOLD)
@@ -5603,7 +6127,7 @@ impl Component for RenameWindow {
                         // name, ✎ and ⟳ right after; as wide as that, at most all there is (then
                         // the name is shortened with …, ✎ and ⟳ stay)
                         .horizontal_alignment(HorizontalAlignment::Left)
-                        .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto, GridLength::Auto, GridLength::Auto])
+                        .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto, GridLength::Auto, GridLength::Auto, GridLength::Auto])
                         .column_spacing(4.0)
                         .vertical_alignment(VerticalAlignment::Center)
                         .children((
@@ -5616,8 +6140,9 @@ impl Component for RenameWindow {
                                     ([s], Some(show)) => self.season_release(show.id, *s, context),
                                     _ => None,
                                 };
-                                match chooser { Some(v) => Border::new().grid_column(4).content(v), None => Border::new().grid_column(4) }
+                                match chooser { Some(v) => Border::new().grid_column(5).content(v), None => Border::new().grid_column(5) }
                             },
+                            self.find_button(&[g], 4, context),
                             TextBlock::new()
                                 .text(name)
                                 .font_weight(FontWeight::SEMI_BOLD)
@@ -6357,15 +6882,24 @@ impl Component for RenameWindow {
                                             heading.into(),
                                             ProgressBar::new().maximum(total.max(1) as f64).value(done as f64).into(),
                                         ] as Vec<View>),
+                                    // ⏸ / ▶ (go on), 🗑 (cancel): icons as large as each other
                                     Button::new()
                                         .grid_column(2)
-                                        .min_width(110.0)
-                                        .content(if paused { tr("Pokračovat", "Go on") } else { tr("Pozastavit", "Pause") })
-                                        .on_click(context.callback(move |()| Msg::DownloadPause(pause_keys.clone(), !paused))),
+                                        .width(BUTTON_HEIGHT)
+                                        .height(BUTTON_HEIGHT)
+                                        .padding(Thickness::uniform(0.0))
+                                        .content(FontIcon::new().glyph(if paused { "\u{E768}" } else { "\u{E769}" }).font_size(14.0))
+                                        .on_click(context.callback(move |()| Msg::DownloadPause(pause_keys.clone(), !paused)))
+                                        .tip(if paused { tr("Pokračovat ve stahování", "Go on downloading") } else { tr("Pozastavit stahování", "Pause the downloads") }),
                                     Button::new()
                                         .grid_column(3)
-                                        .content(tr("Zrušit", "Cancel"))
-                                        .on_click(context.callback(move |()| Msg::DownloadCancel(cancel_keys.clone()))),
+                                        .width(BUTTON_HEIGHT)
+                                        .height(BUTTON_HEIGHT)
+                                        .padding(Thickness::uniform(0.0))
+                                        // (a bin: what came is removed)
+                                        .content(FontIcon::new().glyph("\u{E74D}").font_size(14.0))
+                                        .on_click(context.callback(move |()| Msg::DownloadCancel(cancel_keys.clone())))
+                                        .tip(tr("Zrušit stahování (co se stáhlo, se smaže)", "Cancel the downloads (what came is removed)")),
                                 )),
                         )
                         .into(),
@@ -6618,12 +7152,17 @@ impl Component for RenameWindow {
             .is_open(self.error.is_some())
             .is_closable(false);
 
+        let info = InfoBar::new()
+            .severity(InfoBarSeverity::Informational)
+            .message(self.info.clone().unwrap_or_default())
+            .is_open(self.info.is_some() && self.error.is_none())
+            .is_closable(false);
         let notice = InfoBar::new()
             .severity(InfoBarSeverity::Success)
             .message(self.notice.clone().unwrap_or_default())
             .is_open(self.notice.is_some() && self.error.is_none())
             .is_closable(false);
-        let error = StackPanel::new().grid_row(3).children((error, notice));
+        let error = StackPanel::new().grid_row(3).children((error, info, notice));
         // The first time (no menu entry yet): offer to add it. "No" is remembered; Settings can
         // add it later.
         let offer: View = if self.menu == Some(false) && !self.config.menu_offer_dismissed {
@@ -6696,7 +7235,13 @@ impl Component for RenameWindow {
                 })
             })
             .content(root);
-        let root: View = if self.settings { root.content_dialog(self.settings_view(context)) } else { root.into() };
+        let root: View = if self.settings {
+            root.content_dialog(self.settings_view(context))
+        } else if self.new_show.is_some() {
+            root.content_dialog(self.new_show_view(context))
+        } else {
+            root.into()
+        };
         // Mica: the window takes a tint of the desktop, like Notepad or Settings.
         context.window_visuals(WindowVisuals::new().backdrop(SystemBackdrop::Mica).theme(theme()));
         // the title bar with the program's icon (the taskbar takes it from the program itself)

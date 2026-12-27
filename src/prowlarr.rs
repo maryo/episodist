@@ -133,6 +133,21 @@ impl Prowlarr {
         }
     }
 
+    /// How many of its indexers (the sources it searches) are on.
+    pub fn indexers(&self) -> Result<usize> {
+        #[derive(serde::Deserialize)]
+        struct Indexer {
+            enable: bool,
+        }
+        let list: Vec<Indexer> = match Self::agent().get(&format!("{}/api/v1/indexer", self.url)).set("X-Api-Key", &self.key).call() {
+            Ok(r) => r.into_json()?,
+            Err(ureq::Error::Status(401, _)) => bail!("Prowlarr refused the API key"),
+            Err(ureq::Error::Status(code, _)) => bail!("Prowlarr answered {code}"),
+            Err(e) => return Err(anyhow::Error::new(e)).with_context(|| format!("Prowlarr does not answer at {}", self.url)),
+        };
+        Ok(list.iter().filter(|i| i.enable).count())
+    }
+
     /// Searches all of Prowlarr's indexers: `kind` "tvsearch" (with `query`'s IDs and numbers)
     /// or "search" (text). Torrents only (Usenet results left out), most seeders first.
     pub fn search(&self, query: &str, kind: &str) -> Result<Vec<Release>> {
