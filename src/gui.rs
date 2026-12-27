@@ -2487,6 +2487,29 @@ impl RenameWindow {
     /// Whether `item`'s subtitles have something to be compared with: a timing source chosen
     /// or marked there, or text subtitles of its own (not forced; whole or not is told only when
     /// read).
+    /// Whether `item` is subtitles in a row of their own (from a subfolder) that are the timing
+    /// source of their episode's video.
+    fn is_own_source(&self, plan: &GroupPlan, item: &episodist::plan::Item) -> bool {
+        if is_video(&item.src) {
+            return false;
+        }
+        // a VobSub's .sub: as its .idx
+        let idx;
+        let sub: &Path = if item.src.extension().is_some_and(|e| e.eq_ignore_ascii_case("sub")) && episodist::sync::is_whole_vobsub(&item.src.with_extension("idx")) {
+            idx = item.src.with_extension("idx");
+            &idx
+        } else {
+            &item.src
+        };
+        let episode = item.episode.as_ref().map(|e| (e.season, e.episodes.clone()));
+        episode.is_some()
+            && plan
+                .items
+                .iter()
+                .filter(|v| is_video(&v.src) && v.episode.as_ref().map(|e| (e.season, e.episodes.clone())) == episode)
+                .any(|v| self.is_source(plan, v, sub))
+    }
+
     fn has_source(&self, plan: &GroupPlan, item: &episodist::plan::Item) -> bool {
         item.companions.iter().any(|c| self.is_source(plan, item, &c.from))
             || self.header_tracks.get(&item.src).is_some_and(|t| t.iter().any(|t| t.text && !t.forced))
@@ -3276,7 +3299,7 @@ impl RenameWindow {
                             ])
                             .selected_index(Some(language))
                             .on_selection_changed(context.callback(Msg::Language)).grid_row(at(3)).grid_column(1).horizontal_alignment(HorizontalAlignment::Stretch).into()),
-                        (4, heading(tr("Jazyky titulků", "Subtitles in")).grid_row(at(4)).vertical_alignment(VerticalAlignment::Center).into()),
+                        (4, heading(tr("Jazyky titulků", "Subtitles in")).grid_row(at(4)).vertical_alignment(VerticalAlignment::Top).margin(Thickness::new(0.0, 6.0, 0.0, 0.0)).into()),
                         (4, {
                             // the languages wanted, the first the most (its subtitles go without a
                             // code): each with ✕, then one more to add
@@ -3339,13 +3362,27 @@ impl RenameWindow {
                                     )))
                                     .into(),
                             );
+                            // in lines as wide as there is room (no panel wraps things of their own
+                            // widths): each chip's width told from its name, the box last
+                            const ROOM: f64 = 320.0;
+                            let mut widths: Vec<f64> = chosen.iter().map(|l| name(l).chars().count() as f64 * 6.5 + 40.0).collect();
+                            widths.push(160.0);
+                            let mut lines: Vec<Vec<View>> = vec![Vec::new()];
+                            let mut used = 0.0;
+                            for (part, w) in parts.into_iter().zip(widths) {
+                                if used > 0.0 && used + 8.0 + w > ROOM {
+                                    lines.push(Vec::new());
+                                    used = 0.0;
+                                }
+                                used += if used > 0.0 { 8.0 + w } else { w };
+                                lines.last_mut().unwrap().push(part);
+                            }
                             StackPanel::new()
                                 .grid_row(at(4))
                                 .grid_column(1)
                                 .grid_column_span(2)
-                                .orientation(Orientation::Horizontal)
                                 .spacing(8.0)
-                                .children(parts)
+                                .children(lines.into_iter().map(|l| -> View { StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children(l).into() }).collect::<Vec<View>>())
                                 .tip(wrap(tr(
                                     "Stahují se titulky ve všech těchto jazycích. První má přednost: když jsou kódy jazyka vynechané, dostanou název bez kódu titulky v prvním z nich, které díl má.",
                                     "Subtitles are downloaded in all these languages. The first comes first: with language codes left out, the subtitles in the first of them an episode has go without a code.",
@@ -5423,7 +5460,10 @@ impl Component for RenameWindow {
                             if let Status::Missing(why) = &status {
                                 notes.push((Level::Warning, note_text(why)));
                             }
+                            // subtitles of their own (from a subfolder) that are their video's
+                            // timing source: the pin
                             icon = match status {
+                                _ if notes.is_empty() && self.is_own_source(plan, item) => Some(pin()),
                                 Status::Busy(why) if notes.is_empty() => Some(ring(why)),
                                 _ if notes.is_empty() => None,
                                 _ => mark(notes, false),
@@ -5453,6 +5493,7 @@ impl Component for RenameWindow {
                         let (codes, tip) = self.inside_badges(item);
                         // (subtitles inside the video: badges after its name)
                         let icon = match self.video_status(item) {
+                            _ if self.is_own_source(plan, item) => Some(pin()),
                             Status::Busy(why) => Some(ring(why)),
                             Status::Missing(why) => mark(vec![(Level::Warning, note_text(&why))], false),
                             Status::Done | Status::Open => None,

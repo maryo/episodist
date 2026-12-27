@@ -741,6 +741,10 @@ fn plan_file(src: &Path, kind: MediaKind, ctx: &FileCtx, opts: &Options, taken: 
         // the most wanted language this episode's subtitles are in: those go without a code
         let present: Vec<String> = subs.iter().filter_map(|s| crate::subtitles::subtitle_language(s)).collect();
         let best = crate::subtitles::best_language(&present, &opts.languages);
+        // the best language's last: others named without a code (there before) take theirs
+        // first, and leave that name to it
+        let mut subs = subs;
+        subs.sort_by_key(|s| crate::subtitles::subtitle_language(s).is_some_and(|l| Some(&l) == best.as_ref()));
         for sub in subs {
             let rest = file_name(&sub)[prefix.len()..].to_string();
             let (rest_stem, sub_ext) = rest.rsplit_once('.').unwrap_or(("", rest.as_str()));
@@ -751,7 +755,12 @@ fn plan_file(src: &Path, kind: MediaKind, ctx: &FileCtx, opts: &Options, taken: 
             let (candidates, numbered) = subtitle_names(&new_stem, &sub_tags, sub_ext, mode);
             match place_as(&sub, candidates, &numbered, taken) {
                 // also when named right already (its timing may still need fixing)
-                Ok((to, clash)) => companions.push(Companion { from: sub, to, checked: true, clash }),
+                Ok((to, clash)) => {
+                    if key(&to) != key(&sub) {
+                        taken.insert(vacated(&sub));
+                    }
+                    companions.push(Companion { from: sub, to, checked: true, clash })
+                }
                 Err(why) => return skip(why),
             }
         }
@@ -885,7 +894,8 @@ fn place(
         if taken.contains(&key(&p)) {
             continue;
         }
-        let clash = if !p.exists() {
+        // (a file there that is itself renamed away in this plan leaves the name free)
+        let clash = if !p.exists() || taken.contains(&vacated(&p)) {
             in_way.clone().map_or(Clash::None, Clash::KeptBoth)
         } else if fsops::same_content(src, &p) {
             Clash::Same(p.clone())
@@ -903,6 +913,11 @@ fn place(
 
 fn key(p: &Path) -> String {
     p.to_string_lossy().to_lowercase()
+}
+
+/// How a file renamed away in a plan is noted among the names taken: its old name is free.
+fn vacated(p: &Path) -> String {
+    format!("vacated:{}", key(p))
 }
 
 /// What the checked files need: renames and moves (replacing a file there when chosen so), and
@@ -1078,6 +1093,26 @@ mod tests {
         let names = vec!["06 - Title.mkv".to_string()];
         let (p, _) = place(&dir.join("new.mkv"), &dir, names, &|n| format!("06 - Title ({n}).mkv"), OnConflict::Replace, &mut taken).unwrap();
         assert_eq!(p, dir.join("06 - Title (2).mkv"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_name_left_is_free() {
+        let dir = std::env::temp_dir().join(format!("episodist-vacated-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("06 - Title.srt"), "english").unwrap();
+        std::fs::write(dir.join("06 - Title.cs.srt"), "czech").unwrap();
+        let mut taken = HashSet::new();
+        // the English ones take their code first …
+        let (names, numbered) = subtitle_names("06 - Title", &["en"], "srt", SubtitleLanguage::Keep);
+        let (en, _) = place(&dir.join("06 - Title.srt"), &dir, names, &numbered, OnConflict::KeepBoth, &mut taken).unwrap();
+        assert_eq!(en, dir.join("06 - Title.en.srt"));
+        taken.insert(vacated(&dir.join("06 - Title.srt")));
+        // … and the Czech ones get the name without a code, nothing in the way
+        let (names, numbered) = subtitle_names("06 - Title", &["cs"], "srt", SubtitleLanguage::Remove);
+        let (cs, clash) = place(&dir.join("06 - Title.cs.srt"), &dir, names, &numbered, OnConflict::KeepBoth, &mut taken).unwrap();
+        assert_eq!((cs, clash), (dir.join("06 - Title.srt"), Clash::None));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
