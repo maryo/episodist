@@ -287,6 +287,45 @@ const SETTINGS_BUTTON: f64 = 120.0;
 const BUTTON_HEIGHT: f64 = 32.0;
 
 /// An icon with a tooltip: in a see-through box (the icon alone does not catch the mouse).
+/// A release (or a choice) as text with a small ▾, as high as a row: a click opens `menu`.
+fn chooser(text: &str, menu: Menu) -> View {
+    Button::new()
+        .style(ButtonStyle::Subtle)
+        .padding(Thickness::new(4.0, 0.0, 4.0, 0.0))
+        // its text where a plain one would be (only the hover's background reaches out)
+        .margin(Thickness::new(-4.0, 0.0, 0.0, 0.0))
+        .min_height(0.0)
+        .height(24.0)
+        .horizontal_alignment(HorizontalAlignment::Left)
+        .content(
+            Grid::new()
+                .columns([GridLength::STAR, GridLength::Auto])
+                .column_spacing(6.0)
+                .children((
+                    TextBlock::new().text(text.to_string()).text_trimming(TextTrimming::CharacterEllipsis).vertical_alignment(VerticalAlignment::Center),
+                    FontIcon::new().grid_column(1).glyph("\u{E70D}").font_size(10.0).opacity(0.7).vertical_alignment(VerticalAlignment::Center),
+                )),
+        )
+        .menu(menu)
+}
+
+/// The groups releases of a season are from: (group, "1080p WEB-DL H.264", how many of
+/// `episodes` it has), most episodes first, then as `ranked` has them.
+fn season_groups(ranked: &[episodist::release::Candidate], episodes: &[u32]) -> Vec<(String, String, usize)> {
+    let mut out: Vec<(String, String, usize)> = Vec::new();
+    for c in ranked {
+        let Some(g) = c.info.group.clone() else { continue };
+        if out.iter().any(|(x, ..)| x.eq_ignore_ascii_case(&g)) {
+            continue;
+        }
+        let n = episodes.iter().filter(|e| ranked.iter().any(|d| d.info.episodes.contains(e) && d.info.group.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(&g)))).count();
+        let desc = [c.info.quality, c.info.source, c.info.codec].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        out.push((g, desc, n));
+    }
+    out.sort_by_key(|(_, _, n)| std::cmp::Reverse(*n));
+    out
+}
+
 /// A doubt in words.
 fn doubt_text(d: &episodist::release::Doubt) -> String {
     use episodist::release::Doubt;
@@ -1093,9 +1132,10 @@ enum Msg {
     Hunted(Slot<((u64, u32), Hunt)>),
     /// A missing episode (show, season, episode) checked or not
     HuntCheck((u64, u32, u32), bool),
-    /// Another release chosen for a missing episode (its title): for the season's others too,
-    /// of the same group, when it has them
+    /// Another release chosen for a missing episode (its title): for that one alone
     HuntPick((u64, u32, u32), String),
+    /// A group chosen for a season: its release of each missing episode (those it has)
+    HuntPickAll(Vec<((u64, u32, u32), String)>),
     /// Download the missing episodes checked
     Download,
     /// How a download goes (its episodes)
@@ -3811,27 +3851,17 @@ impl Component for RenameWindow {
                     self.hunt_on.remove(&k);
                 }
             }
-            Msg::HuntPick(k, title) => {
-                let (show, season, _) = k;
-                if let Some(Hunt::Done { missing, found, show: name, language, .. }) = self.hunts.get(&(show, season)).cloned() {
-                    let numbers: Vec<u32> = missing.iter().map(|m| m.episode).collect();
-                    let ranked = episodist::release::ranked(&found, &name, language.as_deref(), season, &numbers, &self.config.torrents.prefs);
-                    let group = ranked.iter().find(|c| c.release.title == title).and_then(|c| c.info.group.clone());
-                    self.hunt_pick.insert(k, title.clone());
+            Msg::HuntPickAll(list) => {
+                for (k, title) in list {
+                    self.hunt_pick.insert(k, title);
                     self.hunt_on.insert(k);
-                    // the season's others: the same group's, when it has them (one group)
-                    if let Some(g) = group {
-                        for m in &missing {
-                            let o = (show, season, m.episode);
-                            if o == k || self.downloads.contains_key(&o) {
-                                continue;
-                            }
-                            if let Some(c) = ranked.iter().find(|c| c.info.episodes.contains(&m.episode) && c.info.group.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(&g))) {
-                                self.hunt_pick.insert(o, c.release.title.clone());
-                            }
-                        }
-                    }
                 }
+            }
+            Msg::HuntPick(k, title) => {
+                // that episode alone (one not there may be taken from another group); checked: the
+                // user chose it
+                self.hunt_pick.insert(k, title);
+                self.hunt_on.insert(k);
             }
             Msg::Download => self.start_downloads(context),
             Msg::Downloaded(slot) => {
@@ -5124,6 +5154,52 @@ impl Component for RenameWindow {
                             let numbers: Vec<u32> = missing.iter().map(|m| m.episode).collect();
                             // the releases to choose from, best first (with what speaks against each)
                             let ranked = episodist::release::ranked(found, show_name, language.as_deref(), season, &numbers, &self.config.torrents.prefs);
+                            // the season's release (its group), when there is a choice for several episodes
+                            let groups = season_groups(&ranked, &numbers);
+                            let open: Vec<u32> = numbers.iter().copied().filter(|e| !self.downloads.contains_key(&(show, season, *e))).collect();
+                            if open.len() > 1 && groups.len() > 1 {
+                                row += 1;
+                                cells.push(line(row));
+                                // the group most episodes are taken from now
+                                let now_groups: Vec<Option<String>> = open
+                                    .iter()
+                                    .map(|&e| self.hunt_taken(hunt, (show, season, e)).and_then(|(r, _)| episodist::release::read(&r.title).group))
+                                    .collect();
+                                let current = groups.iter().map(|(g, ..)| g.clone()).max_by_key(|g| now_groups.iter().filter(|x| x.as_deref() == Some(g.as_str())).count());
+                                let label = |(g, desc, n): &(String, String, usize)| format!("{g}  ·  {desc}  ·  {} {n}/{}", tr("díly", "episodes"), numbers.len());
+                                let shown = groups.iter().find(|x| Some(&x.0) == current.as_ref()).map(label).unwrap_or_default();
+                                let items: Vec<MenuItem> = groups.iter().enumerate().map(|(i, x)| MenuItem::item(i, if Some(&x.0) == current.as_ref() { format!("✓  {}", label(x)) } else { label(x) })).collect();
+                                let picks: Vec<Vec<((u64, u32, u32), String)>> = groups
+                                    .iter()
+                                    .map(|(g, ..)| {
+                                        open.iter()
+                                            .filter_map(|&e| {
+                                                let c = ranked.iter().find(|c| c.info.episodes.contains(&e) && c.info.group.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(g)))?;
+                                                Some(((show, season, e), c.release.title.clone()))
+                                            })
+                                            .collect()
+                                    })
+                                    .collect();
+                                let menu = Menu::new(items, context.callback(move |key: Key| match (0..picks.len()).find(|i| key == Key::from(*i)) {
+                                    Some(i) => Msg::HuntPickAll(picks[i].clone()),
+                                    None => Msg::Nothing,
+                                }));
+                                cells.push(
+                                    Grid::new()
+                                        .columns([GridLength::Auto, GridLength::STAR])
+                                        .column_spacing(8.0)
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .children((
+                                            TextBlock::new().text(tr("Vydání pro sérii:", "Release for the season:")).opacity(0.7).vertical_alignment(VerticalAlignment::Center),
+                                            Border::new().grid_column(1).content(chooser(&shown, menu)),
+                                        ))
+                                        .grid_row(row)
+                                        .grid_column(2)
+                                        .grid_column_span(3)
+                                        .margin(Thickness::new(indent + 20.0, 0.0, 0.0, 0.0))
+                                        .into(),
+                                );
+                            }
                             for m in missing {
                                 let k = (show, season, m.episode);
                                 row += 1;
@@ -5146,16 +5222,17 @@ impl Component for RenameWindow {
                                             })
                                             .collect();
                                         let titles: Vec<String> = of_episode.iter().map(|c| c.release.title.clone()).collect();
-                                        let at = titles.iter().position(|t| t == &r.title);
-                                        ComboBox::new()
-                                            .items_source(labels)
-                                            .selected_index(at)
-                                            .horizontal_alignment(HorizontalAlignment::Stretch)
-                                            .on_selection_changed(context.callback(move |i: Option<usize>| match i.and_then(|i| titles.get(i)) {
-                                                Some(t) => Msg::HuntPick(k, t.clone()),
-                                                None => Msg::Nothing,
-                                            }))
-                                            .into()
+                                        let current = r.title.clone();
+                                        // the release as text with ▾ (as high as the rows): a click lists the others
+                                        let items: Vec<MenuItem> = labels
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(i, l)| MenuItem::item(i, if titles[i] == current { format!("✓  {l}") } else { l.clone() }))
+                                            .collect();
+                                        chooser(&r.title, Menu::new(items, context.callback(move |key: Key| match (0..titles.len()).find(|i| key == Key::from(*i)) {
+                                            Some(i) => Msg::HuntPick(k, titles[i].clone()),
+                                            None => Msg::Nothing,
+                                        })))
                                     }
                                     Some((r, _)) => TextBlock::new().text(r.title.clone()).text_trimming(TextTrimming::CharacterEllipsis).vertical_alignment(VerticalAlignment::Center).into(),
                                     None => TextBlock::new().text(format!("{:02} - {}", m.episode, m.title)).opacity(0.6).text_trimming(TextTrimming::CharacterEllipsis).vertical_alignment(VerticalAlignment::Center).into(),
