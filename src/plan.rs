@@ -496,7 +496,7 @@ fn pair_lone_subtitle(group: &Group, hint: &ShowHint, rules: &Rules) -> Result<O
 const PLACEHOLDER_GRACE_DAYS: i64 = 14;
 
 /// Date `days` ago as "YYYY-MM-DD" (UTC).
-pub(crate) fn days_ago(days: i64) -> String {
+pub fn days_ago(days: i64) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);

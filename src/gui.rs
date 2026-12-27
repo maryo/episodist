@@ -287,6 +287,26 @@ const SETTINGS_BUTTON: f64 = 120.0;
 const BUTTON_HEIGHT: f64 = 32.0;
 
 /// An icon with a tooltip: in a see-through box (the icon alone does not catch the mouse).
+/// The release a doubt is about.
+fn doubt_release(d: &episodist::release::Doubt) -> String {
+    use episodist::release::Doubt;
+    match d {
+        Doubt::FewSeeders { release, .. } | Doubt::Codec { release, .. } | Doubt::Source { release, .. } | Doubt::Sound { release } => release.clone(),
+    }
+}
+
+/// A doubt in words.
+fn doubt_text(d: &episodist::release::Doubt) -> String {
+    use episodist::release::Doubt;
+    match d {
+        Doubt::FewSeeders { seeders, .. } if *seeders < 0 => tr("počet seedů neznámý", "seeders unknown").to_string(),
+        Doubt::FewSeeders { seeders, .. } => format!("{} {seeders}", tr("jen seedů:", "only seeders:")),
+        Doubt::Codec { codec, .. } => format!("{} {codec}", tr("kodek", "codec")),
+        Doubt::Source { source, .. } => format!("{} {source}", tr("zdroj", "source")),
+        Doubt::Sound { .. } => tr("zvuk není v prvním jazyce, který chceš", "the sound is not in the first language you want").to_string(),
+    }
+}
+
 /// A view with a right button menu (when there is one).
 fn with_menu(menu: Option<Menu>, view: impl Into<View>) -> View {
     let view = view.into();
@@ -635,6 +655,25 @@ fn hide_console() {
 // ------------------------------------------------------------------ planning (background)
 
 /// Everything the background planning needs; shared with the UI thread.
+/// An episode the library lacks (aired, by TVmaze): its number and title.
+#[derive(Clone, Debug)]
+struct MissingEpisode {
+    episode: u32,
+    title: String,
+}
+
+/// Looking for a season's missing episodes (key: the show's TVmaze id and the season).
+#[derive(Clone, Debug)]
+enum Hunt {
+    Searching,
+    /// Done: the missing episodes, all releases found, what is chosen of them
+    #[allow(dead_code)] // (found: for choosing another release, next)
+    Done { missing: Vec<MissingEpisode>, found: Vec<episodist::prowlarr::Release>, choice: episodist::release::Choice },
+    /// Nothing missing
+    Complete,
+    Failed(String),
+}
+
 struct Engine {
     client: Client,
     rules: Rules,
@@ -1046,6 +1085,10 @@ enum Msg {
     // download missing subtitles (remembered); one result; all looked for; one found on or off
     FetchToggle(bool),
     Fetched(Slot<(PathBuf, &'static str, Fetch)>),
+    /// Look for these sections' missing episodes (TVmaze, then Prowlarr)
+    FindMissing(Vec<usize>),
+    /// What was found for a season (show id, season)
+    Hunted(Slot<((u64, u32), Hunt)>),
     FetchDone,
     CheckFetch(PathBuf, &'static str, bool),
     FetchStop,
@@ -1165,6 +1208,9 @@ struct RenameWindow {
     fetched: HashMap<(PathBuf, &'static str), Fetch>,
     fetch_unchecked: std::collections::HashSet<(PathBuf, &'static str)>,
     fetch_task: Option<ComponentTask>,
+    /// The seasons whose missing episodes are looked for (by show id and season)
+    hunts: HashMap<(u64, u32), Hunt>,
+    hunt_tasks: Vec<ComponentTask>,
     fetch_stop: Arc<std::sync::atomic::AtomicBool>,
     fetch_total: usize,
     /// Also for the episodes that stay as they are (asked for); how many of those lack subtitles
@@ -1866,9 +1912,7 @@ impl RenameWindow {
         {
             endings.push(c.clone());
         }
-        if endings.is_empty() && to_check.is_empty() {
-            return None;
-        }
+        let sections_owned = sections.to_vec();
         // with a language code first (".cs.srt"), then without (".srt")
         endings.sort_by_key(|s| (s.matches('.').count() == 1, s.to_lowercase()));
         let tick = |label: String, on: bool| if on { format!("✓  {label}") } else { label };
@@ -1883,7 +1927,7 @@ impl RenameWindow {
             items.push(MenuItem::item(n + 1, tick(label, on)));
         }
         let title = if season { tr("Zdroj časování série", "Timing source of the season") } else { tr("Zdroj časování", "Timing source") };
-        let mut menu = Vec::new();
+        let mut menu = vec![MenuItem::item("find", tr("Najít chybějící díly", "Find missing episodes"))];
         if !to_check.is_empty() {
             menu.push(MenuItem::item("check", tr("Ověřit časování", "Check the timing")));
         }
@@ -1894,9 +1938,90 @@ impl RenameWindow {
             if k == Key::from("check") {
                 return Msg::CheckTiming(to_check.clone(), false);
             }
+            if k == Key::from("find") {
+                return Msg::FindMissing(sections_owned.clone());
+            }
             let chosen = (1..=endings.len()).find(|n| k == Key::from(*n)).map(|n| endings[n - 1].clone());
             Msg::SourceRule(key.clone(), chosen, marked.clone())
         })))
+    }
+
+    /// The episodes (by season) these sections have of their show.
+    fn present_episodes(&self, show: u64) -> HashMap<u32, Vec<u32>> {
+        let mut out: HashMap<u32, Vec<u32>> = HashMap::new();
+        for p in self.plans.iter().filter(|p| p.show.as_ref().is_some_and(|s| s.id == show)) {
+            for e in p.items.iter().filter(|i| is_video(&i.src)).filter_map(|i| i.episode.as_ref()) {
+                out.entry(e.season).or_default().extend(e.episodes.iter().copied());
+            }
+        }
+        out
+    }
+
+    /// Looks for the missing episodes of the sections' seasons, in the background: the aired
+    /// ones TVmaze lists that are not here, then Prowlarr's releases of each season, and what to
+    /// take of them (by the preferences).
+    fn find_missing(&mut self, sections: &[usize], context: &ComponentContext<Self>) {
+        let Some(engine) = self.engine.clone() else { return };
+        let Some(show) = sections.iter().find_map(|&g| self.plans.get(g)?.show.clone()) else { return };
+        let mut seasons: Vec<u32> = sections.iter().flat_map(|&g| &self.plans[g].items).filter_map(|i| i.episode.as_ref().map(|e| e.season)).collect();
+        seasons.sort_unstable();
+        seasons.dedup();
+        let present = self.present_episodes(show.id);
+        let prowlarr = episodist::prowlarr::find(self.config.torrents.prowlarr_url.as_deref(), self.config.torrents.prowlarr_key.as_deref());
+        let prefs = self.config.torrents.prefs.clone();
+        for &s in &seasons {
+            self.hunts.insert((show.id, s), Hunt::Searching);
+        }
+        let report = context.completion();
+        self.hunt_tasks.push(context.spawn_background(move |_| {
+            let tell = |season: u32, h: Hunt| {
+                let _ = report.clone().complete(Msg::Hunted(Arc::new(Mutex::new(Some(((show.id, season), h))))));
+            };
+            let episodes = match engine.client.episodes(show.id) {
+                Ok(e) => e,
+                Err(e) => {
+                    for &s in &seasons {
+                        tell(s, Hunt::Failed(format!("TVmaze: {e:#}")));
+                    }
+                    return Msg::Nothing;
+                }
+            };
+            let today = episodist::plan::days_ago(0);
+            for &season in &seasons {
+                let have = present.get(&season).cloned().unwrap_or_default();
+                let missing: Vec<MissingEpisode> = episodes
+                    .iter()
+                    .filter(|e| e.season == season && e.airdate.as_deref().is_some_and(|d| d <= today.as_str()))
+                    .filter_map(|e| Some(MissingEpisode { episode: e.number?, title: e.name.clone() }))
+                    .filter(|m| !have.contains(&m.episode))
+                    .collect();
+                if missing.is_empty() {
+                    tell(season, Hunt::Complete);
+                    continue;
+                }
+                let Some(p) = &prowlarr else {
+                    tell(season, Hunt::Failed(tr("Prowlarr nebyl nalezen (nastavení → Torrenty).", "Prowlarr was not found (Settings → Torrents).").into()));
+                    continue;
+                };
+                let numbers: Vec<u32> = missing.iter().map(|m| m.episode).collect();
+                let w = episodist::prowlarr::Wanted {
+                    show: &show.name,
+                    imdb: show.externals.imdb.as_deref(),
+                    tvdb: show.externals.thetvdb,
+                    tvmaze: Some(show.id),
+                    season,
+                    episode: (numbers.len() == 1).then(|| numbers[0]),
+                };
+                match p.find_episode(&w) {
+                    Ok(found) => {
+                        let choice = episodist::release::choose(&found, &show.name, show.language.as_deref(), season, &numbers, &prefs, None);
+                        tell(season, Hunt::Done { missing, found, choice });
+                    }
+                    Err(e) => tell(season, Hunt::Failed(format!("{e:#}"))),
+                }
+            }
+            Msg::Nothing
+        }));
     }
 
     /// The subtitle languages wanted (none chosen yet: the language of Windows).
@@ -2956,6 +3081,8 @@ impl Component for RenameWindow {
             fetched: HashMap::new(),
             fetch_unchecked: Default::default(),
             fetch_task: None,
+            hunts: HashMap::new(),
+            hunt_tasks: Vec::new(),
             fetch_stop: Arc::default(),
             fetch_total: 0,
             fetch_all: false,
@@ -3523,6 +3650,12 @@ impl Component for RenameWindow {
                     let _ = self.config.save(&self.config_path);
                     self.start_fetch(context);
                     self.read_headers(context);
+                }
+            }
+            Msg::FindMissing(sections) => self.find_missing(&sections, context),
+            Msg::Hunted(slot) => {
+                if let Some((key, hunt)) = take(&slot) {
+                    self.hunts.insert(key, hunt);
                 }
             }
             Msg::Fetched(slot) => {
@@ -4766,6 +4899,91 @@ impl Component for RenameWindow {
                                 }
                             }
                             _ => {}
+                        }
+                    }
+                }
+            }
+            // the season's missing episodes (looked for by hand): grey rows, with what is taken
+            if let Some(show) = plan.show.as_ref().map(|s| s.id) {
+                let mut seasons: Vec<u32> = plan.items.iter().filter_map(|i| i.episode.as_ref().map(|e| e.season)).collect();
+                seasons.sort_unstable();
+                seasons.dedup();
+                for season in seasons {
+                    let Some(hunt) = self.hunts.get(&(show, season)) else { continue };
+                    let note_row = |text: String, busy: bool, warning: bool, cells: &mut Vec<View>, row: &mut i32| {
+                        *row += 1;
+                        cells.push(line(*row));
+                        let icon = if busy { Some(ring(&text)) } else { mark(vec![(if warning { Level::Warning } else { Level::Info }, text.clone())], false) };
+                        let t = TextBlock::new().text(text).opacity(0.7).text_trimming(TextTrimming::CharacterEllipsis).vertical_alignment(VerticalAlignment::Center);
+                        cells.push(t.grid_row(*row).grid_column(2).margin(Thickness::new(indent + 24.0, 0.0, 0.0, 0.0)).into());
+                        cells.push(details(*row, &[], None, None, icon));
+                    };
+                    match hunt {
+                        Hunt::Searching => note_row(tr("Hledám chybějící díly…", "Looking for missing episodes…").into(), true, false, &mut cells, &mut row),
+                        Hunt::Complete => note_row(tr("Žádný odvysílaný díl nechybí.", "No aired episode is missing.").into(), false, false, &mut cells, &mut row),
+                        Hunt::Failed(why) => note_row(note_text(why), false, true, &mut cells, &mut row),
+                        Hunt::Done { missing, choice, .. } => {
+                            use episodist::release::Choice;
+                            // what is taken for each missing episode (a season pack: for all)
+                            let taken = |e: u32| -> Option<String> {
+                                match choice {
+                                    Choice::Picked { pack: Some(c), .. } => Some(c.release.title.clone()),
+                                    Choice::Picked { episodes, .. } => episodes.iter().find(|(n, _)| *n == e).map(|(_, c)| c.release.title.clone()),
+                                    Choice::Incomplete { .. } => None,
+                                }
+                            };
+                            let doubts = match choice {
+                                Choice::Picked { doubts, .. } => doubts.clone(),
+                                Choice::Incomplete { .. } => Vec::new(),
+                            };
+                            for m in missing {
+                                row += 1;
+                                cells.push(line(row));
+                                let release = taken(m.episode);
+                                // on the left ⤓ what is downloaded (the release), on the right its
+                                // name and place by the format (as found subtitles)
+                                let left = release.clone().unwrap_or_else(|| format!("{:02} - {}", m.episode, m.title));
+                                let t = TextBlock::new().text(left.clone()).opacity(if release.is_some() { 1.0 } else { 0.6 }).text_trimming(TextTrimming::CharacterEllipsis).vertical_alignment(VerticalAlignment::Center);
+                                let colour: Brush = if release.is_some() { Color::rgb(0x2E, 0x9E, 0x44).into() } else { ThemeBrush::AccentText.into() };
+                                cells.push(
+                                    Grid::new()
+                                        .columns([GridLength::Pixel(20.0), GridLength::STAR])
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .children((glyph_text("\u{E896}", 13.0, colour).vertical_alignment(VerticalAlignment::Center), t.grid_column(1)))
+                                        .grid_row(row)
+                                        .grid_column(2)
+                                        .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
+                                        .tip(format!("{} {:02} – {}\n{left}", tr("Chybí díl", "Missing episode"), m.episode, m.title))
+                                        .into(),
+                                );
+                                let stem = plan.show.as_ref().and_then(|s| {
+                                    let part = episodist::naming::release_part(release.as_deref().unwrap_or(""), "").to_string();
+                                    let title = if episodist::naming::is_placeholder(&m.title) { "" } else { m.title.as_str() };
+                                    let vars = episodist::naming::Vars { show: &s.name, year: s.year(), season, episodes: &[m.episode], title, airdate: None, release: &part };
+                                    episodist::naming::render(&self.template, &vars, self.config.naming.windows_compatible).ok()
+                                });
+                                let (_, icon) = match release.clone() {
+                                    Some(title) => {
+                                        let mine: Vec<String> = doubts.iter().filter(|d| doubt_release(d) == title).map(doubt_text).collect();
+                                        let icon = if mine.is_empty() {
+                                            mark(vec![(Level::Fine, tr("Vybráno podle tvých přání: stáhne se bez ptaní.", "Chosen by your preferences: downloaded without asking.").into())], false)
+                                        } else {
+                                            mark(vec![(Level::Warning, format!("{}\n{}", tr("Není jisté, vyber vydání:", "Not sure, choose the release:"), mine.join("\n")))], false)
+                                        };
+                                        (title, icon)
+                                    }
+                                    None => (
+                                        tr("nenalezeno v povolené kvalitě", "not found in an allowed quality").to_string(),
+                                        mark(vec![(Level::Warning, tr("Žádné vydání nesplňuje pravidla (kvalita, zvuk).", "No release meets the rules (quality, sound).").into())], false),
+                                    ),
+                                };
+                                cells.push(details(row, &[], None, None, icon));
+                                let dir = target_dir(plan);
+                                match stem {
+                                    Some(stem) => cells.push(target(&plan.dir.join("x"), &dir.join(format!("{stem}.mkv")), row)),
+                                    None => cells.push(same(String::new(), row)),
+                                }
+                            }
                         }
                     }
                 }
