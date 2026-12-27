@@ -418,6 +418,8 @@ pub fn has_subtitles(video: &Path, language: &str) -> bool {
     std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
         let name = e.file_name().to_string_lossy().into_owned();
         crate::plan::media_kind(&e.path()) == Some(crate::plan::MediaKind::Subtitle)
+            // pictures (VobSub, PGS) do not count: many players and TVs cannot show them
+            && !crate::plan::is_picture_subtitle(&e.path())
             && name.starts_with(&format!("{stem}."))
             // in no language that can be told: taken for any
             && subtitle_language(&e.path()).is_none_or(|l| l == language)

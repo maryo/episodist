@@ -15,6 +15,20 @@ pub const VIDEO_EXT: &[&str] = &[
 ];
 pub const SUBTITLE_EXT: &[&str] = &["srt", "ass", "ssa", "sub", "idx", "vtt", "sup", "smi"];
 
+/// Subtitles made of pictures: VobSub (.idx, and its .sub: told from the text kind by its
+/// first bytes) and Blu-ray's PGS (.sup).
+pub fn is_picture_subtitle(path: &Path) -> bool {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "idx" | "sup" => true,
+        "sub" => {
+            let mut head = [0u8; 4];
+            std::fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head)).is_ok() && head == [0, 0, 1, 0xBA]
+        }
+        _ => false,
+    }
+}
+
 /// How deep `collect` looks into a selected folder (show → season → files, downloads → release → files).
 const MAX_DEPTH: usize = 2;
 
