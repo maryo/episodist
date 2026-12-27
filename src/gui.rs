@@ -2006,6 +2006,57 @@ impl RenameWindow {
         })))
     }
 
+    /// ⤓ the release (group) the season's missing episodes are taken from, with ▾ choosing
+    /// another for them all: in the season's header, when there is a choice for several.
+    fn season_release(&self, show: u64, season: u32, context: &ViewContext<RenameWindow>) -> Option<View> {
+        let hunt = self.hunts.get(&(show, season))?;
+        let Hunt::Done { missing, found, show: show_name, language, .. } = hunt else { return None };
+        let numbers: Vec<u32> = missing.iter().map(|m| m.episode).collect();
+        let ranked = episodist::release::ranked(found, show_name, language.as_deref(), season, &numbers, &self.config.torrents.prefs);
+        let groups = season_groups(&ranked, &numbers);
+        let open: Vec<u32> = numbers.iter().copied().filter(|e| !self.downloads.contains_key(&(show, season, *e))).collect();
+        if open.len() < 2 || groups.len() < 2 {
+            return None;
+        }
+        // the group most episodes are taken from now
+        let now_groups: Vec<Option<String>> = open
+            .iter()
+            .map(|&e| self.hunt_taken(hunt, (show, season, e)).and_then(|(r, _)| episodist::release::read(&r.title).group))
+            .collect();
+        let current = groups.iter().map(|(g, ..)| g.clone()).max_by_key(|g| now_groups.iter().filter(|x| x.as_deref() == Some(g.as_str())).count());
+        let label = |(g, desc, n): &(String, String, usize)| format!("{g}  ·  {desc}  ·  {} {n}/{}", tr("díly", "episodes"), numbers.len());
+        let shown = groups.iter().find(|x| Some(&x.0) == current.as_ref()).map(|(g, desc, _)| format!("{g} · {desc}")).unwrap_or_default();
+        let items: Vec<MenuItem> = groups.iter().enumerate().map(|(i, x)| MenuItem::item(i, if Some(&x.0) == current.as_ref() { format!("✓  {}", label(x)) } else { label(x) })).collect();
+        let picks: Vec<Vec<((u64, u32, u32), String)>> = groups
+            .iter()
+            .map(|(g, ..)| {
+                open.iter()
+                    .filter_map(|&e| {
+                        let c = ranked.iter().find(|c| c.info.episodes.contains(&e) && c.info.group.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(g)))?;
+                        Some(((show, season, e), c.release.title.clone()))
+                    })
+                    .collect()
+            })
+            .collect();
+        let menu = Menu::new(items, context.callback(move |key: Key| match (0..picks.len()).find(|i| key == Key::from(*i)) {
+            Some(i) => Msg::HuntPickAll(picks[i].clone()),
+            None => Msg::Nothing,
+        }));
+        Some(
+            Grid::new()
+                .columns([GridLength::Auto, GridLength::Auto])
+                .column_spacing(6.0)
+                .margin(Thickness::new(16.0, 0.0, 0.0, 0.0))
+                .vertical_alignment(VerticalAlignment::Center)
+                .children((
+                    glyph_text("\u{E896}", 12.0, Color::rgb(0x2E, 0x9E, 0x44).into()).vertical_alignment(VerticalAlignment::Center),
+                    Border::new().grid_column(1).content(chooser(&shown, menu)),
+                ))
+                .tip(tr("Vydání chybějících dílů série (u každého dílu jde vybrat i jiné)", "The release of the season's missing episodes (each episode can take another)"))
+                .into(),
+        )
+    }
+
     /// The release taken for a missing episode (chosen by hand, else by the preferences), and
     /// its doubts (none when chosen by hand: the user decided).
     fn hunt_taken(&self, hunt: &Hunt, k: (u64, u32, u32)) -> Option<(episodist::prowlarr::Release, Vec<episodist::release::Doubt>)> {
@@ -2107,12 +2158,41 @@ impl RenameWindow {
                     }
                 }, &stop);
                 match got {
-                    Ok(_) => tell(&keys, Downloading::Done),
+                    Ok(done) => {
+                        // what they were released as (as for files renamed): the group for the
+                        // season's next ones, the subtitles that fit
+                        let moves: Vec<(PathBuf, PathBuf)> = done
+                            .files
+                            .iter()
+                            .filter(|f| is_video(f))
+                            .map(|f| {
+                                let ext = f.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+                                (f.with_file_name(format!("{}.{ext}", release.title)), f.clone())
+                            })
+                            .collect();
+                        episodist::origins::remember(&moves);
+                        tell(&keys, Downloading::Done)
+                    }
                     Err(e) => tell(&keys, Downloading::Failed(format!("{e:#}"))),
                 }
             }
             Msg::DownloadsDone
         }));
+    }
+
+    /// The release group a season's videos here are of (most of them), by the names they were
+    /// released as (kept when Episodist renamed them).
+    fn season_group(&self, show: u64, season: u32) -> Option<String> {
+        let mut count: HashMap<String, usize> = HashMap::new();
+        for p in self.plans.iter().filter(|p| p.show.as_ref().is_some_and(|s| s.id == show)) {
+            for i in p.items.iter().filter(|i| is_video(&i.src) && i.episode.as_ref().is_some_and(|e| e.season == season)) {
+                let name = episodist::origins::original(&i.src).unwrap_or_else(|| file_name(&i.src));
+                if let Some(g) = episodist::release::read(&name).group {
+                    *count.entry(g.to_lowercase()).or_default() += 1;
+                }
+            }
+        }
+        count.into_iter().max_by_key(|(_, n)| *n).map(|(g, _)| g)
     }
 
     /// The episodes (by season) these sections have of their show.
@@ -2136,6 +2216,8 @@ impl RenameWindow {
         seasons.sort_unstable();
         seasons.dedup();
         let present = self.present_episodes(show.id);
+        // the group the season has: taken for its other episodes too, when it has them
+        let groups: HashMap<u32, String> = seasons.iter().filter_map(|&s| Some((s, self.season_group(show.id, s)?))).collect();
         let prowlarr = episodist::prowlarr::find(self.config.torrents.prowlarr_url.as_deref(), self.config.torrents.prowlarr_key.as_deref());
         let prefs = self.config.torrents.prefs.clone();
         for &s in &seasons {
@@ -2183,7 +2265,7 @@ impl RenameWindow {
                 };
                 match p.find_episode(&w) {
                     Ok(found) => {
-                        let choice = episodist::release::choose(&found, &show.name, show.language.as_deref(), season, &numbers, &prefs, None);
+                        let choice = episodist::release::choose(&found, &show.name, show.language.as_deref(), season, &numbers, &prefs, groups.get(&season).map(String::as_str));
                         tell(season, Hunt::Done { missing, found, choice, show: show.name.clone(), language: show.language.clone() });
                     }
                     Err(e) => tell(season, Hunt::Failed(format!("{e:#}"))),
@@ -4840,10 +4922,21 @@ impl Component for RenameWindow {
                         // name, ✎ and ⟳ right after; as wide as that, at most all there is (then
                         // the name is shortened with …, ✎ and ⟳ stay)
                         .horizontal_alignment(HorizontalAlignment::Left)
-                        .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto, GridLength::Auto])
+                        .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto, GridLength::Auto, GridLength::Auto])
                         .column_spacing(4.0)
                         .vertical_alignment(VerticalAlignment::Center)
                         .children((
+                            // ⤓ the missing episodes' release (one season shown)
+                            {
+                                let mut seasons: Vec<u32> = plan.items.iter().filter_map(|i| i.episode.as_ref().map(|e| e.season)).collect();
+                                seasons.sort_unstable();
+                                seasons.dedup();
+                                let chooser = match (seasons.as_slice(), plan.show.as_ref()) {
+                                    ([s], Some(show)) => self.season_release(show.id, *s, context),
+                                    _ => None,
+                                };
+                                match chooser { Some(v) => Border::new().grid_column(4).content(v), None => Border::new().grid_column(4) }
+                            },
                             TextBlock::new()
                                 .text(name)
                                 .font_weight(FontWeight::SEMI_BOLD)
@@ -4889,8 +4982,20 @@ impl Component for RenameWindow {
                             .grid_column(2)
                             .grid_column_span(3)
                             .background(Color::transparent())
-                            .content(TextBlock::new().text(folder).vertical_alignment(VerticalAlignment::Center))
-                            .tip(plan.dir.display().to_string()),
+                            .content({
+                                let season = plan.items.iter().find_map(|i| i.episode.as_ref().map(|e| e.season));
+                                let chooser = match (season, plan.show.as_ref()) {
+                                    (Some(s), Some(show)) => self.season_release(show.id, s, context),
+                                    _ => None,
+                                };
+                                Grid::new()
+                                    .horizontal_alignment(HorizontalAlignment::Left)
+                                    .columns([GridLength::Auto, GridLength::Auto])
+                                    .children((
+                                        TextBlock::new().text(folder).vertical_alignment(VerticalAlignment::Center).tip(plan.dir.display().to_string()),
+                                        match chooser { Some(v) => Border::new().grid_column(1).content(v), None => Border::new().grid_column(1) },
+                                    ))
+                            }),
                     ));
                 } else if self.changing == Some(g) {
                     // "Change…": the box to pick another show in place of the title (and its counts)
@@ -5154,52 +5259,6 @@ impl Component for RenameWindow {
                             let numbers: Vec<u32> = missing.iter().map(|m| m.episode).collect();
                             // the releases to choose from, best first (with what speaks against each)
                             let ranked = episodist::release::ranked(found, show_name, language.as_deref(), season, &numbers, &self.config.torrents.prefs);
-                            // the season's release (its group), when there is a choice for several episodes
-                            let groups = season_groups(&ranked, &numbers);
-                            let open: Vec<u32> = numbers.iter().copied().filter(|e| !self.downloads.contains_key(&(show, season, *e))).collect();
-                            if open.len() > 1 && groups.len() > 1 {
-                                row += 1;
-                                cells.push(line(row));
-                                // the group most episodes are taken from now
-                                let now_groups: Vec<Option<String>> = open
-                                    .iter()
-                                    .map(|&e| self.hunt_taken(hunt, (show, season, e)).and_then(|(r, _)| episodist::release::read(&r.title).group))
-                                    .collect();
-                                let current = groups.iter().map(|(g, ..)| g.clone()).max_by_key(|g| now_groups.iter().filter(|x| x.as_deref() == Some(g.as_str())).count());
-                                let label = |(g, desc, n): &(String, String, usize)| format!("{g}  ·  {desc}  ·  {} {n}/{}", tr("díly", "episodes"), numbers.len());
-                                let shown = groups.iter().find(|x| Some(&x.0) == current.as_ref()).map(label).unwrap_or_default();
-                                let items: Vec<MenuItem> = groups.iter().enumerate().map(|(i, x)| MenuItem::item(i, if Some(&x.0) == current.as_ref() { format!("✓  {}", label(x)) } else { label(x) })).collect();
-                                let picks: Vec<Vec<((u64, u32, u32), String)>> = groups
-                                    .iter()
-                                    .map(|(g, ..)| {
-                                        open.iter()
-                                            .filter_map(|&e| {
-                                                let c = ranked.iter().find(|c| c.info.episodes.contains(&e) && c.info.group.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(g)))?;
-                                                Some(((show, season, e), c.release.title.clone()))
-                                            })
-                                            .collect()
-                                    })
-                                    .collect();
-                                let menu = Menu::new(items, context.callback(move |key: Key| match (0..picks.len()).find(|i| key == Key::from(*i)) {
-                                    Some(i) => Msg::HuntPickAll(picks[i].clone()),
-                                    None => Msg::Nothing,
-                                }));
-                                cells.push(
-                                    Grid::new()
-                                        .columns([GridLength::Auto, GridLength::STAR])
-                                        .column_spacing(8.0)
-                                        .vertical_alignment(VerticalAlignment::Center)
-                                        .children((
-                                            TextBlock::new().text(tr("Vydání pro sérii:", "Release for the season:")).opacity(0.7).vertical_alignment(VerticalAlignment::Center),
-                                            Border::new().grid_column(1).content(chooser(&shown, menu)),
-                                        ))
-                                        .grid_row(row)
-                                        .grid_column(2)
-                                        .grid_column_span(3)
-                                        .margin(Thickness::new(indent + 20.0, 0.0, 0.0, 0.0))
-                                        .into(),
-                                );
-                            }
                             for m in missing {
                                 let k = (show, season, m.episode);
                                 row += 1;
@@ -5213,7 +5272,8 @@ impl Component for RenameWindow {
                                 // on the left ⤓ the release (a list to choose another of the season's)
                                 let of_episode: Vec<&episodist::release::Candidate> = ranked.iter().filter(|c| c.info.is_season_pack() || c.info.episodes.contains(&m.episode)).collect();
                                 let left: View = match &taken {
-                                    Some((r, _)) if state.is_none() && of_episode.len() > 1 => {
+                                    // (also with one release: the same on every row to be downloaded)
+                                    Some((r, _)) if state.is_none() && !of_episode.is_empty() => {
                                         let labels: Vec<String> = of_episode
                                             .iter()
                                             .map(|c| {
