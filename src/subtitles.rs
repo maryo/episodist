@@ -412,6 +412,34 @@ pub fn target(video: &Path, language: &str, file: &File) -> Option<PathBuf> {
 }
 
 /// Does the video have subtitles in `language` next to it already ("X.cs.srt", or "X.srt")?
+/// The most wanted of the languages `present` (`wanted` in order, most first); none wanted: the
+/// first one there.
+pub fn best_language(present: &[String], wanted: &[String]) -> Option<String> {
+    wanted.iter().find(|w| present.contains(w)).cloned().or_else(|| present.first().cloned())
+}
+
+/// A subtitle file named without a language code given its code ("06 - Title.srt" in English →
+/// "06 - Title.en.srt"; that taken: numbered): it makes room for subtitles in a language wanted
+/// more. Its language must be known and other than `for_language`; else it stays.
+pub fn give_code(path: &Path, for_language: &str) -> Option<PathBuf> {
+    let l = subtitle_language(path)?;
+    if l == for_language {
+        return None;
+    }
+    let stem = path.file_stem()?.to_string_lossy().into_owned();
+    let ext = path.extension()?.to_string_lossy().into_owned();
+    let to = crate::fsops::free_name(&path.with_file_name(format!("{stem}.{l}.{ext}")));
+    std::fs::rename(path, &to).ok()?;
+    // a VobSub's pictures go with their index
+    if ext.eq_ignore_ascii_case("idx") {
+        let sub = path.with_extension("sub");
+        if sub.is_file() {
+            let _ = std::fs::rename(&sub, to.with_extension("sub"));
+        }
+    }
+    Some(to)
+}
+
 pub fn has_subtitles(video: &Path, language: &str) -> bool {
     let Some(stem) = video.file_stem().map(|s| s.to_string_lossy().into_owned()) else { return false };
     let Some(dir) = video.parent() else { return false };
@@ -516,5 +544,20 @@ mod tests {
         assert_eq!(lists_kept(None), h(12));
         // not aired yet: as new
         assert_eq!(lists_kept(Some(&crate::plan::days_ago(-3))), std::time::Duration::from_secs(30 * 60));
+    }
+}
+
+#[cfg(test)]
+mod best_language_tests {
+    use super::best_language;
+
+    #[test]
+    fn most_wanted_there() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(best_language(&s(&["en", "cs"]), &s(&["cs", "en"])).as_deref(), Some("cs"));
+        assert_eq!(best_language(&s(&["en"]), &s(&["cs", "en"])).as_deref(), Some("en"));
+        // none wanted: the first there
+        assert_eq!(best_language(&s(&["de"]), &s(&["cs"])).as_deref(), Some("de"));
+        assert_eq!(best_language(&[], &s(&["cs"])), None);
     }
 }

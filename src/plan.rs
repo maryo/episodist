@@ -206,8 +206,9 @@ pub struct Options<'a> {
     pub template: String,
     pub windows_compatible: bool,
     pub subtitle_language: SubtitleLanguage,
-    /// The language wanted first ("cs"): with codes left out, only its subtitles go without one
-    pub main_language: Option<String>,
+    /// The subtitle languages wanted, first the most ("cs", "en"): with codes left out, only the
+    /// subtitles of an episode in the most wanted language it has go without one
+    pub languages: Vec<String>,
     pub allow_placeholder: bool,
     /// Use generic titles of aired episodes ("Odcinek 3") instead of leaving the title out
     pub keep_generic_titles: bool,
@@ -705,7 +706,8 @@ fn plan_file(src: &Path, kind: MediaKind, ctx: &FileCtx, opts: &Options, taken: 
             }
         }
         MediaKind::Subtitle => {
-            let mode = code_mode(src, opts);
+            // (alone: the most wanted language at all)
+            let mode = code_mode(src, opts, opts.languages.first().map(String::as_str));
             let tags = with_language(src, &new_stem, tags.clone(), &ext, mode);
             let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
             let (candidates, numbered) = subtitle_names(&new_stem, &tags, &ext, mode);
@@ -720,14 +722,17 @@ fn plan_file(src: &Path, kind: MediaKind, ctx: &FileCtx, opts: &Options, taken: 
     let mut companions = Vec::new();
     if kind == MediaKind::Video {
         let prefix = format!("{old_stem}.");
-        let subs = list_dir(dir).unwrap_or_default().into_iter().filter(|p| {
+        let subs: Vec<PathBuf> = list_dir(dir).unwrap_or_default().into_iter().filter(|p| {
             media_kind(p) == Some(MediaKind::Subtitle) && file_name(p).starts_with(&prefix)
-        });
+        }).collect();
+        // the most wanted language this episode's subtitles are in: those go without a code
+        let present: Vec<String> = subs.iter().filter_map(|s| crate::subtitles::subtitle_language(s)).collect();
+        let best = crate::subtitles::best_language(&present, &opts.languages);
         for sub in subs {
             let rest = file_name(&sub)[prefix.len()..].to_string();
             let (rest_stem, sub_ext) = rest.rsplit_once('.').unwrap_or(("", rest.as_str()));
             let sub_tags: Vec<&str> = rest_stem.split('.').filter(|t| !t.is_empty()).collect();
-            let mode = code_mode(&sub, opts);
+            let mode = code_mode(&sub, opts, best.as_deref());
             let sub_tags = with_language(&sub, &new_stem, sub_tags, sub_ext, mode);
             let sub_tags: Vec<&str> = sub_tags.iter().map(String::as_str).collect();
             let (candidates, numbered) = subtitle_names(&new_stem, &sub_tags, sub_ext, mode);
@@ -819,15 +824,15 @@ fn with_language(sub: &Path, _new_stem: &str, tags: Vec<&str>, _ext: &str, lang:
     out
 }
 
-/// Whether a subtitle's language code is left out: as asked, but only for the language wanted
-/// first (or one that cannot be told); others keep theirs ("06 - Title.en.srt"), so one name
-/// without a code is the main language's.
-fn code_mode(sub: &Path, opts: &Options) -> SubtitleLanguage {
+/// Whether a subtitle's language code is left out: as asked, but only for `best` (the most
+/// wanted language the episode has, or one that cannot be told); others keep theirs
+/// ("06 - Title.en.srt"), so the name without a code is the best one's.
+fn code_mode(sub: &Path, opts: &Options, best: Option<&str>) -> SubtitleLanguage {
     if opts.subtitle_language != SubtitleLanguage::Remove {
         return opts.subtitle_language;
     }
-    match (opts.main_language.as_deref(), crate::subtitles::subtitle_language(sub)) {
-        (Some(main), Some(l)) if l != main => SubtitleLanguage::Keep,
+    match (best, crate::subtitles::subtitle_language(sub)) {
+        (Some(best), Some(l)) if l != best => SubtitleLanguage::Keep,
         _ => SubtitleLanguage::Remove,
     }
 }

@@ -765,7 +765,7 @@ struct Settings {
     template: String,
     windows_compatible: bool,
     subtitle_language: SubtitleLanguage,
-    main_language: Option<String>,
+    languages: Vec<String>,
     keep_generic_titles: bool,
     ignore_minor_differences: bool,
     /// Show ids by normalized show name: chosen in this window, then remembered in config.json
@@ -805,7 +805,7 @@ fn plan_all(engine: &Engine, s: &Settings, progress: &dyn Fn(usize, usize, &str)
         template: s.template.clone(),
         windows_compatible: s.windows_compatible,
         subtitle_language: s.subtitle_language,
-        main_language: s.main_language.clone(),
+        languages: s.languages.clone(),
         allow_placeholder: false,
         keep_generic_titles: s.keep_generic_titles,
         ignore_minor_differences: s.ignore_minor_differences,
@@ -1406,7 +1406,7 @@ impl RenameWindow {
             template: self.template.clone(),
             windows_compatible: self.config.naming.windows_compatible,
             subtitle_language: if self.remove_language { SubtitleLanguage::Remove } else { SubtitleLanguage::Keep },
-            main_language: self.subtitle_languages().into_iter().next(),
+            languages: self.subtitle_languages(),
             keep_generic_titles: self.config.naming.keep_generic_titles,
             ignore_minor_differences: self.config.naming.ignore_minor_differences,
             ids,
@@ -1891,7 +1891,17 @@ impl RenameWindow {
         // saved next to the video as it is now; renaming it later takes them along
         let video = item.src.clone();
         let stem = video.file_stem()?.to_string_lossy().into_owned();
-        let name = if self.remove_language && self.subtitle_languages().len() == 1 {
+        // without a code: the most wanted language this episode will have (its subtitles there,
+        // and those found to be saved now)
+        let mut present: Vec<String> = item.companions.iter().filter_map(|c| episodist::subtitles::subtitle_language(&c.from)).collect();
+        for (code, _, _) in SUBTITLE_LANGUAGES {
+            let key = (item.src.clone(), *code);
+            if matches!(self.fetched.get(&key), Some(Fetch::Found { .. })) && !self.fetch_unchecked.contains(&key) {
+                present.push(code.to_string());
+            }
+        }
+        let best = episodist::subtitles::best_language(&present, &self.subtitle_languages());
+        let name = if self.remove_language && best.as_deref() == Some(language) {
             format!("{stem}.{ext}")
         } else {
             format!("{stem}.{language}.{ext}")
@@ -1914,13 +1924,13 @@ impl RenameWindow {
     }
 
     /// Found subtitles to save (checked): where, and the file (with fixed timing when that is on).
-    fn fetch_writes(&self) -> Vec<(PathBuf, Arc<Vec<u8>>, Option<PathBuf>, Option<PathBuf>)> {
+    fn fetch_writes(&self) -> Vec<(PathBuf, Arc<Vec<u8>>, Option<PathBuf>, Option<PathBuf>, &'static str)> {
         self.fetch_writes_moving(&HashMap::new())
     }
 
     /// As `fetch_writes`; videos being moved (`moving`: where they go) get theirs next to where
     /// they go, by their new names.
-    fn fetch_writes_moving(&self, moving: &HashMap<PathBuf, PathBuf>) -> Vec<(PathBuf, Arc<Vec<u8>>, Option<PathBuf>, Option<PathBuf>)> {
+    fn fetch_writes_moving(&self, moving: &HashMap<PathBuf, PathBuf>) -> Vec<(PathBuf, Arc<Vec<u8>>, Option<PathBuf>, Option<PathBuf>, &'static str)> {
         if !self.config.subtitles.download {
             return Vec::new();
         }
@@ -1940,7 +1950,7 @@ impl RenameWindow {
                     };
                     // fitting: the video it fits, to remember that; made for it as they are: a reference
                     let reference = (*made_for && fixed.is_none()).then(|| video.clone());
-                    out.push((to, file, fits.then(|| video.clone()), reference));
+                    out.push((to, file, fits.then(|| video.clone()), reference, *code));
                 }
             }
         }
@@ -2507,9 +2517,14 @@ impl RenameWindow {
             }
             // the downloaded subtitles, next to the videos
             let mut created = Vec::new();
-            for (to, file, fits, reference) in writes {
+            for (to, file, fits, reference, language) in writes {
                 if let Some(dir) = to.parent() {
                     let _ = std::fs::create_dir_all(dir);
+                }
+                // subtitles in a language wanted less there under the name without a code: they
+                // get their code (these are the episode's best now)
+                if to.is_file() {
+                    let _ = episodist::subtitles::give_code(&to, language);
                 }
                 let to = episodist::fsops::free_name(&to);
                 match std::fs::write(&to, file.as_slice()) {
@@ -2561,9 +2576,14 @@ impl RenameWindow {
                     Err(e) => errors.push(format!("{}: {e}", at.display())),
                 }
             }
-            for (to, file, fits, reference) in writes {
+            for (to, file, fits, reference, language) in writes {
                 if let Some(dir) = to.parent() {
                     let _ = std::fs::create_dir_all(dir);
+                }
+                // subtitles in a language wanted less there under the name without a code: they
+                // get their code (these are the episode's best now)
+                if to.is_file() {
+                    let _ = episodist::subtitles::give_code(&to, language);
                 }
                 let to = episodist::fsops::free_name(&to);
                 match std::fs::write(&to, file.as_slice()) {
