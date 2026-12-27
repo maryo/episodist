@@ -1,0 +1,288 @@
+//! The downloading process (`episodist agent`): one queue for every window, kept on disk and
+//! downloaded one job after another; windows (and later a phone) ask it over HTTP on this
+//! computer (see `episodist::queue`). An icon in the tray while something downloads.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use episodist::download::{self, Control};
+use episodist::queue::{self, Job, JobState, Key, Status};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// A job here: what it is, how it goes, its control; when it ended (kept a while for the
+/// windows to see).
+struct Entry {
+    job: Job,
+    state: JobState,
+    control: Arc<Control>,
+    ended: Option<Instant>,
+}
+
+#[derive(Default)]
+pub(crate) struct Shared {
+    entries: Vec<Entry>,
+    /// Finished since the tray last looked: what to tell ("Supacell 1×02")
+    pub(crate) finished: Vec<String>,
+}
+
+impl Shared {
+    pub(crate) fn states(&self) -> Vec<JobState> {
+        self.entries.iter().map(|e| e.state.clone()).collect()
+    }
+
+    fn add(&mut self, job: Job) {
+        // the same episodes queued again: not twice
+        if self.entries.iter().any(|e| e.state.status.is_running() && e.job.keys.iter().any(|k| job.keys.contains(k))) {
+            return;
+        }
+        let state = JobState {
+            keys: job.keys.clone(),
+            show: job.show.clone(),
+            release: job.release.title.clone(),
+            status: Status::Waiting,
+            paused: false,
+            targets: job.targets.iter().map(|t| t.stem.clone()).collect(),
+        };
+        self.entries.push(Entry { job, state, control: Arc::new(Control::default()), ended: None });
+    }
+
+    fn save(&self) {
+        queue::save(&self.entries.iter().filter(|e| e.state.status.is_running()).map(|e| e.job.clone()).collect::<Vec<_>>());
+    }
+
+    fn touching<'a>(&'a mut self, keys: &'a [Key]) -> impl Iterator<Item = &'a mut Entry> + 'a {
+        self.entries.iter_mut().filter(move |e| e.state.status.is_running() && e.job.keys.iter().any(|k| keys.contains(k)))
+    }
+
+    pub(crate) fn pause(&mut self, keys: &[Key], on: bool) {
+        for e in self.touching(keys) {
+            Control::set(&e.control.pause, on);
+            e.state.paused = on;
+            if let Status::Going(g) = &mut e.state.status {
+                g.paused = on;
+            }
+        }
+    }
+
+    pub(crate) fn cancel(&mut self, keys: &[Key]) {
+        for e in self.touching(keys) {
+            Control::set(&e.control.cancel, true);
+            // not begun: gone at once (one going ends when its download notices)
+            if matches!(e.state.status, Status::Waiting) {
+                e.state.status = Status::Cancelled;
+                e.ended = Some(Instant::now());
+            }
+        }
+        self.save();
+    }
+
+    /// All running ones' episodes.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn running_keys(&self) -> Vec<Key> {
+        self.entries.iter().filter(|e| e.state.status.is_running()).flat_map(|e| e.job.keys.clone()).collect()
+    }
+}
+
+/// Runs the process: None when another one runs already (this one then just ends).
+pub(crate) fn run() -> anyhow::Result<()> {
+    let dir = queue::dir().ok_or_else(|| anyhow::anyhow!("no folder for downloads"))?;
+    std::fs::create_dir_all(&dir)?;
+    // one process at a time
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("agent.lock"))?;
+    if lock.try_lock().is_err() {
+        return Ok(());
+    }
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    queue::set_port(listener.local_addr()?.port());
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    {
+        let mut s = shared.lock().unwrap();
+        for job in queue::load() {
+            s.add(job);
+        }
+    }
+    // asked by the windows
+    {
+        let shared = shared.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let shared = shared.clone();
+                std::thread::spawn(move || {
+                    let _ = serve(stream, &shared);
+                });
+            }
+        });
+    }
+    // downloading, one job after another
+    {
+        let shared = shared.clone();
+        std::thread::spawn(move || work(&shared));
+    }
+    tray(&shared);
+    drop(lock);
+    Ok(())
+}
+
+/// Downloads the queue's jobs, one after another; waits for more.
+fn work(shared: &Arc<Mutex<Shared>>) {
+    loop {
+        // the next one waiting; the ended ones kept ten minutes (for the windows to see)
+        let next = {
+            let mut s = shared.lock().unwrap();
+            s.entries.retain(|e| e.ended.is_none_or(|t| t.elapsed() < Duration::from_secs(600)));
+            s.entries.iter().position(|e| matches!(e.state.status, Status::Waiting)).map(|i| (s.entries[i].job.clone(), s.entries[i].control.clone()))
+        };
+        let Some((job, control)) = next else {
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
+        };
+        let keys = job.keys.clone();
+        let set = |status: Status| {
+            let mut s = shared.lock().unwrap();
+            if let Some(e) = s.entries.iter_mut().find(|e| e.job.keys == keys && e.state.status.is_running()) {
+                if !status.is_running() {
+                    e.ended = Some(Instant::now());
+                }
+                e.state.status = status;
+            }
+        };
+        let set_release = |title: &str| {
+            let mut s = shared.lock().unwrap();
+            if let Some(e) = s.entries.iter_mut().find(|e| e.job.keys == keys && e.state.status.is_running()) {
+                e.state.release = title.to_string();
+            }
+        };
+        // the release, then those to try instead when its sound is not the one wanted
+        let mut set_aside: Vec<PathBuf> = Vec::new();
+        let mut outcome: Option<Result<(String, download::Outcome), String>> = None;
+        for release in std::iter::once(job.release.clone()).chain(job.alternatives.iter().cloned()) {
+            set_release(&release.title);
+            let Some(source) = download::Source::of(&release) else {
+                outcome = Some(Err("the release has no link".into()));
+                continue;
+            };
+            let got = download::download(&source, &release.title, &job.show, &job.targets, &job.languages, &job.sound, &|g| set(Status::Going(g.clone())), &control);
+            match got {
+                Ok(done) => {
+                    outcome = Some(Ok((release.title.clone(), done)));
+                    break;
+                }
+                Err(e) => match e.downcast_ref::<download::NoSound>() {
+                    Some(n) => {
+                        set_aside.extend(n.kept.iter().cloned());
+                        outcome = Some(Err(format!("{e:#}")));
+                    }
+                    None => {
+                        outcome = Some(Err(format!("{e:#}")));
+                        break;
+                    }
+                },
+            }
+        }
+        download::discard(&set_aside);
+        if control.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            set(Status::Cancelled);
+        } else {
+            match outcome {
+                Some(Ok((title, done))) => {
+                    // what they were released as (the group for the season's next ones, the
+                    // subtitles that fit), as for files renamed
+                    let moves: Vec<(PathBuf, PathBuf)> = done
+                        .files
+                        .iter()
+                        .filter(|f| f.extension().is_some_and(|e| matches!(e.to_string_lossy().to_lowercase().as_str(), "mkv" | "mp4" | "avi" | "m4v" | "ts" | "mov" | "wmv")))
+                        .map(|f| {
+                            let ext = f.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+                            (f.with_file_name(format!("{title}.{ext}")), f.clone())
+                        })
+                        .collect();
+                    episodist::origins::remember(&moves);
+                    set(Status::Done);
+                    let what = keys.iter().map(|k| format!("{}×{:02}", k.1, k.2)).collect::<Vec<_>>().join(", ");
+                    shared.lock().unwrap().finished.push(format!("{} {what}", job.show));
+                }
+                Some(Err(e)) => set(Status::Failed(e)),
+                None => set(Status::Failed("nothing to download".into())),
+            }
+        }
+        shared.lock().unwrap().save();
+    }
+}
+
+/// One HTTP request: GET /state; POST /add (jobs), /pause ({keys, on}), /cancel ({keys}).
+fn serve(stream: std::net::TcpStream, shared: &Arc<Mutex<Shared>>) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let mut parts = line.split_whitespace();
+    let (method, path) = (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string());
+    let mut length = 0usize;
+    loop {
+        let mut h = String::new();
+        if reader.read_line(&mut h)? == 0 || h.trim().is_empty() {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+        {
+            length = v.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut body = vec![0u8; length.min(16 << 20)];
+    reader.read_exact(&mut body)?;
+    let answer: Result<String, String> = (|| {
+        let mut s = shared.lock().unwrap();
+        match (method.as_str(), path.as_str()) {
+            ("GET", "/state") => Ok(serde_json::to_string(&s.states()).unwrap_or_default()),
+            ("POST", "/add") => {
+                let jobs: Vec<Job> = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+                for j in jobs {
+                    s.add(j);
+                }
+                s.save();
+                Ok("{}".into())
+            }
+            ("POST", "/pause") => {
+                #[derive(serde::Deserialize)]
+                struct P {
+                    keys: Vec<Key>,
+                    on: bool,
+                }
+                let p: P = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+                s.pause(&p.keys, p.on);
+                Ok("{}".into())
+            }
+            ("POST", "/cancel") => {
+                #[derive(serde::Deserialize)]
+                struct C {
+                    keys: Vec<Key>,
+                }
+                let c: C = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+                s.cancel(&c.keys);
+                Ok("{}".into())
+            }
+            _ => Err("not found".into()),
+        }
+    })();
+    let (status, text) = match answer {
+        Ok(t) => ("200 OK", t),
+        Err(e) => ("400 Bad Request", serde_json::json!({ "error": e }).to_string()),
+    };
+    let mut out = stream;
+    write!(out, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len())?;
+    out.flush()
+}
+
+#[cfg(not(windows))]
+fn tray(_shared: &Arc<Mutex<Shared>>) {
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+#[cfg(windows)]
+fn tray(shared: &Arc<Mutex<Shared>>) {
+    crate::agent_tray::run(shared.clone());
+}

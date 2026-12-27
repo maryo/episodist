@@ -166,6 +166,10 @@ enum Command {
         #[command(subcommand)]
         action: TorrentsAction,
     },
+    /// The downloading process (the queue of every window): started by the window or after
+    /// logging in, it stays in the background
+    #[command(hide = true)]
+    Agent,
     /// The titulky.com login
     Titulky {
         #[command(subcommand)]
@@ -200,6 +204,11 @@ enum Command {
     Uninstall,
 }
 
+mod agent;
+#[cfg(windows)]
+mod agent_tray;
+#[cfg(windows)]
+mod autostart;
 #[cfg(windows)]
 mod gui;
 mod install;
@@ -502,6 +511,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     }
                 }
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Agent => {
+            agent::run()?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Titulky { action: TitulkyAction::Login } => {

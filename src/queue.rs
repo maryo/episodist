@@ -1,0 +1,129 @@
+//! Downloads in the background: one queue for every window (and later a phone), kept by a
+//! process of its own (`episodist agent`, see the program's agent), asked over HTTP on this
+//! computer only. The queue is on disk, so the process goes on with it when started again
+//! (after logging in, or after a crash).
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use crate::download::{Progress, Wanted};
+use crate::prowlarr::Release;
+use anyhow::{Context, Result};
+use std::path::PathBuf;
+
+/// An episode: the show's TVmaze id, the season, the episode.
+pub type Key = (u64, u32, u32);
+
+/// A release to download for some episodes, with the ones to try instead when its sound is
+/// not the one wanted.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Job {
+    pub release: Release,
+    pub alternatives: Vec<Release>,
+    pub show: String,
+    pub keys: Vec<Key>,
+    pub targets: Vec<Wanted>,
+    pub sound: Vec<String>,
+    pub languages: Vec<String>,
+}
+
+/// How a job goes.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub enum Status {
+    Waiting,
+    Going(Progress),
+    Done,
+    Failed(String),
+    Cancelled,
+}
+
+impl Status {
+    pub fn is_running(&self) -> bool {
+        matches!(self, Status::Waiting | Status::Going(_))
+    }
+}
+
+/// A job as the process tells it: its episodes, show, the release taken now, how it goes,
+/// whether it is paused.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct JobState {
+    pub keys: Vec<Key>,
+    pub show: String,
+    pub release: String,
+    pub status: Status,
+    pub paused: bool,
+    /// Where each episode goes (its path without the extension), as `keys`
+    #[serde(default)]
+    pub targets: Vec<PathBuf>,
+}
+
+/// The process's folder (its queue, port, lock): beside the downloads' work folder.
+pub fn dir() -> Option<PathBuf> {
+    crate::download::work_dir()
+}
+
+fn queue_file() -> Option<PathBuf> {
+    dir().map(|d| d.join("queue.json"))
+}
+
+/// The jobs not finished.
+pub fn load() -> Vec<Job> {
+    queue_file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+pub fn save(jobs: &[Job]) {
+    let Some(f) = queue_file() else { return };
+    if let Some(d) = f.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(f, serde_json::to_string(jobs).unwrap_or_default());
+}
+
+fn port_file() -> Option<PathBuf> {
+    dir().map(|d| d.join("agent.port"))
+}
+
+/// Where the process listens (written by it when it starts).
+pub fn set_port(port: u16) {
+    if let Some(f) = port_file() {
+        let _ = std::fs::write(f, port.to_string());
+    }
+}
+
+fn base() -> Option<String> {
+    let port: u16 = std::fs::read_to_string(port_file()?).ok()?.trim().parse().ok()?;
+    Some(format!("http://127.0.0.1:{port}"))
+}
+
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(5)).build()
+}
+
+/// The process's jobs; None: it does not run (or does not answer).
+pub fn state() -> Option<Vec<JobState>> {
+    agent().get(&format!("{}/state", base()?)).call().ok()?.into_json().ok()
+}
+
+/// Whether the process runs (answers).
+pub fn running() -> bool {
+    state().is_some()
+}
+
+fn post(path: &str, body: serde_json::Value) -> Result<()> {
+    let url = format!("{}{path}", base().context("the downloading process does not run")?);
+    agent().post(&url).send_json(body).context("the downloading process does not answer")?;
+    Ok(())
+}
+
+/// Adds jobs to the queue.
+pub fn add(jobs: &[Job]) -> Result<()> {
+    post("/add", serde_json::to_value(jobs)?)
+}
+
+/// Pauses (true) or goes on with the jobs of these episodes.
+pub fn pause(keys: &[Key], on: bool) -> Result<()> {
+    post("/pause", serde_json::json!({ "keys": keys, "on": on }))
+}
+
+/// Cancels the jobs of these episodes (what came of them goes).
+pub fn cancel(keys: &[Key]) -> Result<()> {
+    post("/cancel", serde_json::json!({ "keys": keys }))
+}

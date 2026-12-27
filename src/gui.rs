@@ -575,7 +575,7 @@ fn show_tip(plan: &GroupPlan) -> String {
 static CZECH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// "cs", "en", anything else: as Windows is set (Czech or English).
-fn set_language(language: &str) {
+pub(crate) fn set_language(language: &str) {
     let czech = match language {
         "cs" => true,
         "en" => false,
@@ -591,7 +591,7 @@ fn set_language(language: &str) {
     CZECH.store(czech, std::sync::atomic::Ordering::Relaxed);
 }
 
-fn czech() -> bool {
+pub(crate) fn czech() -> bool {
     CZECH.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -703,7 +703,7 @@ fn note_text(text: &str) -> String {
 }
 
 /// Czech or English text, by the Windows display language.
-fn tr(cs: &'static str, en: &'static str) -> &'static str {
+pub(crate) fn tr(cs: &'static str, en: &'static str) -> &'static str {
     if czech() { cs } else { en }
 }
 
@@ -762,71 +762,30 @@ struct MissingEpisode {
     title: String,
 }
 
-/// A release to download for some episodes, with the ones to try instead when its sound is
-/// not the one wanted; kept on disk until done, so a download stopped by closing the window goes
-/// on the next time.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-struct Job {
-    release: episodist::prowlarr::Release,
-    alternatives: Vec<episodist::prowlarr::Release>,
-    show: String,
-    keys: Vec<(u64, u32, u32)>,
-    targets: Vec<episodist::download::Wanted>,
-    sound: Vec<String>,
-    languages: Vec<String>,
-}
+use episodist::queue::Job;
 
-fn queue_file() -> Option<PathBuf> {
-    episodist::download::work_dir().map(|w| w.join("queue.json"))
-}
+/// How an episode's download goes (as the downloading process tells it).
+type Downloading = episodist::queue::Status;
 
-/// A job's lock (held by the window downloading it): None when another window holds it.
-fn job_lock(job: &Job) -> Option<std::fs::File> {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in job.release.title.bytes().chain(format!("{:?}", job.keys).bytes()) {
-        h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+/// Starts the downloading process when it does not run (without a window; it goes on when the
+/// windows close), and waits a little for it to answer.
+fn ensure_agent() -> bool {
+    if episodist::queue::running() {
+        return true;
     }
-    let dir = queue_file()?.parent()?.join("locks");
-    std::fs::create_dir_all(&dir).ok()?;
-    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(format!("{h:016x}.lock"))).ok()?;
-    f.try_lock().ok().map(|()| f)
-}
-
-/// The downloads not finished (see `Job`).
-fn queue_load() -> Vec<Job> {
-    queue_file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
-}
-
-fn queue_save(jobs: &[Job]) {
-    let Some(f) = queue_file() else { return };
-    if let Some(dir) = f.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    let Ok(exe) = std::env::current_exe() else { return false };
+    use std::os::windows::process::CommandExt;
+    // CREATE_NO_WINDOW | DETACHED_PROCESS
+    if std::process::Command::new(exe).arg("agent").creation_flags(0x0800_0000 | 0x0000_0008).spawn().is_err() {
+        return false;
     }
-    let _ = std::fs::write(f, serde_json::to_string(jobs).unwrap_or_default());
-}
-
-/// Takes a job (its first episode's key) off the queue on disk.
-fn queue_forget(key: (u64, u32, u32)) {
-    let mut q = queue_load();
-    q.retain(|j| !j.keys.contains(&key));
-    queue_save(&q);
-}
-
-/// How an episode's download goes.
-#[derive(Clone, Debug)]
-enum Downloading {
-    Waiting,
-    Going(episodist::download::Progress),
-    Done,
-    Failed(String),
-    /// Cancelled by the user (again to be downloaded)
-    Cancelled,
-}
-
-impl Downloading {
-    fn is_running(&self) -> bool {
-        matches!(self, Downloading::Waiting | Downloading::Going(_))
+    for _ in 0..50 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if episodist::queue::running() {
+            return true;
+        }
     }
+    false
 }
 
 /// Looking for a season's missing episodes (key: the show's TVmaze id and the season).
@@ -1190,6 +1149,8 @@ enum Msg {
     LangText(String),
     /// Settings, Torrents: Prowlarr's address, its key; a quality allowed or not; the sound
     /// wanted; a codec order (of `CODEC_ORDERS`); groups preferred or (true) left out
+    /// Settings: downloads start after logging in, or not
+    Autostart(bool),
     ProwlarrUrl(String),
     ProwlarrKey(String),
     Quality(&'static str, bool),
@@ -1284,13 +1245,10 @@ enum Msg {
     DownloadPause(Vec<(u64, u32, u32)>, bool),
     /// Cancel these episodes' downloads (what came of them goes)
     DownloadCancel(Vec<(u64, u32, u32)>),
-    /// How a download goes (its episodes)
-    Downloaded(Slot<(Vec<(u64, u32, u32)>, Downloading)>),
-    DownloadsDone,
-    /// Episodes another window downloads (taken off this one's list)
-    DownloadsElsewhere(Vec<(u64, u32, u32)>),
-    /// The queue on disk looked at: downloads nobody goes on with are taken up
-    QueueCheck,
+    /// What the downloading process says of its jobs (None: it does not run)
+    AgentState(Slot<Option<Vec<episodist::queue::JobState>>>),
+    /// Sending to the downloading process failed (why)
+    AgentFailed(String),
     FetchDone,
     CheckFetch(PathBuf, &'static str, bool),
     FetchStop,
@@ -1356,6 +1314,8 @@ struct RenameWindow {
     unchecked: Vec<PathBuf>,
     /// Subtitles in other languages checked by hand (else left unchecked, see Settings)
     others_on: HashSet<PathBuf>,
+    /// Whether downloads start after logging in (the Task Scheduler's task; read when Settings open)
+    autostart: bool,
     /// Settings' boxes of groups preferred and left out, as typed
     groups_text: (Option<String>, Option<String>),
     /// The box to add a subtitle language (Settings): focused, its text
@@ -1426,14 +1386,17 @@ struct RenameWindow {
     hunt_pick: HashMap<(u64, u32, u32), String>,
     /// How downloads go (by episode)
     downloads: HashMap<(u64, u32, u32), Downloading>,
-    download_task: Option<ComponentTask>,
-    /// Looks at the queue on disk now and then
-    queue_ticker: Option<ComponentTask>,
+    /// Asks the downloading process how its jobs go, every second
+    agent_watch: Option<ComponentTask>,
     /// Shows' names by id, of the downloads (for their bars)
     job_shows: HashMap<u64, String>,
-    /// Each running or waiting download's control (by episode; one release: the same for its
-    /// episodes)
-    download_controls: HashMap<(u64, u32, u32), Arc<episodist::download::Control>>,
+    /// Episodes whose downloads are paused
+    download_paused: HashSet<(u64, u32, u32)>,
+    /// What each episode being downloaded is: the release taken, where it goes (without the
+    /// extension)
+    download_info: HashMap<(u64, u32, u32), (String, PathBuf)>,
+    /// Episodes being downloaded seen in this window (their end reads the folders again)
+    downloading_here: HashSet<(u64, u32, u32)>,
     fetch_stop: Arc<std::sync::atomic::AtomicBool>,
     fetch_total: usize,
     /// Also for the episodes that stay as they are (asked for); how many of those lack subtitles
@@ -2267,7 +2230,7 @@ impl RenameWindow {
 
     /// Whether an episode's download is paused (also one waiting for its turn).
     fn download_paused(&self, k: (u64, u32, u32)) -> bool {
-        self.download_controls.get(&k).is_some_and(|c| c.pause.load(std::sync::atomic::Ordering::Relaxed))
+        self.download_paused.contains(&k)
     }
 
     /// The release taken for a missing episode (chosen by hand, else by the preferences), and
@@ -2302,9 +2265,6 @@ impl RenameWindow {
     /// Downloads the missing episodes checked, one release after another, in the background:
     /// each to its place by the format (the season's folder, in the library when files go there).
     fn start_downloads(&mut self, context: &ComponentContext<Self>) {
-        if self.download_task.is_some() {
-            return;
-        }
         let wanted = self.downloads_wanted();
         if wanted.is_empty() {
             return;
@@ -2362,123 +2322,20 @@ impl RenameWindow {
         for j in &jobs {
             self.job_shows.insert(j.keys[0].0, j.show.clone());
         }
-        let mut queue = queue_load();
-        queue.extend(jobs.iter().cloned());
-        queue_save(&queue);
-        self.run_jobs(jobs, context);
-    }
-
-    /// Downloads `jobs`, one after another, in the background (see `start_downloads`).
-    fn run_jobs(&mut self, jobs: Vec<Job>, context: &ComponentContext<Self>) {
+        // to the downloading process (started when it does not run); shown waiting at once
         for j in &jobs {
             for k in &j.keys {
                 self.downloads.insert(*k, Downloading::Waiting);
+                self.downloading_here.insert(*k);
             }
-        }
-        let mut controls = Vec::new();
-        for j in &jobs {
-            let c = Arc::new(episodist::download::Control::default());
-            for k in &j.keys {
-                self.download_controls.insert(*k, c.clone());
-            }
-            controls.push(c);
         }
         let report = context.completion();
-        self.download_task = Some(context.spawn_background(move |_| {
-            let tell = |keys: &[(u64, u32, u32)], d: Downloading| {
-                let _ = report.clone().complete(Msg::Downloaded(Arc::new(Mutex::new(Some((keys.to_vec(), d))))));
-            };
-            for (job, control) in jobs.into_iter().zip(controls) {
-                let keys = job.keys.clone();
-                // another window downloads it: not here
-                let Some(_lock) = job_lock(&job) else {
-                    let _ = report.clone().complete(Msg::DownloadsElsewhere(keys.clone()));
-                    continue;
-                };
-                // done by another window meanwhile (off the queue): not again
-                if !queue_load().iter().any(|j| j.keys == keys && j.release.title == job.release.title) {
-                    let _ = report.clone().complete(Msg::DownloadsElsewhere(keys.clone()));
-                    continue;
-                }
-                // cancelled before its turn
-                if control.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    queue_forget(keys[0]);
-                    continue;
-                }
-                // the release, then those to try instead when its sound is not the one wanted
-                let mut set_aside: Vec<PathBuf> = Vec::new();
-                let mut outcome: Option<Result<(episodist::prowlarr::Release, episodist::download::Outcome), String>> = None;
-                for release in std::iter::once(job.release.clone()).chain(job.alternatives.iter().cloned()) {
-                    if release.title != job.release.title {
-                        // shown as the one taken now
-                        let _ = report.clone().complete(Msg::HuntPickAll(keys.iter().map(|k| (*k, release.title.clone())).collect()));
-                    }
-                    let Some(source) = episodist::download::Source::of(&release) else {
-                        outcome = Some(Err(tr("vydání nemá odkaz", "the release has no link").into()));
-                        continue;
-                    };
-                    let last = std::cell::Cell::new(std::time::Instant::now() - std::time::Duration::from_secs(5));
-                    let got = episodist::download::download(&source, &release.title, &job.show, &job.targets, &job.languages, &job.sound, &|g| {
-                        // now and then (each message redraws the window)
-                        if last.get().elapsed() >= std::time::Duration::from_millis(900) {
-                            last.set(std::time::Instant::now());
-                            tell(&keys, Downloading::Going(g.clone()));
-                        }
-                    }, &control);
-                    match got {
-                        Ok(done) => {
-                            outcome = Some(Ok((release, done)));
-                            break;
-                        }
-                        Err(e) => match e.downcast_ref::<episodist::download::NoSound>() {
-                            Some(n) => {
-                                set_aside.extend(n.kept.iter().cloned());
-                                outcome = Some(Err(format!("{e:#}")));
-                            }
-                            None => {
-                                outcome = Some(Err(format!("{e:#}")));
-                                break;
-                            }
-                        },
-                    }
-                }
-                if control.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    episodist::download::discard(&set_aside);
-                    queue_forget(keys[0]);
-                    continue;
-                }
-                // stopped (the window closing): kept on the queue, goes on next time
-                if control.stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    continue;
-                }
-                queue_forget(keys[0]);
-                match outcome {
-                    Some(Ok((release, done))) => {
-                        // what the releases of the wrong sound left goes
-                        episodist::download::discard(&set_aside);
-                        // what they were released as (as for files renamed): the group for the
-                        // season's next ones, the subtitles that fit
-                        let moves: Vec<(PathBuf, PathBuf)> = done
-                            .files
-                            .iter()
-                            .filter(|f| is_video(f))
-                            .map(|f| {
-                                let ext = f.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
-                                (f.with_file_name(format!("{}.{ext}", release.title)), f.clone())
-                            })
-                            .collect();
-                        episodist::origins::remember(&moves);
-                        tell(&keys, Downloading::Done)
-                    }
-                    Some(Err(e)) => {
-                        episodist::download::discard(&set_aside);
-                        tell(&keys, Downloading::Failed(e))
-                    }
-                    None => {}
-                }
+        std::thread::spawn(move || {
+            let sent = if ensure_agent() { episodist::queue::add(&jobs) } else { Err(anyhow::anyhow!("the downloading process cannot be started")) };
+            if let Err(e) = sent {
+                let _ = report.complete(Msg::AgentFailed(format!("{e:#}")));
             }
-            Msg::DownloadsDone
-        }));
+        });
     }
 
     /// The release group a season's videos here are of (most of them), by the names they were
@@ -3332,7 +3189,7 @@ impl RenameWindow {
         let rows: Vec<i32> = match self.settings_tab {
             1 => vec![1, 2],
             2 => vec![4, 10, 11, 5, 6, 7],
-            3 => vec![20, 21, 22, 23, 24, 25],
+            3 => vec![20, 26, 21, 22, 23, 24, 25],
             _ => vec![0, 3, 8, 9],
         };
         let at = |n: i32| rows.iter().position(|r| *r == n).unwrap_or(0) as i32;
@@ -3684,6 +3541,19 @@ impl RenameWindow {
                                 ), 50))
                                 .into()
                         }),
+                        (26, heading(tr("Na pozadí", "Background")).grid_row(at(26)).vertical_alignment(VerticalAlignment::Center).into()),
+                        (26, CheckBox::new()
+                            .grid_row(at(26))
+                            .grid_column(1)
+                            .grid_column_span(2)
+                            .is_checked(self.autostart)
+                            .content(tr("Stahovat po přihlášení i bez otevřeného okna", "Download after logging in, without a window open"))
+                            .on_is_checked_changed(context.callback(|v: Option<bool>| Msg::Autostart(v.unwrap_or(false))))
+                            .tip(wrap(tr(
+                                "Stahování běží na pozadí (ikona v oznamovací oblasti, když se něco stahuje) a po zavření oken pokračuje. Zaškrtnuté: spouští se i po přihlášení, bez otevření Episodistu, takže rozjeté stahování pokračuje a půjde ovládat z telefonu. Končí s odhlášením. (Úloha v Plánovači úloh Windows.)",
+                                "Downloads run in the background (an icon in the notification area while something downloads) and go on when the windows close. Checked: they also start after logging in, without opening Episodist, so downloads going on continue and can be controlled from a phone. They end with logging out. (A task in Windows' Task Scheduler.)",
+                            ), 50))
+                            .into()),
                         (21, heading(tr("Kvalita", "Quality")).grid_row(at(21)).vertical_alignment(VerticalAlignment::Center).into()),
                         (21, StackPanel::new()
                             .grid_row(at(21))
@@ -3879,6 +3749,7 @@ impl Component for RenameWindow {
             unchecked: Vec::new(),
             others_on: HashSet::new(),
             groups_text: (None, None),
+            autostart: false,
             lang_focus: false,
             lang_text: String::new(),
             ignored: Vec::new(),
@@ -3904,10 +3775,11 @@ impl Component for RenameWindow {
             hunt_on: HashSet::new(),
             hunt_pick: HashMap::new(),
             downloads: HashMap::new(),
-            download_task: None,
-            queue_ticker: None,
+            agent_watch: None,
             job_shows: HashMap::new(),
-            download_controls: HashMap::new(),
+            download_paused: HashSet::new(),
+            download_info: HashMap::new(),
+            downloading_here: HashSet::new(),
             fetch_stop: Arc::default(),
             fetch_total: 0,
             fetch_all: false,
@@ -3968,13 +3840,22 @@ impl Component for RenameWindow {
         // is the context menu entry there? (asked in the background: PowerShell takes a moment)
         me.menu_task = Some(context.spawn_background(|_| Msg::MenuState(crate::install::is_installed())));
         me.load(context);
-        // downloads not finished (their window closed): they go on here (each in one window
-        // only: the one holding its lock); looked for again now and then
-        me.update(Msg::QueueCheck, context);
+        // how the downloads go (the downloading process's jobs, whichever window sent them);
+        // jobs on the queue from before and no process running: it is started
         let tick = context.completion();
-        me.queue_ticker = Some(context.spawn_background(move |_| loop {
-            std::thread::sleep(std::time::Duration::from_secs(30));
-            let _ = tick.clone().complete(Msg::QueueCheck);
+        me.agent_watch = Some(context.spawn_background(move |_| {
+            if !episodist::queue::load().is_empty() {
+                ensure_agent();
+            }
+            loop {
+                let mut state = episodist::queue::state();
+                // jobs on the queue and the process gone (it fell): started again at once
+                if state.is_none() && !episodist::queue::load().is_empty() && ensure_agent() {
+                    state = episodist::queue::state();
+                }
+                let _ = tick.clone().complete(Msg::AgentState(Arc::new(Mutex::new(Some(state)))));
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
         }));
         me
     }
@@ -4505,6 +4386,7 @@ impl Component for RenameWindow {
             }
             Msg::SettingsOpen => {
                 self.cache_size = episodist::tvmaze::cache_size();
+                self.autostart = crate::autostart::enabled();
                 for site in ["titulky.com", "opensubtitles.com"] {
                     let l = self.logins.entry(site).or_default();
                     l.logged_in = episodist::secrets::load(site).ok().flatten().map(|(user, _)| user);
@@ -4559,74 +4441,92 @@ impl Component for RenameWindow {
             }
             Msg::Download => self.start_downloads(context),
             Msg::DownloadPause(keys, on) => {
-                for k in keys {
-                    if let Some(c) = self.download_controls.get(&k) {
-                        episodist::download::Control::set(&c.pause, on);
-                    }
-                    // shown at once (the next report says it too)
-                    if let Some(Downloading::Going(g)) = self.downloads.get_mut(&k) {
-                        g.paused = on;
+                // shown at once (the process's next answer says it too)
+                for k in &keys {
+                    if on {
+                        self.download_paused.insert(*k);
+                    } else {
+                        self.download_paused.remove(k);
                     }
                 }
+                let report = context.completion();
+                std::thread::spawn(move || {
+                    if let Err(e) = episodist::queue::pause(&keys, on) {
+                        let _ = report.complete(Msg::AgentFailed(format!("{e:#}")));
+                    }
+                });
             }
             Msg::DownloadCancel(keys) => {
-                for k in keys {
-                    if let Some(c) = self.download_controls.get(&k) {
-                        episodist::download::Control::set(&c.cancel, true);
-                    }
-                    self.downloads.insert(k, Downloading::Cancelled);
+                for k in &keys {
+                    self.downloads.insert(*k, Downloading::Cancelled);
                 }
+                let report = context.completion();
+                std::thread::spawn(move || {
+                    if let Err(e) = episodist::queue::cancel(&keys) {
+                        let _ = report.complete(Msg::AgentFailed(format!("{e:#}")));
+                    }
+                });
             }
-            Msg::Downloaded(slot) => {
-                if let Some((keys, state)) = take(&slot) {
-                    for k in keys {
-                        if !matches!(self.downloads.get(&k), Some(Downloading::Cancelled)) {
-                            self.downloads.insert(k, state.clone());
+            Msg::AgentFailed(why) => self.error = Some(note_text(&why)),
+            Msg::AgentState(slot) => {
+                let Some(state) = take(&slot) else { return };
+                let jobs = state.unwrap_or_default();
+                // the episodes' downloads as the process tells them (the latest job of each)
+                let before = std::mem::take(&mut self.downloads);
+                self.download_paused.clear();
+                self.download_info.clear();
+                for j in &jobs {
+                    self.job_shows.insert(j.keys[0].0, j.show.clone());
+                    for (n, k) in j.keys.iter().enumerate() {
+                        if let Some(t) = j.targets.get(n) {
+                            self.download_info.insert(*k, (j.release.clone(), t.clone()));
+                        }
+                        self.downloads.insert(*k, j.status.clone());
+                        if j.paused {
+                            self.download_paused.insert(*k);
+                        }
+                        // the release taken now (another one tried: its sound)
+                        if j.status.is_running() && self.hunts.contains_key(&(k.0, k.1)) {
+                            self.hunt_pick.insert(*k, j.release.clone());
                         }
                     }
                 }
-            }
-            Msg::DownloadsElsewhere(keys) => {
-                for k in keys {
-                    self.downloads.remove(&k);
-                    self.download_controls.remove(&k);
+                // a cancel asked for and not yet told: kept so
+                for (k, d) in before {
+                    if matches!(d, Downloading::Cancelled) && self.downloads.get(&k).is_none_or(|d| d.is_running()) && jobs.iter().any(|j| j.keys.contains(&k)) {
+                        self.downloads.insert(k, d);
+                    }
                 }
-            }
-            Msg::QueueCheck => {
-                if self.download_task.is_none() {
-                    // the jobs nobody holds (their window closed), not done here meanwhile
-                    let orphans: Vec<Job> = queue_load().into_iter().filter(|j| job_lock(j).is_some()).collect();
-                    if !orphans.is_empty() {
-                        for j in &orphans {
-                            self.job_shows.insert(j.keys[0].0, j.show.clone());
+                // ended ones of this window: done (the folders read again), cancelled (to be
+                // downloaded again, unchecked), failed (shown)
+                let mut done = false;
+                for (k, d) in self.downloads.clone() {
+                    if d.is_running() {
+                        self.downloading_here.insert(k);
+                        continue;
+                    }
+                    if !self.downloading_here.remove(&k) {
+                        continue;
+                    }
+                    match d {
+                        Downloading::Done => {
+                            done = true;
+                            self.hunt_on.remove(&k);
+                            if let Some(Hunt::Done { missing, .. }) = self.hunts.get_mut(&(k.0, k.1)) {
+                                missing.retain(|m| m.episode != k.2);
+                            }
                         }
-                        self.run_jobs(orphans, context);
+                        Downloading::Cancelled => {
+                            self.hunt_on.remove(&k);
+                        }
+                        _ => {}
                     }
                 }
-            }
-            Msg::DownloadsDone => {
-                self.download_task = None;
-                self.download_controls.clear();
-                // cancelled ones: to be downloaded again (unchecked)
-                let cancelled: Vec<(u64, u32, u32)> = self.downloads.iter().filter(|(_, d)| matches!(d, Downloading::Cancelled)).map(|(k, _)| *k).collect();
-                for k in cancelled {
-                    self.downloads.remove(&k);
-                    self.hunt_on.remove(&k);
-                }
-                // the episodes are there now: read the folders again
-                let done: Vec<(u64, u32, u32)> = self.downloads.iter().filter(|(_, d)| matches!(d, Downloading::Done)).map(|(k, _)| *k).collect();
-                for k in &done {
-                    self.hunt_on.remove(k);
-                    self.downloads.remove(k);
-                    if let Some(Hunt::Done { missing, .. }) = self.hunts.get_mut(&(k.0, k.1)) {
-                        missing.retain(|m| m.episode != k.2);
-                    }
-                }
-                if !done.is_empty() {
+                // ended long ago, or cancelled: as if never downloaded (the row offers it again)
+                self.downloads.retain(|_, d| !matches!(d, Downloading::Done | Downloading::Cancelled));
+                if done {
                     self.load(context);
                 }
-                // others left on the queue meanwhile (another window closed)
-                self.update(Msg::QueueCheck, context);
             }
             Msg::Fetched(slot) => {
                 if let Some((video, language, f)) = take(&slot) {
@@ -4741,6 +4641,14 @@ impl Component for RenameWindow {
             }
             Msg::Inside(None) => {}
             Msg::LangFocus(on) => self.lang_focus = on,
+            Msg::Autostart(on) => {
+                let done = if on { crate::autostart::enable() } else { crate::autostart::disable() };
+                match done {
+                    Ok(()) => self.autostart = on,
+                    Err(e) => self.error = Some(format!("{e:#}")),
+                }
+                self.autostart = crate::autostart::enabled();
+            }
             Msg::ProwlarrUrl(v) => {
                 self.config.torrents.prowlarr_url = Some(v).filter(|v| !v.trim().is_empty());
                 let _ = self.config.save(&self.config_path);
@@ -5970,6 +5878,48 @@ impl Component for RenameWindow {
                 seasons.sort_unstable();
                 seasons.dedup();
                 for season in seasons {
+                    // episodes being downloaded without a search here (sent from another window,
+                    // or before this one opened): rows of how they go
+                    let listed: Vec<u32> = match self.hunts.get(&(show, season)) {
+                        Some(Hunt::Done { missing, .. }) => missing.iter().map(|m| m.episode).collect(),
+                        _ => Vec::new(),
+                    };
+                    let mut others: Vec<((u64, u32, u32), &Downloading)> =
+                        self.downloads.iter().filter(|(k, d)| k.0 == show && k.1 == season && d.is_running() && !listed.contains(&k.2)).map(|(k, d)| (*k, d)).collect();
+                    others.sort_by_key(|(k, _)| *k);
+                    for (k, state) in others {
+                        let Some((release, goes)) = self.download_info.get(&k).cloned() else { continue };
+                        row += 1;
+                        cells.push(line(row));
+                        let left = TextBlock::new().text(release).text_trimming(TextTrimming::CharacterEllipsis).vertical_alignment(VerticalAlignment::Center);
+                        let menu = Menu::new(
+                            vec![
+                                if self.download_paused(k) { MenuItem::item("resume", tr("Pokračovat", "Go on")) } else { MenuItem::item("pause", tr("Pozastavit", "Pause")) },
+                                MenuItem::item("cancel", tr("Zrušit stahování", "Cancel the download")),
+                            ],
+                            context.callback(move |key: Key| if key == Key::from("cancel") { Msg::DownloadCancel(vec![k]) } else { Msg::DownloadPause(vec![k], key == Key::from("pause")) }),
+                        );
+                        cells.push(with_menu(
+                            Some(menu),
+                            Grid::new()
+                                .background(Color::transparent())
+                                .columns([GridLength::Pixel(20.0), GridLength::STAR])
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .children((glyph_text("\u{E896}", 13.0, Color::rgb(0x2E, 0x9E, 0x44).into()).vertical_alignment(VerticalAlignment::Center), Border::new().grid_column(1).content(left)))
+                                .grid_row(row)
+                                .grid_column(2)
+                                .margin(Thickness::new(indent, 0.0, 0.0, 0.0)),
+                        ));
+                        let icon = match state {
+                            Downloading::Going(g) if !g.metadata => Some(progress_text(g)),
+                            Downloading::Going(_) => Some(ring(tr("Zjišťuji obsah torrentu…", "Getting the torrent's description…"))),
+                            _ if self.download_paused(k) => Some(glyph_text("\u{E769}", 12.0, ThemeBrush::PrimaryText.into()).opacity(0.6).tip(tr("Pozastaveno (čeká na řadu)", "Paused (waiting for its turn)"))),
+                            _ => Some(ring(tr("Čeká na řadu", "Waiting for its turn"))),
+                        };
+                        cells.push(details(row, &[], None, None, icon));
+                        // (a stem may have dots: ".mkv" put after it, not instead of a part)
+                        cells.push(target(&plan.dir.join("x"), &PathBuf::from(format!("{}.mkv", goes.display())), row));
+                    }
                     let Some(hunt) = self.hunts.get(&(show, season)) else { continue };
                     let note_row = |text: String, busy: bool, warning: bool, cells: &mut Vec<View>, row: &mut i32| {
                         *row += 1;
@@ -6280,18 +6230,9 @@ impl Component for RenameWindow {
                     ));
                 }
             }
-            // downloads not shown in the list (going on from before the window was opened): how
-            // they go, all together
-            let shown: HashSet<(u64, u32, u32)> = self
-                .hunts
-                .iter()
-                .filter_map(|((show, season), h)| match h {
-                    Hunt::Done { missing, .. } => Some(missing.iter().map(move |m| (*show, *season, m.episode))),
-                    _ => None,
-                })
-                .flatten()
-                .collect();
-            let hidden: Vec<((u64, u32, u32), &Downloading)> = self.downloads.iter().filter(|(k, d)| d.is_running() && !shown.contains(k)).map(|(k, d)| (*k, d)).collect();
+            // how the downloads go: a bar a show (rows of seasons open here show them too, as
+            // with subtitles)
+            let hidden: Vec<((u64, u32, u32), &Downloading)> = self.downloads.iter().filter(|(_, d)| d.is_running()).map(|(k, d)| (*k, d)).collect();
             // one bar a show (its seasons together)
             let mut shows: Vec<u64> = hidden.iter().map(|(k, _)| k.0).collect();
             shows.sort_unstable();
@@ -6551,7 +6492,7 @@ impl Component for RenameWindow {
             "Ctrl+S".to_string()
         };
         let downloads = self.downloads_wanted().len();
-        let downloading = self.download_task.is_some();
+        let downloading = self.downloads.values().any(Downloading::is_running);
         let running: Vec<(u64, u32, u32)> = self.downloads.iter().filter(|(_, d)| d.is_running()).map(|(k, _)| *k).collect();
         let all_paused = !running.is_empty() && running.iter().all(|k| self.download_paused(*k));
         // the missing episodes checked (there only when some were looked for)

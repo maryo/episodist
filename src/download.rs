@@ -40,7 +40,7 @@ pub struct Wanted {
 }
 
 /// How a download is going (for the window or a terminal).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Progress {
     /// Bytes there of the files wanted, and all of them
     pub done: i64,
