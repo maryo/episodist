@@ -383,6 +383,12 @@ fn with_menu(menu: Option<Menu>, view: impl Into<View>) -> View {
 
 /// What a subtitle file's name has after its video's name: ".en.srt", ".srt" (None: named
 /// otherwise).
+/// "123" → (123, None); "123/2" → (123, Some(2)): a show's or season's key of timing sources.
+fn key_parts(key: &str) -> Option<(u64, Option<u32>)> {
+    let (show, season) = key.split_once('/').map_or((key, None), |(a, b)| (a, Some(b)));
+    Some((show.parse().ok()?, season.and_then(|s| s.parse().ok())))
+}
+
 /// The ending of `sub` (see `subtitle_suffix`) when it can be a timing source: text subtitles
 /// whose times can be read, or a VobSub's .idx with its .sub (not the .sub itself, nor pictures
 /// it cannot read).
@@ -4392,7 +4398,23 @@ impl Component for RenameWindow {
                     None => sources.remove(&key),
                 };
                 let _ = self.config.save(&self.config_path);
+                // what was found for its episodes was judged against the old source: judged
+                // again (the sites' lists and files are kept: nothing asked anew)
+                let (show, season) = match key_parts(&key) {
+                    Some(k) => k,
+                    None => (0, None),
+                };
+                let videos: HashSet<PathBuf> = self
+                    .plans
+                    .iter()
+                    .filter(|p| p.show.as_ref().is_some_and(|s| s.id == show))
+                    .flat_map(|p| &p.items)
+                    .filter(|i| season.is_none_or(|n| i.episode.as_ref().is_some_and(|e| e.season == n)))
+                    .map(|i| i.src.clone())
+                    .collect();
+                self.fetched.retain(|(v, _), f| !videos.contains(v) || !matches!(f, Fetch::Found { .. } | Fetch::Missing(_)));
                 self.update(Msg::TimingSource(marked, Vec::new()), context);
+                self.start_fetch(context);
             }
             Msg::CheckTiming(list, again) => {
                 let tolerance = self.config.timing.tolerance_ms;
