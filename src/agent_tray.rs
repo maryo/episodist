@@ -77,15 +77,14 @@ fn tip(s: &Shared) -> String {
         2..=4 => tr("díly", "episodes"),
         _ => tr("dílů", "episodes"),
     };
-    let mut t = format!("Episodist: {} {n} {what}", tr("stahuje se", "downloading"));
-    if running.iter().all(|j| j.paused) && !running.is_empty() {
-        t = format!("Episodist: {} {n} {what}", tr("pozastaveno", "paused"));
-    }
+    // on lines: what, how far, how long
+    let paused = running.iter().all(|j| j.paused) && !running.is_empty();
+    let mut t = format!("Episodist\n{} {n} {what}", if paused { tr("Pozastaveno:", "Paused:") } else { tr("Stahuje se", "Downloading") });
     if total > 0 {
-        t += &format!(" · {:.0} %", (done as f64 * 100.0 / total as f64).floor());
-        if rate > 0 {
+        t += &format!(": {:.0} %", (done as f64 * 100.0 / total as f64).floor());
+        if rate > 0 && !paused {
             let s = (total - done).max(0) / rate;
-            t += &if s >= 3600 { format!(" · {} {} h {} min", tr("zbývá", "left"), s / 3600, s % 3600 / 60) } else { format!(" · {} {} min", tr("zbývá", "left"), s / 60 + 1) };
+            t += &if s >= 3600 { format!("\n{} {} h {} min", tr("Zbývá", "Left:"), s / 3600, s % 3600 / 60) } else { format!("\n{} {} min", tr("Zbývá", "Left:"), s / 60 + 1) };
         }
     }
     t

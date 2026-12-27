@@ -312,7 +312,7 @@ fn progress_text(g: &episodist::download::Progress) -> View {
     };
     let playable = if g.playable.is_empty() { String::new() } else { format!("\n{}", tr("Už jde přehrát (začátek i konec jsou stažené).", "Can be played already (its start and end are there).")) };
     let tip = format!(
-        "{:.1} / {:.1} MB  ·  {:.1} MB/s  ·  {left}\n{} {}, {} {}{playable}",
+        "{:.1} / {:.1} MB\n{:.1} MB/s, {left}\n{} {}, {} {}{playable}",
         g.done as f64 / 1e6,
         g.total as f64 / 1e6,
         g.rate as f64 / 1e6,
@@ -336,6 +336,16 @@ fn progress_text(g: &episodist::download::Progress) -> View {
 
 /// Seasons as said: "1. série", "1. a 2. série", "1., 2. a 3. série"; "season 1", "seasons 1
 /// and 2" ("Season 1" at the start of a line).
+/// "3 dílů" after "ze" / "of 3 episodes": how many, in the genitive (2 dílů, 1 dílu).
+fn episodes_of(n: usize) -> String {
+    match (czech(), n) {
+        (true, 1) => "1 dílu".into(),
+        (true, n) => format!("{n} dílů"),
+        (false, 1) => "1 episode".into(),
+        (false, n) => format!("{n} episodes"),
+    }
+}
+
 /// Named as the library's season folders are, when there is a library and it has them
 /// (`structure`: "{show}\\Season {season}" → "Season 1", "Season 1, Season 2"; "S{season:2}"
 /// → "S01").
@@ -2229,8 +2239,8 @@ impl RenameWindow {
             .map(|&e| self.hunt_taken(hunt, (show, season, e)).and_then(|(r, _)| episodist::release::read(&r.title).group))
             .collect();
         let current = groups.iter().map(|(g, ..)| g.clone()).max_by_key(|g| now_groups.iter().filter(|x| x.as_deref() == Some(g.as_str())).count());
-        let label = |(g, desc, n): &(String, String, usize)| format!("{g}  ·  {desc}  ·  {} {n}/{}", tr("díly", "episodes"), numbers.len());
-        let shown = groups.iter().find(|x| Some(&x.0) == current.as_ref()).map(|(g, desc, _)| format!("{g} · {desc}")).unwrap_or_default();
+        let label = |(g, desc, n): &(String, String, usize)| format!("{g} ({desc}), {n} {} {}", tr("ze", "of"), episodes_of(numbers.len()));
+        let shown = groups.iter().find(|x| Some(&x.0) == current.as_ref()).map(|(g, desc, _)| format!("{g} ({desc})")).unwrap_or_default();
         let items: Vec<MenuItem> = groups.iter().enumerate().map(|(i, x)| MenuItem::item(i, if Some(&x.0) == current.as_ref() { format!("✓  {}", label(x)) } else { label(x) })).collect();
         let picks: Vec<Vec<((u64, u32, u32), String)>> = groups
             .iter()
@@ -6248,7 +6258,7 @@ impl Component for RenameWindow {
                     bars.push(bar(
                         vec![
                             TextBlock::new()
-                                .text(format!("{} {done} / {total} · {left}", tr("Kontroluji časování titulků", "Checking the subtitles' timing")))
+                                .text(format!("{} {done} / {total}, {left}", tr("Kontroluji časování titulků", "Checking the subtitles' timing")))
                                 .into(),
                             ProgressBar::new().maximum(total as f64).value(done as f64).into(),
                         ],
@@ -6299,14 +6309,32 @@ impl Component for RenameWindow {
                     .cloned()
                     .or_else(|| self.plans.iter().filter_map(|p| p.show.as_ref()).find(|s| s.id == show).map(|s| s.name.clone()))
                     .unwrap_or_default();
-                let mut text = format!("{name} · {} · {n} {what}", seasons_label(&seasons, false, self.season_folders()));
-                text += &if paused { format!(" · {}", tr("pozastaveno", "paused")) } else { String::new() };
-                if total > 0 {
-                    text += &format!(" · {:.0} %", (done as f64 * 100.0 / total as f64).floor());
-                }
+                // the show (bold) and its seasons on the left; how many and how far on the right,
+                // over the bar's end
+                let seasons_text = seasons_label(&seasons, false, self.season_folders());
+                let far = match (paused, total > 0) {
+                    (true, _) => tr("pozastaveno", "paused").to_string(),
+                    (false, true) => format!("{:.0} %", (done as f64 * 100.0 / total as f64).floor()),
+                    (false, false) => String::new(),
+                };
+                let mut right: Vec<View> = vec![TextBlock::new().text(format!("{n} {what}")).opacity(0.7).vertical_alignment(VerticalAlignment::Center).into()];
                 if playable > 0 {
-                    text += &format!(" · {} {playable}", tr("už jde přehrát:", "can be played:"));
+                    right.push(
+                        glyph_text("\u{E768}", 10.0, Color::rgb(0x2E, 0x9E, 0x44).into())
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .tip(format!("{} {playable}", tr("Už jde přehrát:", "Can be played already:")))
+                            .into(),
+                    );
                 }
+                right.push(TextBlock::new().text(far).min_width(36.0).horizontal_alignment(HorizontalAlignment::Right).vertical_alignment(VerticalAlignment::Center).into());
+                let heading = Grid::new()
+                    .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+                    .column_spacing(10.0)
+                    .children((
+                        TextBlock::new().text(name).font_weight(FontWeight::SEMI_BOLD).text_trimming(TextTrimming::CharacterEllipsis),
+                        TextBlock::new().grid_column(1).text(seasons_text).opacity(0.7).text_trimming(TextTrimming::CharacterEllipsis),
+                        StackPanel::new().grid_column(2).orientation(Orientation::Horizontal).spacing(10.0).children(right),
+                    ));
                 let (pause_keys, cancel_keys) = (keys.clone(), keys);
                 bars.push(
                     Border::new()
@@ -6326,7 +6354,7 @@ impl Component for RenameWindow {
                                         .spacing(4.0)
                                         .vertical_alignment(VerticalAlignment::Center)
                                         .children(vec![
-                                            TextBlock::new().text(text).text_trimming(TextTrimming::CharacterEllipsis).into(),
+                                            heading.into(),
                                             ProgressBar::new().maximum(total.max(1) as f64).value(done as f64).into(),
                                         ] as Vec<View>),
                                     Button::new()
