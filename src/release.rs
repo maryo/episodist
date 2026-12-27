@@ -326,11 +326,17 @@ pub fn choose(found: &[Release], show: &str, original: Option<&str>, season: u32
         // groups first among equals)
         let groups: BTreeSet<String> = here.iter().filter_map(|c| c.info.group.clone()).collect();
         let covers = |g: &str| wanted.iter().filter(|e| here.iter().any(|c| c.info.episodes.contains(e) && c.info.group.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(g)))).count();
+        // (among equals: the preferred one, then the one whose best release is best: source,
+        // codec, seeders)
+        let best_of = |g: &str| here.iter().filter(|c| c.info.group.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(g))).map(|c| score(c, prefs, None)).max();
         let group = library
             .filter(|l| covers(l) > 0)
             .map(str::to_string)
             .or_else(|| {
-                groups.iter().max_by_key(|g| (covers(g), prefs.groups.iter().position(|p| p.eq_ignore_ascii_case(g)).map_or(0, |p| usize::MAX - p))).cloned()
+                groups
+                    .iter()
+                    .max_by_key(|g| (covers(g), prefs.groups.iter().position(|p| p.eq_ignore_ascii_case(g)).map_or(0, |p| usize::MAX - p), best_of(g)))
+                    .cloned()
             });
         let lead = group.as_deref().and_then(|g| here.iter().find(|c| c.info.group.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(g))));
         let mut episodes = Vec::new();
@@ -429,6 +435,16 @@ mod tests {
                 // NTb has both: kept for both, though FLUX has more seeders for episode 2
                 assert_eq!(groups, vec![(1, "NTb".into()), (2, "NTb".into())]);
             }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn one_episode_most_seeders() {
+        let prefs = Prefs::default();
+        let found = vec![rel("Show.S01E02.1080p.WEB-DL.H264-TEST", 1500, 20), rel("Show.S01E02.1080p.WEB-DL.H264-OTHER", 1500, 80)];
+        match choose(&found, "Show", Some("English"), 1, &[2], &prefs, None) {
+            Choice::Picked { episodes, .. } => assert_eq!(episodes[0].1.info.group.as_deref(), Some("OTHER")),
             other => panic!("{other:?}"),
         }
     }
