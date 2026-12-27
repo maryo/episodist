@@ -41,3 +41,4 @@ windows = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Com
 # shell: the Explorer context menu (a DLL loaded by Explorer)
 [workspace]
 members = ["shell"]
+exclude = ["tools/torrent-pilot"]
