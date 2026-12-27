@@ -587,12 +587,21 @@ fn short_release(release: &str) -> String {
 }
 
 impl RenameWindow {
-    /// ⤓ by a show's or season's name: its missing episodes looked for (when that is on).
+    /// ⤓ by a show's name (when that is on): a menu to find its missing episodes (the seasons
+    /// open), or to download other seasons (the "Download a show" dialog with it picked).
     fn find_button(&self, sections: &[usize], column: i32, context: &ViewContext<RenameWindow>) -> View {
-        if !self.torrents_on() {
+        let show = sections.iter().find_map(|&g| self.plans.get(g)?.show.clone());
+        let (true, Some(show)) = (self.torrents_on(), show) else {
             return Border::new().grid_column(column).into();
-        }
+        };
         let sections = sections.to_vec();
+        let menu = Menu::new(
+            vec![
+                MenuItem::item("find", tr("Najít chybějící díly", "Find missing episodes")),
+                MenuItem::item("more", tr("Stáhnout další řady…", "Download other seasons…")),
+            ],
+            context.callback(move |key: Key| if key == Key::from("more") { Msg::NewShowFor(Box::new(show.clone())) } else { Msg::FindMissing(sections.clone()) }),
+        );
         Button::new()
             .grid_column(column)
             .horizontal_alignment(HorizontalAlignment::Left)
@@ -601,9 +610,8 @@ impl RenameWindow {
             .content(FontIcon::new().glyph("\u{E896}").font_size(12.0))
             .opacity(0.6)
             .is_enabled(!self.loading)
-            .on_click(context.callback(move |()| Msg::FindMissing(sections.clone())))
-            .tip(tr("Najít chybějící díly (Prowlarr)", "Find missing episodes (Prowlarr)"))
-            .into()
+            .tip(tr("Stáhnout chybějící díly nebo další řady (Prowlarr)", "Download missing episodes or other seasons (Prowlarr)"))
+            .menu(menu)
     }
 }
 
@@ -971,6 +979,8 @@ struct NewShow {
     /// Season, its aired episodes (number, title)
     seasons: Vec<(u32, Vec<(u32, String)>)>,
     chosen: HashSet<u32>,
+    /// The episodes had already (in the window, or in the library's season folders), by season
+    have: HashMap<u32, Vec<u32>>,
     hunts: HashMap<u32, Hunt>,
     busy: bool,
     error: Option<String>,
@@ -1341,6 +1351,8 @@ enum Msg {
     /// it; one picked (by its label); its episodes; a season checked; look; what was found for a
     /// season; download
     NewShowOpen,
+    /// The dialog with this show picked already (from its header)
+    NewShowFor(Box<episodist::tvmaze::Show>),
     NewShowClose,
     NewShowText(String),
     NewShowFocus(bool),
@@ -1348,6 +1360,8 @@ enum Msg {
     NewShowPick(String),
     NewShowEpisodes(Slot<Result<Vec<episodist::tvmaze::Episode>, String>>),
     NewShowSeason(u32, bool),
+    /// What the dialog's show has already looked up (the window, the library)
+    NewShowHave,
     NewShowFind,
     NewShowHunted(Slot<(u32, Hunt)>),
     NewShowDownload,
@@ -3939,6 +3953,33 @@ impl RenameWindow {
             .on_closed(context.callback(|_: ContentDialogResult| Msg::SettingsClosed))
     }
 
+    /// The episodes of `show` had already, by season: in the window, and in the library's season
+    /// folders (their videos' names).
+    fn episodes_had(&self, show: &episodist::tvmaze::Show, seasons: &[u32]) -> HashMap<u32, Vec<u32>> {
+        let mut have = self.present_episodes(show.id);
+        let (Some(root), Some(engine)) = (self.config.library.root.clone(), self.any_engine()) else { return have };
+        let library = episodist::plan::Library { root, structure: self.config.library.structure.clone(), move_files: true };
+        for &season in seasons {
+            let Some(dir) = episodist::plan::library_dir(&library, show, season, &engine.rules, self.config.naming.windows_compatible) else { continue };
+            let list = have.entry(season).or_default();
+            for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let p = e.path();
+                if !is_video(&p) {
+                    continue;
+                }
+                let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                if let Some(ep) = engine.rules.parse_episode(&stem, Some(season), Some(&show.name))
+                    && ep.season.is_none_or(|s| s == season)
+                {
+                    list.extend(ep.episodes);
+                }
+            }
+            list.sort_unstable();
+            list.dedup();
+        }
+        have
+    }
+
     /// Sections for season folders opened from a downloads' bar that have no episode yet (only
     /// parts): the show's header and its downloads' rows.
     fn add_download_sections(&mut self) {
@@ -4109,10 +4150,16 @@ impl RenameWindow {
                 (false, 1) => "1 episode".to_string(),
                 (false, n) => format!("{n} episodes"),
             };
-            let label = format!("{} ({count})", seasons_label(&[season], true, self.season_folders()));
+            let had = n.have.get(&season).map_or(0, |h| list.iter().filter(|(e, _)| h.contains(e)).count());
+            let label = match had {
+                0 => format!("{} ({count})", seasons_label(&[season], true, self.season_folders())),
+                h if h == list.len() => format!("{} ({count}, {})", seasons_label(&[season], true, self.season_folders()), tr("máš všechny", "all had")),
+                h => format!("{} ({count}, {} {h})", seasons_label(&[season], true, self.season_folders()), tr("máš", "had")),
+            };
             parts.push(
                 CheckBox::new()
                     .is_checked(n.chosen.contains(&season))
+                    .is_enabled(had < list.len())
                     .content(label)
                     .on_is_checked_changed(context.callback(move |v: Option<bool>| Msg::NewShowSeason(season, v.unwrap_or(false))))
                     .into(),
@@ -5203,6 +5250,10 @@ impl Component for RenameWindow {
             Msg::Inside(None) => {}
             Msg::LangFocus(on) => self.lang_focus = on,
             Msg::NewShowOpen => self.new_show = Some(NewShow::default()),
+            Msg::NewShowFor(show) => {
+                self.new_show = Some(NewShow { text: show.label(), found: vec![*show.clone()], ..Default::default() });
+                self.update(Msg::NewShowPick(show.label()), context);
+            }
             Msg::NewShowClose => self.new_show = None,
             Msg::NewShowFocus(on) => {
                 if let Some(n) = &mut self.new_show {
@@ -5233,6 +5284,8 @@ impl Component for RenameWindow {
                 let Some(show) = n.found.iter().find(|s| s.label() == label).cloned() else { return };
                 n.text = show.label();
                 n.show = Some(show.clone());
+                // picked: the list of names closes (it opens again when typed in)
+                n.found.clear();
                 n.seasons.clear();
                 n.chosen.clear();
                 n.hunts.clear();
@@ -5268,6 +5321,16 @@ impl Component for RenameWindow {
                     Some(Err(e)) => n.error = Some(e),
                     None => {}
                 }
+                // what is had already (out of the dialog's borrow)
+                self.update(Msg::NewShowHave, context);
+            }
+            Msg::NewShowHave => {
+                let Some(n) = &self.new_show else { return };
+                let (Some(show), seasons) = (n.show.clone(), n.seasons.iter().map(|(s, _)| *s).collect::<Vec<_>>()) else { return };
+                let have = self.episodes_had(&show, &seasons);
+                if let Some(n) = &mut self.new_show {
+                    n.have = have;
+                }
             }
             Msg::NewShowSeason(season, on) => {
                 if let Some(n) = &mut self.new_show {
@@ -5288,8 +5351,8 @@ impl Component for RenameWindow {
                 for s in &seasons {
                     n.hunts.insert(*s, Hunt::Searching);
                 }
-                // what the library has of the show already (its season folders): not again
-                let present: HashMap<u32, Vec<u32>> = HashMap::new();
+                // what is had already (the window, the library's season folders): not again
+                let present: HashMap<u32, Vec<u32>> = n.have.clone();
                 let prowlarr = episodist::prowlarr::find(self.config.torrents.prowlarr_url.as_deref(), self.config.torrents.prowlarr_key.as_deref());
                 let prefs = self.config.torrents.prefs.clone();
                 let report = context.completion();
