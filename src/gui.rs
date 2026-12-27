@@ -4388,6 +4388,7 @@ impl Component for RenameWindow {
                 }
             }
             Msg::SourceRule(key, ending, marked) => {
+                let (show, season) = key_parts(&key).unwrap_or((0, None));
                 let sources = &mut self.config.timing.sources;
                 // chosen for the whole show: its seasons' own choices go
                 if !key.contains('/') {
@@ -4400,10 +4401,6 @@ impl Component for RenameWindow {
                 let _ = self.config.save(&self.config_path);
                 // what was found for its episodes was judged against the old source: judged
                 // again (the sites' lists and files are kept: nothing asked anew)
-                let (show, season) = match key_parts(&key) {
-                    Some(k) => k,
-                    None => (0, None),
-                };
                 let videos: HashSet<PathBuf> = self
                     .plans
                     .iter()
