@@ -192,7 +192,7 @@ pub struct Prefs {
     pub avoided_groups: Vec<String>,
     /// Sources, best first (one not listed: after them)
     pub sources: Vec<String>,
-    /// Codecs, best first
+    /// Codecs, best first; "H.265 10bit" sets 10-bit apart ("H.265" alone: both)
     pub codecs: Vec<String>,
     /// Which sound a release must have
     pub sound: Sound,
@@ -221,7 +221,7 @@ impl Default for Prefs {
             groups: Vec::new(),
             avoided_groups: Vec::new(),
             sources: vec!["WEB-DL".into(), "WEB".into(), "WEBRip".into(), "BluRay".into(), "HDTV".into()],
-            codecs: vec!["H.264".into(), "H.265".into()],
+            codecs: vec!["H.264".into(), "H.265".into(), "H.265 10bit".into(), "AV1".into()],
             sound: Sound::Original,
             min_seeders: 3,
         }
@@ -286,9 +286,9 @@ pub fn candidates(found: &[Release], show: &str, original: Option<&str>, season:
 }
 
 /// How good a candidate is within its quality (higher is better): one that comes (enough
-/// seeders) first; then the group wanted, preferred groups, source, codec, 8-bit, original
-/// sound, seeders.
-type Score = (bool, bool, i64, i64, i64, bool, bool, i64);
+/// seeders) first; then the group wanted, preferred groups, source, codec (with its bit depth,
+/// as listed), original sound, seeders.
+type Score = (bool, bool, i64, i64, i64, bool, i64);
 
 fn score(c: &Candidate, prefs: &Prefs, group: Option<&str>) -> Score {
     let rank = |list: &[String], v: Option<&str>| -> i64 {
@@ -302,11 +302,22 @@ fn score(c: &Candidate, prefs: &Prefs, group: Option<&str>) -> Score {
         group.is_some_and(|want| g.is_some_and(|g| g.eq_ignore_ascii_case(want))),
         rank(&prefs.groups, g),
         rank(&prefs.sources, c.info.source),
-        rank(&prefs.codecs, c.info.codec),
-        !c.info.ten_bit,
+        codec_rank(&prefs.codecs, &c.info),
         !c.info.dubbed,
         seeders,
     )
+}
+
+/// Where a release's codec is in `codecs` (higher is better): "H.265 10bit" when listed so,
+/// else its codec ("H.265"); not listed: after all.
+fn codec_rank(codecs: &[String], info: &Info) -> i64 {
+    let Some(codec) = info.codec else { return -(codecs.len() as i64) - 1 };
+    let with_depth = format!("{codec} {}", if info.ten_bit { "10bit" } else { "8bit" });
+    codecs
+        .iter()
+        .position(|x| x.eq_ignore_ascii_case(&with_depth))
+        .or_else(|| codecs.iter().position(|x| x.eq_ignore_ascii_case(codec)))
+        .map_or(-(codecs.len() as i64) - 1, |p| -(p as i64))
 }
 
 /// What is taken for a season.
@@ -481,9 +492,15 @@ mod tests {
         // H.264 hardly anybody has: the H.265 that comes
         let found = vec![rel("Show.S01E02.1080p.WEB-DL.H264-A", 1500, 1), rel("Show.S01E02.1080p.WEB-DL.H265-B", 1500, 200)];
         assert_eq!(pick(&found), "B");
-        // 8-bit before 10-bit
+        // 8-bit before 10-bit (by the default order)…
         let found = vec![rel("Show.S01E02.1080p.WEB-DL.10bit.H265-C", 1500, 50), rel("Show.S01E02.1080p.WEB-DL.H265-D", 1500, 10)];
         assert_eq!(pick(&found), "D");
+        // …and the other way when listed so
+        let tenbit_first = Prefs { codecs: vec!["H.265 10bit".into(), "H.265".into(), "H.264".into()], ..Prefs::default() };
+        match choose(&found, "Show", Some("English"), 1, &[2], &tenbit_first, None) {
+            Choice::Picked { episodes, .. } => assert_eq!(episodes[0].1.info.group.as_deref(), Some("C")),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
