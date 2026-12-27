@@ -195,10 +195,11 @@ use std::io::Read as _;
 /// subtitle languages kept when the torrent has them; `progress` now and then; `stop`: set to
 /// stop (what is there stays, as ".part").
 /// `release`: the release's name (an episode it names alone: see `pick_files`). `sound`: the
-/// language ("en") its videos' sound must have, checked by their headers as soon as their start
-/// is there (`NoSound` when not; tracks that say no language pass).
+/// languages ("en", "cs") its videos' sound may have, one at least, checked by their headers as
+/// soon as their start is there (`NoSound` when none; tracks that say no language pass; empty:
+/// not checked).
 #[allow(clippy::too_many_arguments)]
-pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], languages: &[String], sound: Option<&str>, progress: &dyn Fn(&Progress), stop: &std::sync::atomic::AtomicBool) -> Result<Outcome> {
+pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], languages: &[String], sound: &[String], progress: &dyn Fn(&Progress), stop: &std::sync::atomic::AtomicBool) -> Result<Outcome> {
     let work = work_dir().context("no folder for downloads")?;
     std::fs::create_dir_all(&work)?;
     let mut pack = SettingsPack::new();
@@ -278,13 +279,13 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
     // the work folder (removed at the end)
     let (mut best, mut since, mut widened) = (0i64, Instant::now(), false);
     // the videos whose sound is checked: (file, its first piece), until told
-    let mut unchecked: Vec<(i32, i32)> = match sound {
-        Some(_) => picked
+    let mut unchecked: Vec<(i32, i32)> = match sound.is_empty() {
+        false => picked
             .iter()
             .filter(|(_, to)| to.extension().is_some_and(|e| VIDEO.contains(&e.to_string_lossy().to_lowercase().as_str())))
             .map(|(i, _)| (*i, (entries[*i as usize].offset / piece) as i32))
             .collect(),
-        None => Vec::new(),
+        true => Vec::new(),
     };
     loop {
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -304,9 +305,8 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
             told.push(i);
             let Some(tracks) = crate::sync::audio_languages(&path) else { continue };
             let known: Vec<String> = tracks.iter().flatten().cloned().collect();
-            let want = sound.unwrap_or_default();
             // none saying a language: cannot be told, kept
-            if !known.is_empty() && !known.iter().any(|l| l == want) && tracks.iter().all(Option::is_some) {
+            if !known.is_empty() && !known.iter().any(|l| sound.contains(l)) && tracks.iter().all(Option::is_some) {
                 let _ = manager.session().remove_torrent(&handle, RemoveFlags::DELETE_PARTFILE);
                 std::thread::sleep(Duration::from_millis(500));
                 // put aside (out of the library), not deleted yet

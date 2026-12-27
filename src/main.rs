@@ -1102,12 +1102,20 @@ fn download_episodes(config: &Config, p: Option<&episodist::prowlarr::Prowlarr>,
         (None, None) => std::env::current_dir()?,
     };
     let languages = config.subtitles.languages.clone();
-    // the sound's language the videos must have (checked by their headers)
-    let sound: Option<String> = match &config.torrents.prefs.sound {
-        release::Sound::Original => s.language.as_deref().and_then(episodist::sync::language_code).map(str::to_string),
-        // (a dub preferred: the original is fine too, the choice says when it is not the dub)
-        release::Sound::Prefer(_) => None,
-        release::Sound::Any => None,
+    // the sound's languages a video may have (checked by its header): the ones wanted, and
+    // the original always (the last resort); "any": not checked
+    let original_code = s.language.as_deref().and_then(episodist::sync::language_code).map(str::to_string);
+    let sound: Vec<String> = if config.torrents.prefs.sounds.iter().any(|x| x.eq_ignore_ascii_case("any")) {
+        Vec::new()
+    } else {
+        config
+            .torrents
+            .prefs
+            .sounds
+            .iter()
+            .filter_map(|x| if x.eq_ignore_ascii_case("original") { original_code.clone() } else { episodist::sync::language_code(x).map(str::to_string) })
+            .chain(original_code.clone())
+            .collect()
     };
     let mut queue = picks;
     let mut rejected: Vec<String> = Vec::new();
@@ -1129,7 +1137,7 @@ fn download_episodes(config: &Config, p: Option<&episodist::prowlarr::Prowlarr>,
             .collect();
         println!("{} → {}", r.title, dir.display());
         let stop = std::sync::atomic::AtomicBool::new(false);
-        let got = download::download(&source, &r.title, &s.name, &targets, &languages, sound.as_deref(), &|g| {
+        let got = download::download(&source, &r.title, &s.name, &targets, &languages, &sound, &|g| {
             if g.metadata {
                 eprint!("\rmetadata…            ");
             } else if g.total > 0 {
