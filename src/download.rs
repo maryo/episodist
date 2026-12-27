@@ -47,9 +47,41 @@ pub struct Progress {
     pub total: i64,
     /// Bytes a second coming in
     pub rate: i64,
+    /// Seeds and other peers connected to
+    pub seeds: i32,
     pub peers: i32,
     /// Waiting for the torrent's description (a magnet link)
     pub metadata: bool,
+    /// Paused (by `Control::pause`)
+    pub paused: bool,
+}
+
+impl Progress {
+    /// Seconds still to go at the rate now (none when nothing comes).
+    pub fn eta(&self) -> Option<i64> {
+        (self.rate > 0).then(|| (self.total - self.done).max(0) / self.rate)
+    }
+}
+
+/// What a running download is told: paused (and resumed), stopped (its parts kept, to go on
+/// later) or cancelled (its parts gone).
+#[derive(Debug, Default)]
+pub struct Control {
+    pub pause: std::sync::atomic::AtomicBool,
+    pub stop: std::sync::atomic::AtomicBool,
+    pub cancel: std::sync::atomic::AtomicBool,
+}
+
+impl Control {
+    fn get(f: &std::sync::atomic::AtomicBool) -> bool {
+        f.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn set(f: &std::sync::atomic::AtomicBool, v: bool) {
+        f.store(v, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn ends(&self) -> bool {
+        Self::get(&self.stop) || Self::get(&self.cancel)
+    }
 }
 
 /// The release's video has no sound in the language wanted (told by its header, as soon as its
@@ -199,7 +231,7 @@ use std::io::Read as _;
 /// soon as their start is there (`NoSound` when none; tracks that say no language pass; empty:
 /// not checked).
 #[allow(clippy::too_many_arguments)]
-pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], languages: &[String], sound: &[String], progress: &dyn Fn(&Progress), stop: &std::sync::atomic::AtomicBool) -> Result<Outcome> {
+pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], languages: &[String], sound: &[String], progress: &dyn Fn(&Progress), control: &Control) -> Result<Outcome> {
     let work = work_dir().context("no folder for downloads")?;
     std::fs::create_dir_all(&work)?;
     let mut pack = SettingsPack::new();
@@ -219,7 +251,8 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
     let handle = manager.download(&params, &work)?;
 
     let info = loop {
-        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+        if control.ends() {
+            let _ = manager.session().remove_torrent(&handle, RemoveFlags::DELETE_PARTFILE);
             bail!("stopped");
         }
         if let Some(i) = handle.torrent_info()? {
@@ -287,10 +320,25 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
             .collect(),
         true => Vec::new(),
     };
+    let mut paused = false;
     loop {
-        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+        if control.ends() {
             let _ = manager.session().remove_torrent(&handle, RemoveFlags::DELETE_PARTFILE);
+            // cancelled: what came goes too (stopped: kept, the next time goes on from it)
+            if Control::get(&control.cancel) {
+                std::thread::sleep(Duration::from_millis(500));
+                for (_, to) in &picked {
+                    let _ = std::fs::remove_file(part_of(to));
+                }
+            }
             bail!("stopped");
+        }
+        let pause = Control::get(&control.pause);
+        if pause != paused {
+            paused = pause;
+            if paused { handle.pause()? } else { handle.resume()? }
+            // (no stall while paused)
+            since = Instant::now();
         }
         let have = handle.file_progress(false)?;
         let done: i64 = picked.iter().map(|(i, _)| have.get(*i as usize).copied().unwrap_or(0)).sum();
@@ -344,7 +392,15 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
         if last.elapsed() >= Duration::from_millis(1000) {
             last = Instant::now();
             let s = handle.status()?;
-            progress(&Progress { done, total, rate: i64::from(s.download_payload_rate), peers: s.num_peers, metadata: false });
+            progress(&Progress {
+                done,
+                total,
+                rate: if paused { 0 } else { i64::from(s.download_payload_rate) },
+                seeds: s.num_seeds,
+                peers: (s.num_peers - s.num_seeds).max(0),
+                metadata: false,
+                paused,
+            });
         }
         if done >= total {
             break;

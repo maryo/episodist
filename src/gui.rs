@@ -287,6 +287,36 @@ const SETTINGS_BUTTON: f64 = 120.0;
 const BUTTON_HEIGHT: f64 = 32.0;
 
 /// An icon with a tooltip: in a see-through box (the icon alone does not catch the mouse).
+/// "42 %" of a download (⏸ before it when paused), with its speed, time left and peers in the
+/// tooltip.
+fn progress_text(g: &episodist::download::Progress) -> View {
+    let percent = format!("{:.0} %", (g.done as f64 * 100.0 / g.total.max(1) as f64).floor());
+    let left = match g.eta() {
+        _ if g.paused => tr("pozastaveno", "paused").to_string(),
+        Some(s) if s >= 3600 => format!("{} {} h {} min", tr("zbývá", "left"), s / 3600, s % 3600 / 60),
+        Some(s) if s >= 60 => format!("{} {} min", tr("zbývá", "left"), s / 60),
+        Some(s) => format!("{} {s} s", tr("zbývá", "left")),
+        None => tr("nic nepřichází", "nothing comes").to_string(),
+    };
+    let tip = format!(
+        "{:.1} / {:.1} MB  ·  {:.1} MB/s  ·  {left}\n{} {}, {} {}",
+        g.done as f64 / 1e6,
+        g.total as f64 / 1e6,
+        g.rate as f64 / 1e6,
+        g.seeds,
+        tr("seedů", "seeds"),
+        g.peers,
+        tr("peerů", "peers"),
+    );
+    let text = TextBlock::new().text(percent).font_size(12.0).opacity(if g.paused { 0.6 } else { 1.0 }).vertical_alignment(VerticalAlignment::Center);
+    let mut parts: Vec<View> = Vec::new();
+    if g.paused {
+        parts.push(glyph_text("\u{E769}", 10.0, ThemeBrush::PrimaryText.into()).opacity(0.6).vertical_alignment(VerticalAlignment::Center).into());
+    }
+    parts.push(text.into());
+    Border::new().background(Color::transparent()).content(StackPanel::new().orientation(Orientation::Horizontal).spacing(3.0).children(parts)).tip(tip).into()
+}
+
 /// A release (or a choice) as text with a small ▾, as high as a row: a click opens `menu`.
 fn chooser(text: &str, menu: Menu) -> View {
     Button::new()
@@ -702,6 +732,14 @@ enum Downloading {
     Going(episodist::download::Progress),
     Done,
     Failed(String),
+    /// Cancelled by the user (again to be downloaded)
+    Cancelled,
+}
+
+impl Downloading {
+    fn is_running(&self) -> bool {
+        matches!(self, Downloading::Waiting | Downloading::Going(_))
+    }
 }
 
 /// Looking for a season's missing episodes (key: the show's TVmaze id and the season).
@@ -1140,6 +1178,10 @@ enum Msg {
     HuntPickAll(Vec<((u64, u32, u32), String)>),
     /// Download the missing episodes checked
     Download,
+    /// Pause (true) or go on with these episodes' downloads
+    DownloadPause(Vec<(u64, u32, u32)>, bool),
+    /// Cancel these episodes' downloads (what came of them goes)
+    DownloadCancel(Vec<(u64, u32, u32)>),
     /// How a download goes (its episodes)
     Downloaded(Slot<(Vec<(u64, u32, u32)>, Downloading)>),
     DownloadsDone,
@@ -1272,7 +1314,9 @@ struct RenameWindow {
     /// How downloads go (by episode)
     downloads: HashMap<(u64, u32, u32), Downloading>,
     download_task: Option<ComponentTask>,
-    download_stop: Arc<std::sync::atomic::AtomicBool>,
+    /// Each running or waiting download's control (by episode; one release: the same for its
+    /// episodes)
+    download_controls: HashMap<(u64, u32, u32), Arc<episodist::download::Control>>,
     fetch_stop: Arc<std::sync::atomic::AtomicBool>,
     fetch_total: usize,
     /// Also for the episodes that stay as they are (asked for); how many of those lack subtitles
@@ -1990,6 +2034,17 @@ impl RenameWindow {
         }
         let title = if season { tr("Zdroj časování série", "Timing source of the season") } else { tr("Zdroj časování", "Timing source") };
         let mut menu = vec![MenuItem::item("find", tr("Najít chybějící díly", "Find missing episodes"))];
+        // the seasons' downloads running or waiting
+        let going: Vec<(u64, u32, u32)> = self.downloads.iter().filter(|(k, d)| k.0 == show && seasons.contains(&k.1) && d.is_running()).map(|(k, _)| *k).collect();
+        let all_paused = !going.is_empty() && going.iter().all(|k| self.download_paused(*k));
+        if !going.is_empty() {
+            menu.push(if all_paused {
+                MenuItem::item("resume", tr("Pokračovat ve stahování", "Go on downloading"))
+            } else {
+                MenuItem::item("pause", tr("Pozastavit stahování", "Pause the downloads"))
+            });
+            menu.push(MenuItem::item("cancel", tr("Zrušit stahování", "Cancel the downloads")));
+        }
         if !to_check.is_empty() {
             menu.push(MenuItem::item("check", tr("Ověřit časování", "Check the timing")));
         }
@@ -1999,6 +2054,12 @@ impl RenameWindow {
         Some(Menu::new(menu, context.callback(move |k: Key| {
             if k == Key::from("check") {
                 return Msg::CheckTiming(to_check.clone(), false);
+            }
+            if k == Key::from("pause") || k == Key::from("resume") {
+                return Msg::DownloadPause(going.clone(), k == Key::from("pause"));
+            }
+            if k == Key::from("cancel") {
+                return Msg::DownloadCancel(going.clone());
             }
             if k == Key::from("find") {
                 return Msg::FindMissing(sections_owned.clone());
@@ -2057,6 +2118,11 @@ impl RenameWindow {
                 .tip(tr("Vydání chybějících dílů série (u každého dílu jde vybrat i jiné)", "The release of the season's missing episodes (each episode can take another)"))
                 .into(),
         )
+    }
+
+    /// Whether an episode's download is paused (also one waiting for its turn).
+    fn download_paused(&self, k: (u64, u32, u32)) -> bool {
+        self.download_controls.get(&k).is_some_and(|c| c.pause.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// The release taken for a missing episode (chosen by hand, else by the preferences), and
@@ -2139,14 +2205,24 @@ impl RenameWindow {
             }
         }
         let languages = self.subtitle_languages();
-        self.download_stop = Arc::default();
-        let stop = self.download_stop.clone();
+        let mut controls = Vec::new();
+        for j in &jobs {
+            let c = Arc::new(episodist::download::Control::default());
+            for k in &j.2 {
+                self.download_controls.insert(*k, c.clone());
+            }
+            controls.push(c);
+        }
         let report = context.completion();
         self.download_task = Some(context.spawn_background(move |_| {
             let tell = |keys: &[(u64, u32, u32)], d: Downloading| {
                 let _ = report.clone().complete(Msg::Downloaded(Arc::new(Mutex::new(Some((keys.to_vec(), d))))));
             };
-            for (release, show, keys, targets, sound) in jobs {
+            for ((release, show, keys, targets, sound), control) in jobs.into_iter().zip(controls) {
+                // cancelled before its turn
+                if control.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    continue;
+                }
                 let Some(source) = episodist::download::Source::of(&release) else {
                     tell(&keys, Downloading::Failed(tr("vydání nemá odkaz", "the release has no link").into()));
                     continue;
@@ -2158,7 +2234,10 @@ impl RenameWindow {
                         last.set(std::time::Instant::now());
                         tell(&keys, Downloading::Going(g.clone()));
                     }
-                }, &stop);
+                }, &control);
+                if control.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    continue;
+                }
                 match got {
                     Ok(done) => {
                         // what they were released as (as for files renamed): the group for the
@@ -3340,7 +3419,7 @@ impl Component for RenameWindow {
             hunt_pick: HashMap::new(),
             downloads: HashMap::new(),
             download_task: None,
-            download_stop: Arc::default(),
+            download_controls: HashMap::new(),
             fetch_stop: Arc::default(),
             fetch_total: 0,
             fetch_all: false,
@@ -3948,15 +4027,43 @@ impl Component for RenameWindow {
                 self.hunt_on.insert(k);
             }
             Msg::Download => self.start_downloads(context),
+            Msg::DownloadPause(keys, on) => {
+                for k in keys {
+                    if let Some(c) = self.download_controls.get(&k) {
+                        episodist::download::Control::set(&c.pause, on);
+                    }
+                    // shown at once (the next report says it too)
+                    if let Some(Downloading::Going(g)) = self.downloads.get_mut(&k) {
+                        g.paused = on;
+                    }
+                }
+            }
+            Msg::DownloadCancel(keys) => {
+                for k in keys {
+                    if let Some(c) = self.download_controls.get(&k) {
+                        episodist::download::Control::set(&c.cancel, true);
+                    }
+                    self.downloads.insert(k, Downloading::Cancelled);
+                }
+            }
             Msg::Downloaded(slot) => {
                 if let Some((keys, state)) = take(&slot) {
                     for k in keys {
-                        self.downloads.insert(k, state.clone());
+                        if !matches!(self.downloads.get(&k), Some(Downloading::Cancelled)) {
+                            self.downloads.insert(k, state.clone());
+                        }
                     }
                 }
             }
             Msg::DownloadsDone => {
                 self.download_task = None;
+                self.download_controls.clear();
+                // cancelled ones: to be downloaded again (unchecked)
+                let cancelled: Vec<(u64, u32, u32)> = self.downloads.iter().filter(|(_, d)| matches!(d, Downloading::Cancelled)).map(|(k, _)| *k).collect();
+                for k in cancelled {
+                    self.downloads.remove(&k);
+                    self.hunt_on.remove(&k);
+                }
                 // the episodes are there now: read the folders again
                 let done: Vec<(u64, u32, u32)> = self.downloads.iter().filter(|(_, d)| matches!(d, Downloading::Done)).map(|(k, _)| *k).collect();
                 for k in &done {
@@ -4365,7 +4472,8 @@ impl Component for RenameWindow {
             n => n as f64 * 15.0 + (n - 1) as f64 * 4.0,
         };
         let source_width = if sources { 16.0 } else { 0.0 };
-        let status_width = 16.0;
+        // room for "42 %" while something is downloaded (icons keep their place on the right)
+        let status_width = if self.downloads.values().any(Downloading::is_running) { 48.0 } else { 16.0 };
         let details_width = badge_width + source_width + status_width + 2.0 * 6.0;
         // a show's line (its name, its season, ✎ and ⟳) stays within the first column too
         for p in self.plans.iter().filter(|p| p.show.is_some() && !merged_away(p)) {
@@ -4580,7 +4688,7 @@ impl Component for RenameWindow {
                 .children((
                     Border::new().vertical_alignment(VerticalAlignment::Center).content(badges),
                     Border::new().grid_column(1).vertical_alignment(VerticalAlignment::Center).content(source.unwrap_or_else(|| Border::new().into())),
-                    Border::new().grid_column(2).vertical_alignment(VerticalAlignment::Center).content(icon.unwrap_or_else(|| Border::new().into())),
+                    Border::new().grid_column(2).vertical_alignment(VerticalAlignment::Center).horizontal_alignment(HorizontalAlignment::Right).content(icon.unwrap_or_else(|| Border::new().into())),
                 ))
                 .into()
         };
@@ -5300,22 +5408,42 @@ impl Component for RenameWindow {
                                     None => TextBlock::new().text(format!("{:02} - {}", m.episode, m.title)).opacity(0.6).text_trimming(TextTrimming::CharacterEllipsis).vertical_alignment(VerticalAlignment::Center).into(),
                                 };
                                 let colour: Brush = if taken.is_some() { Color::rgb(0x2E, 0x9E, 0x44).into() } else { ThemeBrush::AccentText.into() };
-                                cells.push(
+                                // running: paused, gone on with or cancelled by the right button
+                                let row_menu = state.filter(|d| d.is_running()).map(|_| {
+                                    let paused = self.download_paused(k);
+                                    Menu::new(
+                                        vec![
+                                            if paused { MenuItem::item("resume", tr("Pokračovat", "Go on")) } else { MenuItem::item("pause", tr("Pozastavit", "Pause")) },
+                                            MenuItem::item("cancel", tr("Zrušit stahování", "Cancel the download")),
+                                        ],
+                                        context.callback(move |key: Key| {
+                                            if key == Key::from("cancel") {
+                                                Msg::DownloadCancel(vec![k])
+                                            } else {
+                                                Msg::DownloadPause(vec![k], key == Key::from("pause"))
+                                            }
+                                        }),
+                                    )
+                                });
+                                cells.push(with_menu(
+                                    row_menu,
                                     Grid::new()
+                                        .background(Color::transparent())
                                         .columns([GridLength::Pixel(20.0), GridLength::STAR])
                                         .vertical_alignment(VerticalAlignment::Center)
                                         .children((glyph_text("\u{E896}", 13.0, colour).vertical_alignment(VerticalAlignment::Center), Border::new().grid_column(1).content(left)))
                                         .grid_row(row)
                                         .grid_column(2)
                                         .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
-                                        .tip(format!("{} {:02} – {}", tr("Chybí díl", "Missing episode"), m.episode, m.title))
-                                        .into(),
-                                );
+                                        .tip(format!("{} {:02} – {}", tr("Chybí díl", "Missing episode"), m.episode, m.title)),
+                                ));
                                 // the icon: how sure, or how the download goes
                                 let icon = match (state, &taken) {
-                                    (Some(Downloading::Waiting), _) => Some(ring(tr("Čeká na stažení", "Waiting to download"))),
+                                    (Some(Downloading::Waiting), _) if self.download_paused(k) => Some(glyph_text("\u{E769}", 12.0, ThemeBrush::PrimaryText.into()).opacity(0.6).tip(tr("Pozastaveno (čeká na řadu)", "Paused (waiting for its turn)"))),
+                                    (Some(Downloading::Waiting), _) => Some(ring(tr("Čeká na řadu", "Waiting for its turn"))),
                                     (Some(Downloading::Going(g)), _) if g.metadata => Some(ring(tr("Zjišťuji obsah torrentu…", "Getting the torrent's description…"))),
-                                    (Some(Downloading::Going(g)), _) => Some(ring(&format!("{:.0} %  ·  {:.1} MB/s  ·  {} {}", g.done as f64 * 100.0 / g.total.max(1) as f64, g.rate as f64 / 1e6, g.peers, tr("peerů", "peers")))),
+                                    (Some(Downloading::Going(g)), _) => Some(progress_text(g)),
+                                    (Some(Downloading::Cancelled), _) => Some(ring(tr("Ruším…", "Cancelling…"))),
                                     (Some(Downloading::Done), _) => mark(vec![(Level::Fine, tr("Staženo", "Downloaded").into())], false),
                                     (Some(Downloading::Failed(why)), _) => mark(vec![(Level::Warning, note_text(why))], false),
                                     (None, Some((_, d))) if d.is_empty() => mark(vec![(Level::Fine, tr("Vybráno podle tvých přání: stáhne se bez ptaní.", "Chosen by your preferences: downloaded without asking.").into())], false),
@@ -5331,9 +5459,6 @@ impl Component for RenameWindow {
                                     episodist::naming::render(&self.template, &vars, self.config.naming.windows_compatible).ok()
                                 });
                                 match (stem, state) {
-                                    (Some(stem), Some(Downloading::Going(g))) if !g.metadata => {
-                                        cells.push(same(format!("{stem}.mkv  —  {:.0} %", g.done as f64 * 100.0 / g.total.max(1) as f64), row));
-                                    }
                                     (Some(stem), _) => cells.push(target(&plan.dir.join("x"), &target_dir(plan).join(format!("{stem}.mkv")), row)),
                                     (None, _) => cells.push(same(String::new(), row)),
                                 }
@@ -5724,6 +5849,8 @@ impl Component for RenameWindow {
         };
         let downloads = self.downloads_wanted().len();
         let downloading = self.download_task.is_some();
+        let running: Vec<(u64, u32, u32)> = self.downloads.iter().filter(|(_, d)| d.is_running()).map(|(k, _)| *k).collect();
+        let all_paused = !running.is_empty() && running.iter().all(|k| self.download_paused(*k));
         // the missing episodes checked (there only when some were looked for)
         let download_button: View = if self.hunts.is_empty() {
             Border::new().grid_column(3).into()
@@ -5732,10 +5859,17 @@ impl Component for RenameWindow {
                 .grid_column(3)
                 .min_width(120.0)
                 .style(if rename == 0 && subtitles == 0 && downloads > 0 { ButtonStyle::Accent } else { ButtonStyle::Default })
-                .content(if downloading { tr("Stahuje se…", "Downloading…").to_string() } else { count(tr("Stáhnout", "Download"), downloads) })
+                .content(match (downloading, all_paused) {
+                    (true, true) => tr("Pokračovat", "Go on").to_string(),
+                    (true, false) => tr("Pozastavit vše", "Pause all").to_string(),
+                    (false, _) => count(tr("Stáhnout", "Download"), downloads),
+                })
                 .height(BUTTON_HEIGHT)
-                .is_enabled(!self.loading && !downloading && downloads > 0)
-                .on_click(context.callback(|()| Msg::Download))
+                .is_enabled(!self.loading && (downloading || downloads > 0))
+                .on_click(context.callback(move |()| match (downloading, all_paused) {
+                    (true, paused) => Msg::DownloadPause(running.clone(), !paused),
+                    (false, _) => Msg::Download,
+                }))
                 .into()
         };
         let footer = Grid::new()

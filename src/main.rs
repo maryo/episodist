@@ -1136,14 +1136,14 @@ fn download_episodes(config: &Config, p: Option<&episodist::prowlarr::Prowlarr>,
             })
             .collect();
         println!("{} → {}", r.title, dir.display());
-        let stop = std::sync::atomic::AtomicBool::new(false);
+        let control = download::Control::default();
         let got = download::download(&source, &r.title, &s.name, &targets, &languages, &sound, &|g| {
             if g.metadata {
                 eprint!("\rmetadata…            ");
             } else if g.total > 0 {
-                eprint!("\r{:5.1} %  {:7.1} / {:.1} MB  {:.1} MB/s  {} peers   ", g.done as f64 * 100.0 / g.total as f64, g.done as f64 / 1e6, g.total as f64 / 1e6, g.rate as f64 / 1e6, g.peers);
+                eprint!("\r{:5.1} %  {:7.1} / {:.1} MB  {:.1} MB/s  {} seeds, {} peers   ", g.done as f64 * 100.0 / g.total as f64, g.done as f64 / 1e6, g.total as f64 / 1e6, g.rate as f64 / 1e6, g.seeds, g.peers);
             }
-        }, &stop);
+        }, &control);
         eprintln!();
         let out = match got {
             Ok(out) => {
