@@ -120,7 +120,7 @@ pub fn query(w: &Wanted) -> String {
 impl Prowlarr {
     fn agent() -> ureq::Agent {
         // indexers are asked by Prowlarr one after another at worst: it may take a while
-        ureq::AgentBuilder::new().timeout(Duration::from_secs(90)).build()
+        ureq::AgentBuilder::new().timeout(Duration::from_secs(180)).build()
     }
 
     /// Whether it answers with this key.
