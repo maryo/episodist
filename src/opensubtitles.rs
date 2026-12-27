@@ -138,7 +138,15 @@ impl OpenSubtitles {
     /// Subtitles for an episode; a kept answer not older than `kept` is used.
     pub fn search(&self, imdb: &str, season: u32, episode: u32, languages: &[&str], hash: Option<&str>, kept: std::time::Duration) -> Result<Vec<Offer>> {
         let id: u64 = imdb.trim_start_matches("tt").parse().context("OpenSubtitles: a bad IMDb id")?;
-        let mut langs: Vec<String> = languages.iter().map(|l| l.to_lowercase()).collect();
+        // (Portuguese and Chinese come in two kinds there)
+        let mut langs: Vec<String> = languages
+            .iter()
+            .flat_map(|l| match l.to_lowercase().as_str() {
+                "pt" => vec!["pt-br".to_string(), "pt-pt".to_string()],
+                "zh" => vec!["zh-cn".to_string(), "zh-tw".to_string()],
+                l => vec![l.to_string()],
+            })
+            .collect();
         langs.sort();
         // in alphabetical order (else the server redirects)
         let mut params: Vec<(&str, String)> = vec![
@@ -280,7 +288,8 @@ fn parse_search(body: &[u8]) -> Result<Vec<Offer>> {
         let Some(file_id) = a["files"].get(0).and_then(|f| f["file_id"].as_u64()) else { continue };
         out.push(Offer {
             file_id,
-            language: a["language"].as_str().unwrap_or_default().to_string(),
+            // "pt-BR" → "pt" (as wanted)
+            language: a["language"].as_str().unwrap_or_default().split('-').next().unwrap_or_default().to_lowercase(),
             release: a["release"].as_str().unwrap_or_default().to_string(),
             hash_match: a["moviehash_match"].as_bool().unwrap_or(false),
             hearing_impaired: a["hearing_impaired"].as_bool().unwrap_or(false),

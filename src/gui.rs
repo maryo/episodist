@@ -271,7 +271,9 @@ struct Login {
 }
 
 /// Subtitle languages offered: code, Czech and English name.
-const SUBTITLE_LANGUAGES: &[(&str, &str, &str)] = &[("cs", "Čeština", "Czech"), ("sk", "Slovenština", "Slovak"), ("en", "Angličtina", "English")];
+/// The subtitle languages that can be wanted (OpenSubtitles has them; titulky.com Czech and
+/// Slovak).
+const SUBTITLE_LANGUAGES: &[(&str, &str, &str)] = &[("cs", "Čeština", "Czech"), ("sk", "Slovenština", "Slovak"), ("en", "Angličtina", "English"), ("ar", "Arabština", "Arabic"), ("bg", "Bulharština", "Bulgarian"), ("ca", "Katalánština", "Catalan"), ("da", "Dánština", "Danish"), ("de", "Němčina", "German"), ("el", "Řečtina", "Greek"), ("es", "Španělština", "Spanish"), ("et", "Estonština", "Estonian"), ("fa", "Perština", "Persian"), ("fi", "Finština", "Finnish"), ("fr", "Francouzština", "French"), ("he", "Hebrejština", "Hebrew"), ("hi", "Hindština", "Hindi"), ("hr", "Chorvatština", "Croatian"), ("hu", "Maďarština", "Hungarian"), ("id", "Indonéština", "Indonesian"), ("is", "Islandština", "Icelandic"), ("it", "Italština", "Italian"), ("ja", "Japonština", "Japanese"), ("ko", "Korejština", "Korean"), ("lt", "Litevština", "Lithuanian"), ("lv", "Lotyština", "Latvian"), ("nl", "Nizozemština", "Dutch"), ("no", "Norština", "Norwegian"), ("pl", "Polština", "Polish"), ("pt", "Portugalština", "Portuguese"), ("ro", "Rumunština", "Romanian"), ("ru", "Ruština", "Russian"), ("sl", "Slovinština", "Slovenian"), ("sr", "Srbština", "Serbian"), ("sv", "Švédština", "Swedish"), ("th", "Thajština", "Thai"), ("tr", "Turečtina", "Turkish"), ("uk", "Ukrajinština", "Ukrainian"), ("vi", "Vietnamština", "Vietnamese"), ("zh", "Čínština", "Chinese")];
 
 /// Up to this many episodes lacking subtitles are looked for at once; more (a whole library)
 /// only when asked.
@@ -3229,28 +3231,59 @@ impl RenameWindow {
                             ])
                             .selected_index(Some(language))
                             .on_selection_changed(context.callback(Msg::Language)).grid_row(at(3)).grid_column(1).horizontal_alignment(HorizontalAlignment::Stretch).into()),
-                        (4, heading(tr("Jazyk titulků", "Subtitles in")).grid_row(at(4)).vertical_alignment(VerticalAlignment::Center).into()),
-                        (4, StackPanel::new()
-                            .grid_row(at(4))
-                            .grid_column(1)
-                            .grid_column_span(2)
-                            .orientation(Orientation::Horizontal)
-                            .spacing(16.0)
-                            .children(
-                                SUBTITLE_LANGUAGES
-                                    .iter()
-                                    .map(|&(code, cs, en)| -> View {
-                                        CheckBox::new()
-                                            // a checkbox is 120 wide at least, three do not fit
-                                            .min_width(0.0)
-                                            .is_checked(self.subtitle_languages().iter().any(|l| l == code))
-                                            .content(tr(cs, en))
-                                            .on_is_checked_changed(context.callback(move |v: Option<bool>| Msg::SubtitleLanguage(code, v.unwrap_or(false))))
-                                            .into()
-                                    })
-                                    .collect::<Vec<View>>(),
-                            )
-                            .into()),
+                        (4, heading(tr("Jazyky titulků", "Subtitles in")).grid_row(at(4)).vertical_alignment(VerticalAlignment::Center).into()),
+                        (4, {
+                            // the languages wanted, the first the most (its subtitles go without a
+                            // code): each with ✕, then one more to add
+                            let chosen = self.subtitle_languages();
+                            let name = |code: &str| SUBTITLE_LANGUAGES.iter().find(|(c, _, _)| *c == code).map_or(code.to_string(), |(_, cs, en)| tr(cs, en).to_string());
+                            let mut parts: Vec<View> = chosen
+                                .iter()
+                                .map(|l| -> View {
+                                    let code: &'static str = SUBTITLE_LANGUAGES.iter().find(|(c, _, _)| c == l).map_or("", |(c, _, _)| *c);
+                                    Button::new()
+                                        .padding(Thickness::new(10.0, 4.0, 8.0, 4.0))
+                                        .content(
+                                            StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children(vec![
+                                                TextBlock::new().text(name(l)).vertical_alignment(VerticalAlignment::Center).into(),
+                                                FontIcon::new().glyph("\u{E711}").font_size(10.0).opacity(0.7).vertical_alignment(VerticalAlignment::Center).into(),
+                                            ] as Vec<View>),
+                                        )
+                                        .on_click(context.callback(move |()| Msg::SubtitleLanguage(code, false)))
+                                        .tip(tr("Odebrat", "Remove"))
+                                        .into()
+                                })
+                                .collect();
+                            // by name (Č, Ř, Š… where they belong, near C, R, S)
+                            let mut others: Vec<&'static str> = SUBTITLE_LANGUAGES.iter().map(|(c, _, _)| *c).filter(|c| !chosen.iter().any(|l| l == c)).collect();
+                            let plain = |t: String| t.to_lowercase().replace(['č'], "c~").replace(['ř'], "r~").replace(['š'], "s~").replace(['ž'], "z~").replace("ch", "h~");
+                            others.sort_by_key(|c| plain(name(c)));
+                            let labels: Vec<String> = others.iter().map(|c| name(c)).collect();
+                            parts.push(
+                                ComboBox::new()
+                                    .placeholder_text(tr("Přidat…", "Add…"))
+                                    .min_width(130.0)
+                                    .items_source(labels)
+                                    .selected_index(None)
+                                    .on_selection_changed(context.callback(move |i: Option<usize>| match i.and_then(|i| others.get(i)) {
+                                        Some(c) => Msg::SubtitleLanguage(c, true),
+                                        None => Msg::Nothing,
+                                    }))
+                                    .into(),
+                            );
+                            StackPanel::new()
+                                .grid_row(at(4))
+                                .grid_column(1)
+                                .grid_column_span(2)
+                                .orientation(Orientation::Horizontal)
+                                .spacing(8.0)
+                                .children(parts)
+                                .tip(wrap(tr(
+                                    "Stahují se titulky ve všech těchto jazycích. První má přednost: když jsou kódy jazyka vynechané, dostanou název bez kódu titulky v prvním z nich, které díl má.",
+                                    "Subtitles are downloaded in all these languages. The first comes first: with language codes left out, the subtitles in the first of them an episode has go without a code.",
+                                ), 50))
+                                .into()
+                        }),
                         (10, heading(tr("Titulky ve videu", "Subtitles in video")).grid_row(at(10)).vertical_alignment(VerticalAlignment::Center).into()),
                         (10, ComboBox::new()
                             .grid_row(at(10))
@@ -4190,8 +4223,7 @@ impl Component for RenameWindow {
                 if on {
                     list.push(code.to_string());
                 }
-                // in the order offered
-                list.sort_by_key(|l| SUBTITLE_LANGUAGES.iter().position(|(c, _, _)| c == l));
+                // in the order chosen (the first comes first)
                 self.config.subtitles.languages = list;
                 let _ = self.config.save(&self.config_path);
                 self.start_fetch(context);
