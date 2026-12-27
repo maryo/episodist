@@ -1,0 +1,380 @@
+//! Downloading a torrent's episodes straight to where they belong, by libtorrent.
+//!
+//! As agreed with the user: only the wanted episodes' videos (and subtitles in the preferred
+//! languages that come with them), each written at once to its final place under its final
+//! name (with ".part" until it is complete); the torrent's own folders are never made; what
+//! libtorrent keeps for itself (the part file of pieces shared with files not wanted, its
+//! state) lives in Episodist's own folder. Each video's start and end come first (to play it
+//! while it downloads; an MKV's index, OpenSubtitles' hash). Once all is there: no seeding,
+//! the torrent is removed with all its own files.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use anyhow::{Context, Result, bail};
+use rlibtorrent::{AddTorrentParams, RemoveFlags, SessionManager, SettingsPack, TorrentFlags, settings};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Where a torrent comes from: its magnet link, or a link to its .torrent file (Prowlarr's).
+#[derive(Clone, Debug)]
+pub enum Source {
+    Magnet(String),
+    Url(String),
+    /// A .torrent on disk
+    File(PathBuf),
+}
+
+impl Source {
+    /// The best way to a release: its magnet link, else its .torrent.
+    pub fn of(r: &crate::prowlarr::Release) -> Option<Source> {
+        r.magnet_url.clone().filter(|m| m.starts_with("magnet:")).map(Source::Magnet).or_else(|| r.download_url.clone().map(Source::Url))
+    }
+}
+
+/// Where an episode goes: its final path without the extension (the torrent's file says it:
+/// "…\\Season 1\\03 - Sabrina" + ".mkv").
+#[derive(Clone, Debug)]
+pub struct Wanted {
+    pub season: u32,
+    pub episode: u32,
+    pub stem: PathBuf,
+}
+
+/// How a download is going (for the window or a terminal).
+#[derive(Clone, Debug, Default)]
+pub struct Progress {
+    /// Bytes there of the files wanted, and all of them
+    pub done: i64,
+    pub total: i64,
+    /// Bytes a second coming in
+    pub rate: i64,
+    pub peers: i32,
+    /// Waiting for the torrent's description (a magnet link)
+    pub metadata: bool,
+}
+
+/// What was downloaded: the files in place.
+#[derive(Clone, Debug, Default)]
+pub struct Outcome {
+    pub files: Vec<PathBuf>,
+}
+
+/// Episodist's own folder for downloads (libtorrent's part files and state):
+/// %LOCALAPPDATA%\episodist\downloads, ~/.cache/episodist/downloads.
+pub fn work_dir() -> Option<PathBuf> {
+    let cache = crate::tvmaze::DiskCache::default_dir()?;
+    // (Windows: the cache is episodist\cache, beside it; elsewhere it is episodist itself)
+    Some(if cfg!(windows) { cache.parent()?.join("downloads") } else { cache.join("downloads") })
+}
+
+const VIDEO: &[&str] = &["mkv", "mp4", "avi", "m4v", "ts", "mov", "wmv"];
+const SUBTITLES: &[&str] = &["srt", "ass", "ssa", "sub", "vtt"];
+
+/// The torrent's files that are wanted: (file index, its final path). Videos of the episodes
+/// wanted (not samples); subtitles of them whose name says one of `languages` (or says none,
+/// when only one language is wanted).
+/// `alone`: the one episode the release is, by its name (a torrent of one episode often has
+/// files that say none: "Getting Settled HQ.mkv"): then the biggest video, and subtitles not
+/// saying another episode, are it.
+fn pick_files(files: &[(String, i64)], show: &str, wanted: &[Wanted], languages: &[String], alone: Option<(u32, u32)>) -> Vec<(i32, PathBuf)> {
+    let rules = crate::parse::default_rules();
+    let mut out = Vec::new();
+    for (i, (path, size)) in files.iter().enumerate() {
+        let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        let (stem, ext) = file.rsplit_once('.').unwrap_or((file, ""));
+        let ext = ext.to_lowercase();
+        let lower = file.to_lowercase();
+        if lower.contains("sample") || lower.contains("trailer") {
+            continue;
+        }
+        let is_video = VIDEO.contains(&ext.as_str());
+        let is_subtitle = SUBTITLES.contains(&ext.as_str());
+        if !is_video && !is_subtitle {
+            continue;
+        }
+        // the episode: by the file's name, else by its folder's ("Show.S01E03.…/video.mkv")
+        let episode = rules
+            .parse_episode(stem, None, Some(show))
+            .or_else(|| {
+                let folder = path.rsplit(['/', '\\']).nth(1)?;
+                rules.parse_episode(folder, None, Some(show))
+            })
+            .or_else(|| alone.map(|(s, e)| crate::parse::EpisodeRef { season: Some(s), episodes: vec![e] }));
+        let Some(e) = episode else { continue };
+        let Some(w) = wanted.iter().find(|w| e.season.is_none_or(|s| s == w.season) && e.episodes.contains(&w.episode)) else { continue };
+        if is_video {
+            // a sample is far smaller than the episode: the biggest video of an episode wins
+            if out.iter().any(|(j, p): &(i32, PathBuf)| p.with_extension("") == w.stem && files[*j as usize].1 >= *size) {
+                continue;
+            }
+            out.retain(|(_, p): &(i32, PathBuf)| p.with_extension("") != w.stem);
+            out.push((i as i32, w.stem.with_extension(&ext)));
+        } else {
+            let (_, tags) = crate::naming::split_subtitle_tags(stem);
+            let says: Vec<String> = tags.iter().map(|t| t.to_lowercase()).collect();
+            let language = languages.iter().find(|l| says.iter().any(|t| t == *l || same_language(t, l)));
+            let name = match (language, languages.len()) {
+                (Some(l), _) => format!("{}.{l}.{ext}", w.stem.file_name().unwrap_or_default().to_string_lossy()),
+                (None, 1) if says.is_empty() => format!("{}.{}.{ext}", w.stem.file_name().unwrap_or_default().to_string_lossy(), languages[0]),
+                _ => continue,
+            };
+            out.push((i as i32, w.stem.with_file_name(name)));
+        }
+    }
+    out
+}
+
+/// The .torrent of a link (Prowlarr's links may send to a magnet link instead).
+fn fetch_torrent(url: &str) -> Result<Source> {
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(60)).redirects(0).build();
+    let mut url = url.to_string();
+    for _ in 0..8 {
+        // redirects followed here: one may lead to a magnet link, which no HTTP client follows
+        let r = match agent.get(&url).call() {
+            Ok(r) => r,
+            Err(ureq::Error::Status(code, r)) if (300..400).contains(&code) => r,
+            Err(e) => return Err(anyhow::Error::new(e)).context("cannot download the .torrent"),
+        };
+        if (300..400).contains(&r.status()) {
+            let to = r.header("Location").context("a redirect without where to")?.to_string();
+            if to.starts_with("magnet:") {
+                return Ok(Source::Magnet(to));
+            }
+            // a relative one: on the same server
+            url = if to.starts_with("http") { to } else { format!("{}{to}", url.split('/').take(3).collect::<Vec<_>>().join("/")) };
+            continue;
+        }
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut r.into_reader().take(32 << 20), &mut bytes)?;
+        if !bytes.starts_with(b"d") {
+            bail!("the link gave no .torrent");
+        }
+        return Ok(Source::File(save_temp(&bytes)?));
+    }
+    bail!("too many redirects for the .torrent")
+}
+
+/// Keeps a downloaded .torrent in the work folder; its path.
+fn save_temp(bytes: &[u8]) -> Result<PathBuf> {
+    let dir = work_dir().context("no folder for downloads")?;
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{:016x}.torrent", bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3))));
+    std::fs::write(&path, bytes)?;
+    Ok(path)
+}
+
+use std::io::Read as _;
+
+/// Downloads `wanted` (episodes of `show`) out of the torrent `source`; `languages`: the
+/// subtitle languages kept when the torrent has them; `progress` now and then; `stop`: set to
+/// stop (what is there stays, as ".part").
+/// `release`: the release's name (an episode it names alone: see `pick_files`).
+pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], languages: &[String], progress: &dyn Fn(&Progress), stop: &std::sync::atomic::AtomicBool) -> Result<Outcome> {
+    let work = work_dir().context("no folder for downloads")?;
+    std::fs::create_dir_all(&work)?;
+    let mut pack = SettingsPack::new();
+    pack.set_bool(settings::bools::ENABLE_DHT, true)?;
+    let manager = SessionManager::start(&pack)?;
+    let source = match source {
+        Source::Url(u) => fetch_torrent(u)?,
+        s => s.clone(),
+    };
+    let mut params = match &source {
+        Source::Magnet(m) => AddTorrentParams::from_magnet(m)?,
+        Source::File(file) => AddTorrentParams::from_file(file)?,
+        Source::Url(u) => bail!("not a torrent: {u}"),
+    };
+    // nothing downloaded until the wanted files are chosen
+    params.set_flags(params.flags() | TorrentFlags::DEFAULT_DONT_DOWNLOAD);
+    let handle = manager.download(&params, &work)?;
+
+    let info = loop {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            bail!("stopped");
+        }
+        if let Some(i) = handle.torrent_info()? {
+            break i;
+        }
+        progress(&Progress { metadata: true, ..Default::default() });
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    let files: Vec<(String, i64)> = info.files().into_iter().map(|f| (f.path, f.size)).collect();
+    let named = crate::release::read(release);
+    let alone = match (named.season, named.episodes.as_slice()) {
+        (Some(s), [e]) => Some((s, *e)),
+        _ => None,
+    };
+    let picked = pick_files(&files, show, wanted, languages, alone);
+    if !picked.iter().any(|(i, _)| VIDEO.iter().any(|v| files[*i as usize].0.to_lowercase().ends_with(&format!(".{v}")))) {
+        let _ = manager.session().remove_torrent(&handle, RemoveFlags::DELETE_PARTFILE);
+        bail!("the torrent has none of the episodes wanted");
+    }
+    // each one at its place ("….mkv.part"), the folders made; then only they are downloaded
+    for (i, to) in &picked {
+        if let Some(dir) = to.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        handle.rename_file(*i, &part_of(to).to_string_lossy())?;
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    // what is there already (a download stopped before) is checked and kept: it goes on from there
+    if picked.iter().any(|(_, to)| part_of(to).exists()) {
+        handle.force_recheck()?;
+    }
+    let mut priorities = vec![0u8; files.len()];
+    for (i, _) in &picked {
+        priorities[*i as usize] = 4;
+    }
+    handle.prioritize_files(&priorities)?;
+    // each video's start and end first
+    let piece = info.piece_length() as i64;
+    let entries = info.files();
+    for (n, (i, _)) in picked.iter().enumerate() {
+        let f = &entries[*i as usize];
+        if f.size <= 0 {
+            continue;
+        }
+        let first = (f.offset / piece) as i32;
+        let last = ((f.offset + f.size - 1) / piece) as i32;
+        let base = 2_000 * n as i32;
+        for (k, p) in (first..(first + 8).min(last + 1)).chain(last.saturating_sub(3).max(first)..=last).enumerate() {
+            handle.set_piece_deadline(p, base + 300 * k as i32, false)?;
+        }
+    }
+
+    let total: i64 = picked.iter().map(|(i, _)| files[*i as usize].1).sum();
+    let mut last = Instant::now() - Duration::from_secs(10);
+    // the last bytes not coming for a while: the pieces a wanted file shares with one not wanted
+    // may not come at all (web seeds do not send them); that neighbour is then let in too, into
+    // the work folder (removed at the end)
+    let (mut best, mut since, mut widened) = (0i64, Instant::now(), false);
+    loop {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = manager.session().remove_torrent(&handle, RemoveFlags::DELETE_PARTFILE);
+            bail!("stopped");
+        }
+        let have = handle.file_progress(false)?;
+        let done: i64 = picked.iter().map(|(i, _)| have.get(*i as usize).copied().unwrap_or(0)).sum();
+        if done > best {
+            (best, since) = (done, Instant::now());
+        } else if !widened && since.elapsed() >= Duration::from_secs(60) && total - done <= 2 * piece * picked.len() as i64 {
+            widened = true;
+            let mut priorities = priorities.clone();
+            for (i, _) in &picked {
+                let f = &entries[*i as usize];
+                let (first, last) = (f.offset / piece, (f.offset + f.size - 1) / piece);
+                for (j, g) in entries.iter().enumerate() {
+                    let (gf, gl) = (g.offset / piece, (g.offset + g.size.max(1) - 1) / piece);
+                    if priorities[j] == 0 && g.size > 0 && (gf <= first && first <= gl || gf <= last && last <= gl) {
+                        priorities[j] = 1;
+                    }
+                }
+            }
+            handle.prioritize_files(&priorities)?;
+        }
+        if last.elapsed() >= Duration::from_millis(1000) {
+            last = Instant::now();
+            let s = handle.status()?;
+            progress(&Progress { done, total, rate: i64::from(s.download_payload_rate), peers: s.num_peers, metadata: false });
+        }
+        if done >= total {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    // all there: no seeding; the torrent and its own files go, the episodes get their names
+    manager.session().remove_torrent(&handle, RemoveFlags::DELETE_PARTFILE)?;
+    std::thread::sleep(Duration::from_millis(1000));
+    // what came into the work folder (neighbours let in above) goes: only the torrent's own
+    // paths there, never the episodes (they were moved out to their places)
+    if widened {
+        for f in &entries {
+            let p = work.join(&f.path);
+            if p.starts_with(&work) && p.is_file() && !picked.iter().any(|(_, to)| part_of(to) == p) {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+        if let Some(root) = entries.first().and_then(|f| f.path.split(['/', '\\']).next()).filter(|r| !r.is_empty()) {
+            let dir = work.join(root);
+            if dir != work && dir.starts_with(&work) {
+                let _ = remove_empty_dirs(&dir);
+            }
+        }
+    }
+    let mut out = Outcome::default();
+    for (_, to) in picked {
+        let part = part_of(&to);
+        let to = if to.exists() { crate::fsops::free_name(&to) } else { to };
+        std::fs::rename(&part, &to).with_context(|| format!("cannot name {}", to.display()))?;
+        out.files.push(to);
+    }
+    if let Source::File(file) = &source {
+        let _ = std::fs::remove_file(file);
+    }
+    Ok(out)
+}
+
+/// Removes `dir` and the folders in it when they are empty (files are left, and so their folders).
+fn remove_empty_dirs(dir: &Path) -> std::io::Result<()> {
+    for e in std::fs::read_dir(dir)?.flatten() {
+        if e.path().is_dir() {
+            let _ = remove_empty_dirs(&e.path());
+        }
+    }
+    std::fs::remove_dir(dir)
+}
+
+/// "…\\03 - Sabrina.mkv" → "…\\03 - Sabrina.mkv.part" (players and DMS leave it alone).
+fn part_of(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(".part");
+    PathBuf::from(s)
+}
+
+/// Whether a subtitle file's tag ("cze", "czech") is the language `code` ("cs").
+fn same_language(tag: &str, code: &str) -> bool {
+    let names: &[&str] = match code {
+        "cs" => &["cs", "cz", "cze", "ces", "czech", "cesky"],
+        "sk" => &["sk", "slo", "slk", "slovak"],
+        "en" => &["en", "eng", "english"],
+        _ => &[],
+    };
+    names.contains(&tag)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_of_a_season_pack() {
+        let files: Vec<(String, i64)> = [
+            ("Show.S01.1080p.WEB-DL-NTb/Show.S01E01.1080p.WEB-DL-NTb.mkv", 1_500_000_000),
+            ("Show.S01.1080p.WEB-DL-NTb/Show.S01E02.1080p.WEB-DL-NTb.mkv", 1_400_000_000),
+            ("Show.S01.1080p.WEB-DL-NTb/Sample/show.s01e01.sample.mkv", 30_000_000),
+            ("Show.S01.1080p.WEB-DL-NTb/Show.S01E02.1080p.WEB-DL-NTb.cs.srt", 40_000),
+            ("Show.S01.1080p.WEB-DL-NTb/Show.S01E02.1080p.WEB-DL-NTb.de.srt", 40_000),
+            ("Show.S01.1080p.WEB-DL-NTb/NTb.nfo", 2_000),
+        ]
+        .iter()
+        .map(|(p, s)| (p.to_string(), *s))
+        .collect();
+        let wanted = vec![Wanted { season: 1, episode: 2, stem: PathBuf::from("/lib/Show/Season 1/02 - Two") }];
+        let got = pick_files(&files, "Show", &wanted, &["cs".to_string()], None);
+        assert_eq!(got, vec![(1, PathBuf::from("/lib/Show/Season 1/02 - Two.mkv")), (3, PathBuf::from("/lib/Show/Season 1/02 - Two.cs.srt"))]);
+    }
+
+    #[test]
+    fn files_saying_no_episode() {
+        let files: Vec<(String, i64)> = [
+            ("item/The Beverly Hillbillies - Getting Settled HQ.mkv", 1_076_863_101),
+            ("item/The Beverly Hillbillies - Getting Settled HQ.mp4", 162_654_711),
+            ("item/item.thumbs/The Beverly Hillbillies - Getting Settled HQ_000001.jpg", 99_196),
+        ]
+        .iter()
+        .map(|(p, s)| (p.to_string(), *s))
+        .collect();
+        let wanted = vec![Wanted { season: 1, episode: 2, stem: PathBuf::from("/lib/02 - Getting Settled") }];
+        let got = pick_files(&files, "The Beverly Hillbillies", &wanted, &[], Some((1, 2)));
+        assert_eq!(got, vec![(0, PathBuf::from("/lib/02 - Getting Settled.mkv"))]);
+    }
+}

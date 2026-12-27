@@ -61,6 +61,24 @@ enum TorrentsAction {
         #[arg(long)]
         text: bool,
     },
+    /// Download an episode (or the missing ones of a season) to the library, named by the format
+    Download {
+        #[arg(required = true)]
+        show: Vec<String>,
+        #[arg(short, long)]
+        season: u32,
+        #[arg(short, long)]
+        episode: Option<u32>,
+        /// Where to, when there is no library (default: here)
+        #[arg(long)]
+        to: Option<PathBuf>,
+        /// Take the n-th release found (1 = the first) instead of choosing by the preferences
+        #[arg(long)]
+        take: Option<usize>,
+        /// (trying) This magnet link or .torrent URL, named so, instead of searching: "<link> <release name>"
+        #[arg(long, hide = true, num_args = 2, value_names = ["LINK", "NAME"])]
+        source: Option<Vec<String>>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -414,15 +432,20 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Uninstall => install::uninstall().map(|()| ExitCode::SUCCESS),
         Command::Torrents { action } => {
             use episodist::prowlarr;
-            let p = prowlarr::find(config.torrents.prowlarr_url.as_deref(), config.torrents.prowlarr_key.as_deref())
-                .ok_or_else(|| anyhow::anyhow!("no Prowlarr found on this computer, nor set in config.json (torrents.prowlarr_url, prowlarr_key)"))?;
+            let found = prowlarr::find(config.torrents.prowlarr_url.as_deref(), config.torrents.prowlarr_key.as_deref());
+            let need = || found.clone().ok_or_else(|| anyhow::anyhow!("no Prowlarr found on this computer, nor set in config.json (torrents.prowlarr_url, prowlarr_key)"));
             match action {
                 TorrentsAction::Prowlarr => {
                     println!("libtorrent {}", rlibtorrent::libtorrent_version());
+                    let p = need()?;
                     p.check()?;
                     println!("{} ({})", p.url, if p.found { "found on this computer" } else { "set in config.json" });
                 }
+                TorrentsAction::Download { show, season, episode, to, take, source } => {
+                    download_episodes(&config, found.as_ref(), &show.join(" "), season, episode, to, take, source)?;
+                }
                 TorrentsAction::Search { show, season, episode, text } => {
+                    let p = need()?;
                     let name = show.join(" ");
                     let found = if text {
                         let q = match episode {
@@ -1005,6 +1028,94 @@ fn print_clash(clash: &Clash) {
         Clash::Replaces(p) => println!("      (replaces \"{}\", which goes to the Recycle Bin)", file_name(p)),
         Clash::Same(_) => println!("      (the same file is there already: this copy goes to the Recycle Bin)"),
     }
+}
+
+/// `episodist torrents download`: the show on TVmaze, its releases through Prowlarr, the one
+/// to take (by the preferences, or `take`), each episode to its place in the library.
+#[allow(clippy::too_many_arguments)]
+fn download_episodes(config: &Config, p: Option<&episodist::prowlarr::Prowlarr>, name: &str, season: u32, episode: Option<u32>, to: Option<PathBuf>, take: Option<usize>, source: Option<Vec<String>>) -> Result<()> {
+    use episodist::{download, prowlarr, release};
+    let client = episodist::tvmaze::new_client(false);
+    let shows = client.search(name)?;
+    let s = shows
+        .iter()
+        .find(|s| episodist::naming::norm(&s.name) == episodist::naming::norm(name))
+        .or(shows.first())
+        .ok_or_else(|| anyhow::anyhow!("TVmaze does not know {name}"))?;
+    let episodes = client.episodes(s.id)?;
+    let wanted: Vec<u32> = match episode {
+        Some(e) => vec![e],
+        None => episodes.iter().filter(|e| e.season == season).filter_map(|e| e.number).collect(),
+    };
+    let w = prowlarr::Wanted { show: &s.name, imdb: s.externals.imdb.as_deref(), tvdb: s.externals.thetvdb, tvmaze: Some(s.id), season, episode };
+    let found = match (&source, p) {
+        (Some(_), _) => Vec::new(),
+        (None, Some(p)) => p.find_episode(&w)?,
+        (None, None) => bail!("no Prowlarr found on this computer, nor set in config.json (torrents.prowlarr_url, prowlarr_key)"),
+    };
+    // (release, its episodes)
+    let picks: Vec<(prowlarr::Release, Vec<u32>)> = if let Some(src) = &source {
+        let (link, title) = (src[0].clone(), src[1].clone());
+        let magnet = link.starts_with("magnet:").then(|| link.clone());
+        let url = (!link.starts_with("magnet:")).then_some(link);
+        let r = prowlarr::Release { title, size: 0, seeders: None, leechers: None, magnet_url: magnet, download_url: url, info_hash: None, indexer: String::new(), publish_date: None, protocol: "torrent".into(), info_url: None };
+        vec![(r, wanted.clone())]
+    } else {
+        match take {
+        Some(n) => vec![(found.get(n.saturating_sub(1)).cloned().ok_or_else(|| anyhow::anyhow!("only {} found", found.len()))?, wanted.clone())],
+        None => match release::choose(&found, &s.name, s.language.as_deref(), season, &wanted, &config.torrents.prefs, None) {
+            release::Choice::Picked { pack: Some(c), .. } => vec![(c.release, wanted.clone())],
+            release::Choice::Picked { episodes, .. } => {
+                let mut by: Vec<(prowlarr::Release, Vec<u32>)> = Vec::new();
+                for (e, c) in episodes {
+                    match by.iter_mut().find(|(r, _)| r.title == c.release.title) {
+                        Some((_, eps)) => eps.push(e),
+                        None => by.push((c.release, vec![e])),
+                    }
+                }
+                by
+            }
+            release::Choice::Incomplete { have } => bail!("no allowed quality has all of {wanted:?}: {have:?} (episodist torrents search to see them)"),
+        },
+        }
+    };
+    // where each goes: the library's folder of the season (or `to`), named by the format
+    let rules = Rules::new(&config.advanced.episode_patterns, &config.folders.season_patterns).map_err(anyhow::Error::msg)?;
+    let library = config.library.root.clone().map(|root| episodist::plan::Library { root, structure: config.library.structure.clone(), move_files: true });
+    let dir = match (&to, &library) {
+        (Some(t), _) => t.clone(),
+        (None, Some(l)) => episodist::plan::library_dir(l, s, season, &rules, config.naming.windows_compatible).ok_or_else(|| anyhow::anyhow!("no library folder for the show"))?,
+        (None, None) => std::env::current_dir()?,
+    };
+    let languages = config.subtitles.languages.clone();
+    for (r, eps) in picks {
+        let source = download::Source::of(&r).ok_or_else(|| anyhow::anyhow!("no link for {}", r.title))?;
+        let release = episodist::naming::release_part(&r.title, "").to_string();
+        let targets: Vec<download::Wanted> = eps
+            .iter()
+            .filter_map(|&e| {
+                let ep = episodes.iter().find(|x| x.season == season && x.number == Some(e))?;
+                let title = if episodist::naming::is_placeholder(&ep.name) { "" } else { ep.name.as_str() };
+                let vars = episodist::naming::Vars { show: &s.name, year: s.year(), season, episodes: &[e], title, airdate: ep.airdate.as_deref(), release: &release };
+                let stem = episodist::naming::render(&config.naming.template, &vars, config.naming.windows_compatible).ok()?;
+                Some(download::Wanted { season, episode: e, stem: dir.join(stem) })
+            })
+            .collect();
+        println!("{} → {}", r.title, dir.display());
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let out = download::download(&source, &r.title, &s.name, &targets, &languages, &|g| {
+            if g.metadata {
+                eprint!("\rmetadata…            ");
+            } else if g.total > 0 {
+                eprint!("\r{:5.1} %  {:7.1} / {:.1} MB  {:.1} MB/s  {} peers   ", g.done as f64 * 100.0 / g.total as f64, g.done as f64 / 1e6, g.total as f64 / 1e6, g.rate as f64 / 1e6, g.peers);
+            }
+        }, &stop)?;
+        eprintln!();
+        for f in out.files {
+            println!("  {}", f.display());
+        }
+    }
+    Ok(())
 }
 
 fn read_line() -> Result<String> {

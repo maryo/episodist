@@ -17,3 +17,4 @@ pub mod origins;
 pub mod opensubtitles;
 pub mod prowlarr;
 pub mod release;
+pub mod download;
