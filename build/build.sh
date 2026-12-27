@@ -16,9 +16,12 @@ run() {
         episodist-build "$@"
 }
 case "$target" in
-    # the context menu's DLL first: it goes inside episodist.exe
-    windows) run cargo xwin build --release --target x86_64-pc-windows-msvc -p episodist_shell "$@"
+    # the context menu's DLL first: it goes inside episodist.exe; LibreSSL for libtorrent
+    # (built once), libtorrent with clang-cl and the instructions it needs (build/toolchain.cmake)
+    windows) run sh /work/build/build-ssl.sh
+             run cargo xwin build --release --target x86_64-pc-windows-msvc -p episodist_shell "$@"
              run env EPISODIST_SHELL_DLL=/work/target/docker/x86_64-pc-windows-msvc/release/episodist_shell.dll \
+                 CMAKE_TOOLCHAIN_FILE=/work/build/toolchain.cmake OPENSSL_ROOT_DIR=/work/target/libressl-win/install \
                  cargo xwin build --release --target x86_64-pc-windows-msvc -p episodist "$@"
              echo "target/docker/x86_64-pc-windows-msvc/release/episodist.exe" ;;
     linux)   run cargo build --release "$@"

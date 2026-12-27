@@ -21,6 +21,8 @@ scraper = "0.22"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 # the language of subtitles inside a video that do not say it
 whatlang = "0.18"
+# downloading torrents: libtorrent (bundled, built with CMake; see build/Dockerfile)
+frostwire-rlibtorrent = "0.2.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

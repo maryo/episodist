@@ -330,6 +330,7 @@ dependencies = [
  "anyhow",
  "clap",
  "deunicode",
+ "frostwire-rlibtorrent",
  "libc",
  "matroska-demuxer",
  "regex",
@@ -390,6 +391,21 @@ checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
+
+[[package]]
+name = "frostwire-rlibtorrent"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "53fa5b1612e42ef69b8f6a3046bfbb94d58b338bb1f79f09e10af2b1fc8255a3"
+dependencies = [
+ "frostwire-rlibtorrent-sys",
+]
+
+[[package]]
+name = "frostwire-rlibtorrent-sys"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b16dec9c7afe72f42dadacdea89549d4697c8ce24ad5cb2ef1405d3caff335a4"
 
 [[package]]
 name = "futf"

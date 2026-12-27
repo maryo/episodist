@@ -418,6 +418,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 .ok_or_else(|| anyhow::anyhow!("no Prowlarr found on this computer, nor set in config.json (torrents.prowlarr_url, prowlarr_key)"))?;
             match action {
                 TorrentsAction::Prowlarr => {
+                    println!("libtorrent {}", rlibtorrent::libtorrent_version());
                     p.check()?;
                     println!("{} ({})", p.url, if p.found { "found on this computer" } else { "set in config.json" });
                 }
