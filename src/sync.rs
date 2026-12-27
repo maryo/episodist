@@ -876,6 +876,11 @@ pub fn set_reference(sub: &Path, video: &Path, on: bool) {
     });
 }
 
+/// Whether `path` is a VobSub .idx with its .sub beside it (usable as a timing source).
+pub fn is_whole_vobsub(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("idx")) && ["sub", "SUB"].iter().any(|e| path.with_extension(e).is_file())
+}
+
 /// The VobSub index of `path`: itself (.idx), or the .idx beside a VobSub .sub (pictures, not
 /// the text kind of .sub).
 fn vobsub_index(path: &Path) -> Option<std::path::PathBuf> {
@@ -895,11 +900,14 @@ fn vobsub_index(path: &Path) -> Option<std::path::PathBuf> {
 
 /// The times of a VobSub's lines (its first track): where they start, from the .idx
 /// ("timestamp: 00:01:02:345, filepos: 0000a000"); where they end, from each picture's own
-/// "stop" in the .sub (else up to 4 s, not past the next one).
+/// "stop" in the .sub. No guessing: lines whose end cannot be read are left out, and a VobSub
+/// without its .sub, or missing more than a tenth of its ends, is not used.
 fn vobsub_spans(idx: &Path) -> Result<Vec<TimeSpan>> {
     let text = String::from_utf8_lossy(&std::fs::read(idx).with_context(|| format!("cannot read {}", idx.display()))?).into_owned();
-    let sub = ["sub", "SUB"].iter().map(|e| idx.with_extension(e)).find(|p| p.is_file());
-    let data = sub.and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
+    let Some(sub) = ["sub", "SUB"].iter().map(|e| idx.with_extension(e)).find(|p| p.is_file()) else {
+        bail!("its .sub (the pictures, with when each line ends) is missing");
+    };
+    let data = std::fs::read(&sub).with_context(|| format!("cannot read {}", sub.display()))?;
     let mut starts: Vec<(i64, usize)> = Vec::new();
     let (mut tracks, mut delay) = (0, 0i64);
     for line in text.lines() {
@@ -925,11 +933,13 @@ fn vobsub_spans(idx: &Path) -> Result<Vec<TimeSpan>> {
         }
     }
     let mut out = Vec::with_capacity(starts.len());
-    for (n, &(start, pos)) in starts.iter().enumerate() {
-        let next = starts.get(n + 1).map(|x| x.0);
-        let shown = spu_duration(&data, pos).filter(|d| *d > 0 && *d < 20_000).unwrap_or(4000);
-        let end = next.map_or(start + shown, |nx| (start + shown).min(nx.max(start + 1)));
-        out.push(span(start, end));
+    for &(start, pos) in &starts {
+        if let Some(shown) = spu_duration(&data, pos).filter(|d| *d > 0 && *d < 20_000) {
+            out.push(span(start, start + shown));
+        }
+    }
+    if (starts.len() - out.len()) * 10 > starts.len() {
+        bail!("the ends of {} of its {} lines cannot be read", starts.len() - out.len(), starts.len());
     }
     Ok(out)
 }
@@ -1577,6 +1587,6 @@ mod vobsub_tests {
         let r = Reference::from_subtitles(&p).unwrap();
         println!("{}", r.summary());
         let shown: Vec<i64> = r.spans.iter().map(|s| s.end().as_i64() - s.start().as_i64()).collect();
-        println!("lines {}, 4 s fallbacks {}, first durations {:?}", shown.len(), shown.iter().filter(|d| **d == 4000).count(), &shown[..10.min(shown.len())]);
+        println!("lines {}, first durations {:?}", shown.len(), &shown[..10.min(shown.len())]);
     }
 }

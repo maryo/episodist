@@ -383,6 +383,15 @@ fn with_menu(menu: Option<Menu>, view: impl Into<View>) -> View {
 
 /// What a subtitle file's name has after its video's name: ".en.srt", ".srt" (None: named
 /// otherwise).
+/// The ending of `sub` (see `subtitle_suffix`) when it can be a timing source: text subtitles,
+/// or a VobSub's .idx with its .sub (not the .sub itself, nor pictures it cannot read).
+fn source_ending(sub: &Path, video: &Path) -> Option<String> {
+    if episodist::plan::is_picture_subtitle(sub) && !episodist::sync::is_whole_vobsub(sub) {
+        return None;
+    }
+    subtitle_suffix(sub, video)
+}
+
 fn subtitle_suffix(sub: &Path, video: &Path) -> Option<String> {
     let stem = video.file_stem()?.to_string_lossy().to_lowercase();
     let name = file_name(sub);
@@ -2029,7 +2038,7 @@ impl RenameWindow {
                     if can && !self.is_source(plan, i, &c.from) {
                         to_check.push((c.from.clone(), i.src.clone()));
                     }
-                    if let Some(e) = subtitle_suffix(&c.from, &i.src)
+                    if let Some(e) = source_ending(&c.from, &i.src)
                         && !endings.iter().any(|x| x.eq_ignore_ascii_case(&e))
                     {
                         endings.push(e);
@@ -2041,7 +2050,7 @@ impl RenameWindow {
                 // endings by the video's name too
                 let episode = i.episode.as_ref().map(|e| (e.season, e.episodes.clone()));
                 for s in plan.items.iter().filter(|s| !is_video(&s.src) && episode.is_some() && s.episode.as_ref().map(|e| (e.season, e.episodes.clone())) == episode) {
-                    if let Some(e) = subtitle_suffix(&s.src, &i.src)
+                    if let Some(e) = source_ending(&s.src, &i.src)
                         && !endings.iter().any(|x| x.eq_ignore_ascii_case(&e))
                     {
                         endings.push(e);
@@ -2062,7 +2071,11 @@ impl RenameWindow {
         let tick = |label: String, on: bool| if on { format!("✓  {label}") } else { label };
         let mut items = vec![MenuItem::item(0usize, tick(tr("Titulky ve videu", "Subtitles inside the video").to_string(), current.is_none()))];
         for (n, e) in endings.iter().enumerate() {
-            let label = if e.matches('.').count() == 1 {
+            let label = if e.to_lowercase().ends_with(".idx") {
+                // a VobSub: its index and pictures, one choice
+                let lang = e[..e.len() - 4].trim_start_matches('.');
+                if lang.is_empty() { "VobSub (.idx + .sub)".to_string() } else { format!("VobSub .{lang} (.idx + .sub)") }
+            } else if e.matches('.').count() == 1 {
                 format!("{} {e} ({})", tr("Titulky s příponou", "Subtitles ending in"), tr("bez kódu jazyka", "no language code"))
             } else {
                 format!("{} {e}", tr("Titulky s příponou", "Subtitles ending in"))
