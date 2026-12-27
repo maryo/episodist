@@ -124,6 +124,8 @@ pub struct Torrents {
     pub prowlarr_url: Option<String>,
     /// Its API key (with the address; one on this computer is found with its key)
     pub prowlarr_key: Option<String>,
+    /// Which releases to take (qualities allowed, groups, sources, codecs)
+    pub prefs: crate::release::Prefs,
 }
 
 /// Subtitle timing.

@@ -1,0 +1,357 @@
+//! Releases found for a show: what their names say (quality, source, codec, group; an episode
+//! or a whole season), whether they are what is wanted, and which to take for a season.
+//!
+//! The rules (agreed with the user): only the qualities allowed, in their order; a whole season
+//! in one quality (the first allowed one in which every missing episode is there, as a season
+//! pack or one by one), else nothing is picked and the user decides; within a quality, one
+//! group for all episodes when there is one (the one already in the library first), a season
+//! pack when there is one; then preferred groups, source, codec, original audio, seeders.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use crate::naming::norm;
+use crate::prowlarr::Release;
+use std::collections::BTreeSet;
+use std::sync::LazyLock;
+
+/// What a release's name says.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Info {
+    /// "2160p", "1440p", "1080p", "720p", "576p", "480p"
+    pub quality: Option<&'static str>,
+    /// "WEB-DL", "WEBRip", "WEB", "BluRay", "HDTV", "DVD"
+    pub source: Option<&'static str>,
+    /// "H.264", "H.265", "AV1", "XviD"
+    pub codec: Option<&'static str>,
+    /// The group at its end ("NTb" of "…H264-NTb")
+    pub group: Option<String>,
+    /// The show's name it starts with
+    pub show: Option<String>,
+    pub season: Option<u32>,
+    /// Its episodes (empty: a whole season)
+    pub episodes: Vec<u32>,
+    /// Recorded in a cinema (CAM, TS…): never taken
+    pub cam: bool,
+    /// Dubbed (an original sound track is preferred)
+    pub dubbed: bool,
+}
+
+impl Info {
+    pub fn is_season_pack(&self) -> bool {
+        self.season.is_some() && self.episodes.is_empty()
+    }
+}
+
+/// The words of a name, lower case ("The.Show.S01E02.1080p.WEB-DL" → the, show, s01e02, 1080p, web, dl).
+fn words(name: &str) -> Vec<String> {
+    name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+}
+
+/// Reads a release's name.
+pub fn read(name: &str) -> Info {
+    let w = words(name);
+    let has = |x: &str| w.iter().any(|y| y == x);
+    let pair = |a: &str, b: &str| w.windows(2).any(|p| p[0] == a && p[1] == b);
+    let quality = if has("2160p") || has("4k") || has("uhd") {
+        Some("2160p")
+    } else if has("1440p") {
+        Some("1440p")
+    } else if has("1080p") || has("1080i") || has("fhd") {
+        Some("1080p")
+    } else if has("720p") {
+        Some("720p")
+    } else if has("576p") {
+        Some("576p")
+    } else if has("480p") || has("480i") {
+        Some("480p")
+    } else {
+        None
+    };
+    let source = if has("webdl") || pair("web", "dl") {
+        Some("WEB-DL")
+    } else if has("webrip") || pair("web", "rip") {
+        Some("WEBRip")
+    } else if has("web") {
+        Some("WEB")
+    } else if ["bluray", "bdrip", "brrip", "bdremux", "remux", "bd"].iter().any(|x| has(x)) {
+        Some("BluRay")
+    } else if has("hdtv") || has("pdtv") || has("sdtv") {
+        Some("HDTV")
+    } else if has("dvdrip") || has("dvd") {
+        Some("DVD")
+    } else {
+        None
+    };
+    let codec = if has("x265") || has("h265") || has("hevc") || pair("h", "265") {
+        Some("H.265")
+    } else if has("x264") || has("h264") || has("avc") || pair("h", "264") {
+        Some("H.264")
+    } else if has("av1") {
+        Some("AV1")
+    } else if has("xvid") || has("divx") {
+        Some("XviD")
+    } else {
+        None
+    };
+    static GROUP: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"-([A-Za-z0-9]+)\s*(?:\[[^\]]*\]|\([^)]*\))?\s*(?:\.(?:mkv|mp4|avi))?\s*$").unwrap());
+    let group = GROUP.captures(name.trim()).map(|c| c[1].to_string()).filter(|g| !g.chars().all(|c| c.is_ascii_digit()));
+    let cam = ["cam", "camrip", "hdcam", "ts", "hdts", "telesync", "tc", "telecine"].iter().any(|x| has(x));
+    let dubbed = has("dub") || has("dubbed") || has("dabing") || has("czdub");
+
+    let rules = crate::parse::default_rules();
+    let stem = name.trim_end_matches(".torrent");
+    let (show, season, episodes) = if let Some(e) = rules.parse_episode(stem, None, None) {
+        (rules.show_from_filename(stem).map(|h| h.name), e.season, e.episodes)
+    } else if let Some((hint, s)) = rules.release_dir(stem) {
+        (Some(hint.name), Some(s), Vec::new())
+    } else if let Some(c) = SEASON_WORDS.captures(stem) {
+        // "The Show - Season 1 (Complete)"
+        let show = c.name("show").map(|m| m.as_str().trim_matches(|ch: char| !ch.is_alphanumeric()).to_string()).filter(|s| !s.is_empty());
+        (show, c["s"].parse().ok(), Vec::new())
+    } else {
+        (None, None, Vec::new())
+    };
+    Info { quality, source, codec, group, show, season, episodes, cam, dubbed }
+}
+
+static SEASON_WORDS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)^(?P<show>.*?)\b(?:season|série|serie|řada|staffel|saison)\s*(?P<s>\d{1,2})\b").unwrap());
+
+/// How a user wants releases picked.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Prefs {
+    /// The qualities taken, best first ("1080p"); nothing else is ever picked by itself
+    pub qualities: Vec<String>,
+    /// Groups preferred, best first
+    pub groups: Vec<String>,
+    /// Groups never taken
+    pub avoided_groups: Vec<String>,
+    /// Sources, best first (one not listed: after them)
+    pub sources: Vec<String>,
+    /// Codecs, best first
+    pub codecs: Vec<String>,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Prefs {
+            qualities: vec!["1080p".into()],
+            groups: Vec::new(),
+            avoided_groups: Vec::new(),
+            sources: vec!["WEB-DL".into(), "WEB".into(), "WEBRip".into(), "BluRay".into(), "HDTV".into()],
+            codecs: vec!["H.264".into(), "H.265".into()],
+        }
+    }
+}
+
+/// The least size an episode can have in a quality (MB): a smaller one is no real release.
+fn least_mb(quality: &str) -> i64 {
+    match quality {
+        "2160p" => 800,
+        "1440p" => 400,
+        "1080p" => 250,
+        "720p" => 120,
+        _ => 50,
+    }
+}
+
+/// A release that is what is wanted, with what its name says.
+#[derive(Clone, Debug)]
+pub struct Candidate {
+    pub release: Release,
+    pub info: Info,
+}
+
+/// The releases that are this show's season (one of `wanted`, or the whole season), in an
+/// allowed quality, not avoided: the rest left out (another show, another season, a cinema
+/// recording, no seeders, too small to be real).
+pub fn candidates(found: &[Release], show: &str, season: u32, wanted: &[u32], prefs: &Prefs) -> Vec<Candidate> {
+    let show_n = norm(show);
+    let mut seen = BTreeSet::new();
+    found
+        .iter()
+        .filter(|r| match r.info_hash.as_deref() {
+            Some(h) => seen.insert(h.to_lowercase()),
+            None => true,
+        })
+        .filter_map(|r| {
+            let info = read(&r.title);
+            let quality = info.quality?;
+            let same_show = info.show.as_deref().is_some_and(|s| {
+                let s = norm(s);
+                s == show_n || s.trim_start_matches("the ") == show_n.trim_start_matches("the ")
+            });
+            let episodes_ok = info.is_season_pack() || info.episodes.iter().any(|e| wanted.contains(e));
+            let avoided = info.group.as_deref().is_some_and(|g| prefs.avoided_groups.iter().any(|a| a.eq_ignore_ascii_case(g)));
+            let count = if info.is_season_pack() { wanted.len().max(1) as i64 } else { info.episodes.len().max(1) as i64 };
+            let real_size = r.size <= 0 || r.size / 1_000_000 >= least_mb(quality) * count;
+            (same_show
+                && info.season == Some(season)
+                && episodes_ok
+                && !info.cam
+                && !avoided
+                && r.seeders.is_none_or(|s| s > 0)
+                && real_size
+                && prefs.qualities.iter().any(|q| q == quality))
+            .then_some(Candidate { release: r.clone(), info })
+        })
+        .collect()
+}
+
+/// How good a candidate is within its quality (higher is better).
+fn score(c: &Candidate, prefs: &Prefs, group: Option<&str>) -> (bool, i64, i64, i64, bool, i64) {
+    let rank = |list: &[String], v: Option<&str>| -> i64 {
+        v.and_then(|v| list.iter().position(|x| x.eq_ignore_ascii_case(v))).map_or(-(list.len() as i64) - 1, |p| -(p as i64))
+    };
+    let g = c.info.group.as_deref();
+    (
+        group.is_some_and(|want| g.is_some_and(|g| g.eq_ignore_ascii_case(want))),
+        rank(&prefs.groups, g),
+        rank(&prefs.sources, c.info.source),
+        rank(&prefs.codecs, c.info.codec),
+        !c.info.dubbed,
+        c.release.seeders.unwrap_or(0),
+    )
+}
+
+/// What is taken for a season.
+#[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)] // one per season: its size does not matter
+pub enum Choice {
+    /// In this quality: a season pack, or one release per episode (episode, release)
+    Picked { quality: String, pack: Option<Candidate>, episodes: Vec<(u32, Candidate)> },
+    /// No allowed quality has every episode: per quality, the episodes it has (best first).
+    /// The user decides (take those, or look at other releases).
+    Incomplete { have: Vec<(String, Vec<u32>)> },
+}
+
+/// Which releases to take for `wanted` (episodes of one season), by the rules above. `library`:
+/// the group of episodes of this season already there (kept the same).
+pub fn choose(found: &[Release], show: &str, season: u32, wanted: &[u32], prefs: &Prefs, library: Option<&str>) -> Choice {
+    let all = candidates(found, show, season, wanted, prefs);
+    let mut have = Vec::new();
+    for quality in &prefs.qualities {
+        let here: Vec<&Candidate> = all.iter().filter(|c| c.info.quality == Some(quality.as_str())).collect();
+        // a season pack: one release, one group, all episodes
+        let best_pack = here.iter().filter(|c| c.info.is_season_pack()).max_by_key(|c| score(c, prefs, library)).copied();
+        if let Some(pack) = best_pack {
+            return Choice::Picked { quality: quality.clone(), pack: Some(pack.clone()), episodes: Vec::new() };
+        }
+        let covered: Vec<u32> = wanted.iter().copied().filter(|e| here.iter().any(|c| c.info.episodes.contains(e))).collect();
+        if covered.len() < wanted.len() {
+            have.push((quality.clone(), covered));
+            continue;
+        }
+        // one group for them all: the library's, else the one with most of them (preferred
+        // groups first among equals)
+        let groups: BTreeSet<String> = here.iter().filter_map(|c| c.info.group.clone()).collect();
+        let covers = |g: &str| wanted.iter().filter(|e| here.iter().any(|c| c.info.episodes.contains(e) && c.info.group.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(g)))).count();
+        let group = library
+            .filter(|l| covers(l) > 0)
+            .map(str::to_string)
+            .or_else(|| {
+                groups.iter().max_by_key(|g| (covers(g), prefs.groups.iter().position(|p| p.eq_ignore_ascii_case(g)).map_or(0, |p| usize::MAX - p))).cloned()
+            });
+        let lead = group.as_deref().and_then(|g| here.iter().find(|c| c.info.group.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(g))));
+        let mut episodes = Vec::new();
+        for &e in wanted {
+            let best = here
+                .iter()
+                .filter(|c| c.info.episodes.contains(&e))
+                // the group's; else the most like it (its source and codec), then the best
+                .max_by_key(|c| {
+                    let like = lead.map_or((false, false), |l| (c.info.source == l.info.source, c.info.codec == l.info.codec));
+                    (score(c, prefs, group.as_deref()).0, like, score(c, prefs, group.as_deref()))
+                });
+            if let Some(b) = best {
+                episodes.push((e, (*b).clone()));
+            }
+        }
+        return Choice::Picked { quality: quality.clone(), pack: None, episodes };
+    }
+    have.sort_by_key(|(_, eps)| std::cmp::Reverse(eps.len()));
+    Choice::Incomplete { have }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rel(title: &str, mb: i64, seeds: i64) -> Release {
+        Release {
+            title: title.into(),
+            size: mb * 1_000_000,
+            seeders: Some(seeds),
+            leechers: None,
+            magnet_url: None,
+            download_url: None,
+            // one per release (the same title is the same torrent)
+            info_hash: Some(title.to_lowercase()),
+            indexer: "test".into(),
+            publish_date: None,
+            protocol: "torrent".into(),
+            info_url: None,
+        }
+    }
+
+    #[test]
+    fn names() {
+        let i = read("Supacell.S01E03.1080p.NF.WEB-DL.DDP5.1.H.264-FLUX");
+        assert_eq!((i.quality, i.source, i.codec, i.group.as_deref(), i.season, i.episodes.clone()), (Some("1080p"), Some("WEB-DL"), Some("H.264"), Some("FLUX"), Some(1), vec![3]));
+        assert_eq!(i.show.as_deref().map(norm).as_deref(), Some("supacell"));
+        let p = read("Supacell.S01.2160p.WEB.H265-NTb");
+        assert!(p.is_season_pack());
+        assert_eq!((p.quality, p.source, p.codec), (Some("2160p"), Some("WEB"), Some("H.265")));
+        let s = read("The Beverly Hillbillies - Season 1 (Complete)");
+        assert_eq!((s.season, s.is_season_pack()), (Some(1), true));
+        assert!(read("Movie 2026 HDCAM x264").cam);
+    }
+
+    #[test]
+    fn one_quality_one_group() {
+        let prefs = Prefs { qualities: vec!["1080p".into()], ..Prefs::default() };
+        let found = vec![
+            rel("Show.S01E01.1080p.WEB-DL.H264-NTb", 1500, 10),
+            rel("Show.S01E02.1080p.WEB-DL.H264-NTb", 1500, 5),
+            rel("Show.S01E02.1080p.WEB-DL.H264-FLUX", 1500, 50),
+            rel("Show.S01E01.720p.WEB.H264-XYZ", 700, 99),
+            rel("Other.Show.S01E01.1080p.WEB-DL.H264-NTb", 1500, 99),
+        ];
+        match choose(&found, "Show", 1, &[1, 2], &prefs, None) {
+            Choice::Picked { quality, pack, episodes } => {
+                assert_eq!(quality, "1080p");
+                assert!(pack.is_none());
+                let groups: Vec<_> = episodes.iter().map(|(e, c)| (*e, c.info.group.clone().unwrap())).collect();
+                // NTb has both: kept for both, though FLUX has more seeders for episode 2
+                assert_eq!(groups, vec![(1, "NTb".into()), (2, "NTb".into())]);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn never_another_quality_by_itself() {
+        let prefs = Prefs { qualities: vec!["1080p".into()], ..Prefs::default() };
+        let found = vec![rel("Show.S01E01.1080p.WEB-DL.H264-NTb", 1500, 10), rel("Show.S01E02.720p.WEB.H264-NTb", 700, 10)];
+        match choose(&found, "Show", 1, &[1, 2], &prefs, None) {
+            Choice::Incomplete { have } => assert_eq!(have, vec![("1080p".to_string(), vec![1])]),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn season_pack_and_library_group() {
+        let prefs = Prefs { qualities: vec!["2160p".into(), "1080p".into()], ..Prefs::default() };
+        let found = vec![rel("Show.S01.1080p.WEB-DL.H264-NTb", 12000, 20), rel("Show.S01E01.2160p.WEB.H265-FLUX", 5000, 9)];
+        // 2160p lacks episode 2: the 1080p season pack
+        match choose(&found, "Show", 1, &[1, 2], &prefs, None) {
+            Choice::Picked { quality, pack: Some(p), .. } => assert_eq!((quality.as_str(), p.info.group.as_deref()), ("1080p", Some("NTb"))),
+            other => panic!("{other:?}"),
+        }
+        let prefs = Prefs { qualities: vec!["1080p".into()], ..Prefs::default() };
+        let singles = vec![rel("Show.S01E04.1080p.WEB-DL.H264-NTb", 1500, 50), rel("Show.S01E04.1080p.WEB-DL.H264-FLUX", 1500, 5)];
+        match choose(&singles, "Show", 1, &[4], &prefs, Some("FLUX")) {
+            Choice::Picked { episodes, .. } => assert_eq!(episodes[0].1.info.group.as_deref(), Some("FLUX")),
+            other => panic!("{other:?}"),
+        }
+    }
+}

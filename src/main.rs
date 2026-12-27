@@ -441,8 +441,32 @@ fn run(cli: Cli) -> Result<ExitCode> {
                         println!("{} (TVmaze {}, IMDb {}, TVDB {})", s.label(), s.id, s.externals.imdb.as_deref().unwrap_or("-"), s.externals.thetvdb.map_or("-".into(), |t| t.to_string()));
                         let w = prowlarr::Wanted { show: &s.name, imdb: s.externals.imdb.as_deref(), tvdb: s.externals.thetvdb, tvmaze: Some(s.id), season, episode };
                         println!("query: {}", prowlarr::query(&w));
-                        p.find_episode(&w)?
+                        let found = p.find_episode(&w)?;
+                        // which of them to take: the episode, or all of the season's (from TVmaze)
+                        let wanted: Vec<u32> = match episode {
+                            Some(e) => vec![e],
+                            None => client.episodes(s.id)?.iter().filter(|e| e.season == season).filter_map(|e| e.number).collect(),
+                        };
+                        match episodist::release::choose(&found, &s.name, season, &wanted, &config.torrents.prefs, None) {
+                            episodist::release::Choice::Picked { quality, pack, episodes } => {
+                                println!("take ({quality}):");
+                                if let Some(c) = pack {
+                                    println!("  season {season}: {}", c.release.title);
+                                }
+                                for (e, c) in episodes {
+                                    println!("  episode {e}: {}", c.release.title);
+                                }
+                            }
+                            episodist::release::Choice::Incomplete { have } => {
+                                println!("no allowed quality has all of episodes {wanted:?}:");
+                                for (q, eps) in have {
+                                    println!("  {q}: {eps:?}");
+                                }
+                            }
+                        }
+                        found
                     };
+                    println!("found:");
                     for r in &found {
                         println!("{:>5} seeds  {:>9.1} MB  {}  [{}]", r.seeders.unwrap_or(-1), r.size as f64 / 1e6, r.title, r.indexer);
                     }
