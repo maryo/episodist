@@ -178,8 +178,12 @@ fn merge_by_target(mut plans: Vec<GroupPlan>) -> Vec<GroupPlan> {
 
 /// A section whose files went to another one (`merge_by_target`).
 fn merged_away(p: &GroupPlan) -> bool {
-    p.items.is_empty() && p.error.is_none() && p.show.is_some()
+    p.items.is_empty() && p.error.is_none() && p.show.is_some() && p.reason != DOWNLOADING
 }
+
+/// A section of a season folder being downloaded into that has no episodes yet (only parts):
+/// its plan's reason (it shows its downloads' rows).
+const DOWNLOADING: &str = "downloading";
 
 /// How important a note about a file is (the icon shows the first).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1454,6 +1458,9 @@ enum Msg {
     AgentFailed(String),
     /// A failed download's red bar closed (its episodes)
     FailedClose(Vec<(u64, u32, u32)>),
+    /// A show's downloads opened in the window (its id); its show and folders, found
+    DownloadsOpen(u64),
+    DownloadsOpened(Slot<(episodist::tvmaze::Show, Vec<PathBuf>)>),
     FetchDone,
     CheckFetch(PathBuf, &'static str, bool),
     FetchStop,
@@ -1603,6 +1610,9 @@ struct RenameWindow {
     job_shows: HashMap<u64, String>,
     /// Episodes whose downloads are paused
     download_paused: HashSet<(u64, u32, u32)>,
+    /// Season folders opened from a downloads' bar, and their show (their section is there
+    /// before any episode is)
+    download_dirs: HashMap<PathBuf, episodist::tvmaze::Show>,
     /// Failed downloads whose red bar was closed
     failed_closed: HashSet<(u64, u32, u32)>,
     /// What each episode being downloaded is: the release taken, where it goes (without the
@@ -1771,6 +1781,13 @@ impl RenameWindow {
             Ok((_, groups, ignored)) if groups.is_empty() && ignored.is_empty() => {
                 self.engine = None;
                 self.plans.clear();
+                // folders being downloaded into, no episode there yet: their sections, no note
+                self.add_download_sections();
+                if !self.plans.is_empty() {
+                    self.error = None;
+                    self.info = None;
+                    return;
+                }
                 // (not an error: a folder of something else; said as a note)
                 self.error = None;
                 self.info = Some(match self.paths.as_slice() {
@@ -3922,6 +3939,47 @@ impl RenameWindow {
             .on_closed(context.callback(|_: ContentDialogResult| Msg::SettingsClosed))
     }
 
+    /// Sections for season folders opened from a downloads' bar that have no episode yet (only
+    /// parts): the show's header and its downloads' rows.
+    fn add_download_sections(&mut self) {
+        for (dir, show) in &self.download_dirs {
+            let there = self.plans.iter().any(|p| p.dir == *dir || target_dir(p) == *dir);
+            if self.paths.contains(dir) && !there {
+                self.plans.push(GroupPlan {
+                    dir: dir.clone(),
+                    hint: Default::default(),
+                    show: Some(show.clone()),
+                    reason: DOWNLOADING.to_string(),
+                    chosen_by_user: false,
+                    items: Vec::new(),
+                    error: None,
+                });
+            }
+        }
+    }
+
+    /// The seasons a section's episodes are of; a section with none yet (being downloaded
+    /// into): those of its downloads.
+    fn plan_seasons(&self, plan: &GroupPlan) -> Vec<u32> {
+        let mut seasons: Vec<u32> = plan.items.iter().filter_map(|i| i.episode.as_ref().map(|e| e.season)).collect();
+        if seasons.is_empty()
+            && plan.reason == DOWNLOADING
+            && let Some(show) = plan.show.as_ref().map(|s| s.id)
+        {
+            seasons = self.download_info.iter().filter(|(k, (_, t))| k.0 == show && t.parent() == Some(plan.dir.as_path())).map(|(k, _)| k.1).collect();
+        }
+        seasons.sort_unstable();
+        seasons.dedup();
+        seasons
+    }
+
+    /// Whether a show's downloads are in the window (a section of its show for each folder they
+    /// go to).
+    fn downloads_shown(&self, show: u64) -> bool {
+        let dirs: HashSet<PathBuf> = self.download_info.iter().filter(|(k, _)| k.0 == show).filter_map(|(_, (_, t))| t.parent().map(Path::to_path_buf)).collect();
+        !dirs.is_empty() && dirs.iter().all(|d| self.plans.iter().any(|p| p.show.as_ref().is_some_and(|s| s.id == show) && (p.dir == *d || target_dir(p) == *d)))
+    }
+
     /// TVmaze and the rules: the window's (when folders are open), else made now (an empty
     /// window, for the "Download a show" dialog).
     fn any_engine(&self) -> Option<Arc<Engine>> {
@@ -4240,6 +4298,7 @@ impl Component for RenameWindow {
             download_paused: HashSet::new(),
             download_info: HashMap::new(),
             failed_closed: HashSet::new(),
+            download_dirs: HashMap::new(),
             downloading_here: HashSet::new(),
             fetch_stop: Arc::default(),
             fetch_total: 0,
@@ -4368,6 +4427,7 @@ impl Component for RenameWindow {
                         }
                         self.unchecked.clear();
                         self.plans = merge_by_target(planned.plans);
+                        self.add_download_sections();
                         self.pending = planned.ambiguous;
                         self.read_headers(context);
                         if std::mem::take(&mut self.fresh) {
@@ -4944,6 +5004,31 @@ impl Component for RenameWindow {
             }
             Msg::AgentFailed(why) => self.error = Some(note_text(&why)),
             Msg::FailedClose(keys) => self.failed_closed.extend(keys),
+            Msg::DownloadsOpen(show) => {
+                // the season folders its episodes go to
+                let mut dirs: Vec<PathBuf> = self.download_info.iter().filter(|(k, _)| k.0 == show).filter_map(|(_, (_, t))| t.parent().map(Path::to_path_buf)).collect();
+                dirs.sort();
+                dirs.dedup();
+                let Some(engine) = self.any_engine() else { return };
+                let report = context.completion();
+                std::thread::spawn(move || {
+                    if let Ok(s) = engine.client.show(show) {
+                        let _ = report.complete(Msg::DownloadsOpened(Arc::new(Mutex::new(Some((s, dirs))))));
+                    }
+                });
+            }
+            Msg::DownloadsOpened(slot) => {
+                let Some((show, dirs)) = take(&slot) else { return };
+                for d in dirs {
+                    self.download_dirs.insert(d.clone(), show.clone());
+                    if !self.paths.contains(&d) {
+                        // (made now when nothing came yet: the folder opens all the same)
+                        let _ = std::fs::create_dir_all(&d);
+                        self.paths.push(d);
+                    }
+                }
+                self.load(context);
+            }
             Msg::AgentState(slot) => {
                 let Some(state) = take(&slot) else { return };
                 let jobs = state.unwrap_or_default();
@@ -6160,7 +6245,7 @@ impl Component for RenameWindow {
                         .children((
                             // ⤓ the missing episodes' release (one season shown)
                             {
-                                let mut seasons: Vec<u32> = plan.items.iter().filter_map(|i| i.episode.as_ref().map(|e| e.season)).collect();
+                                let mut seasons: Vec<u32> = self.plan_seasons(plan);
                                 seasons.sort_unstable();
                                 seasons.dedup();
                                 let chooser = match (seasons.as_slice(), plan.show.as_ref()) {
@@ -6179,7 +6264,7 @@ impl Component for RenameWindow {
                             // its season, when all its episodes are of one (the folder only in the
                             // tooltip: where files go shows in their new names)
                             {
-                                let mut seasons: Vec<u32> = plan.items.iter().filter_map(|i| i.episode.as_ref().map(|e| e.season)).collect();
+                                let mut seasons: Vec<u32> = self.plan_seasons(plan);
                                 seasons.sort_unstable();
                                 seasons.dedup();
                                 let text = match seasons.as_slice() {
@@ -6475,7 +6560,7 @@ impl Component for RenameWindow {
             }
             // the season's missing episodes (looked for by hand): grey rows, with what is taken
             if let Some(show) = plan.show.as_ref().map(|s| s.id) {
-                let mut seasons: Vec<u32> = plan.items.iter().filter_map(|i| i.episode.as_ref().map(|e| e.season)).collect();
+                let mut seasons: Vec<u32> = self.plan_seasons(plan);
                 seasons.sort_unstable();
                 seasons.dedup();
                 for season in seasons {
@@ -6883,13 +6968,30 @@ impl Component for RenameWindow {
                     );
                 }
                 right.push(TextBlock::new().text(far).min_width(36.0).horizontal_alignment(HorizontalAlignment::Right).vertical_alignment(VerticalAlignment::Center).into());
+                // its folders not in the window: an icon to open them there
+                let open_here: View = if self.downloads_shown(show) {
+                    Border::new().grid_column(2).into()
+                } else {
+                    Button::new()
+                        .grid_column(2)
+                        .style(ButtonStyle::Subtle)
+                        .padding(Thickness::new(4.0, 0.0, 4.0, 0.0))
+                        .min_height(0.0)
+                        .height(20.0)
+                        .content(FontIcon::new().glyph("\u{E838}").font_size(12.0))
+                        .opacity(0.7)
+                        .on_click(context.callback(move |()| Msg::DownloadsOpen(show)))
+                        .tip(tr("Ukázat v okně (jeho řady v knihovně)", "Show in the window (its seasons in the library)"))
+                        .into()
+                };
                 let heading = Grid::new()
-                    .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+                    .columns([GridLength::Auto, GridLength::Auto, GridLength::Auto, GridLength::STAR, GridLength::Auto])
                     .column_spacing(10.0)
                     .children((
                         TextBlock::new().text(name).font_weight(FontWeight::SEMI_BOLD).text_trimming(TextTrimming::CharacterEllipsis),
                         TextBlock::new().grid_column(1).text(seasons_text).opacity(0.7).text_trimming(TextTrimming::CharacterEllipsis),
-                        StackPanel::new().grid_column(2).orientation(Orientation::Horizontal).spacing(10.0).children(right),
+                        open_here,
+                        StackPanel::new().grid_column(4).orientation(Orientation::Horizontal).spacing(10.0).children(right),
                     ));
                 let (pause_keys, cancel_keys) = (keys.clone(), keys);
                 // its colour by how it goes: green while something comes, blue paused, white (as a
