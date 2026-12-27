@@ -287,14 +287,6 @@ const SETTINGS_BUTTON: f64 = 120.0;
 const BUTTON_HEIGHT: f64 = 32.0;
 
 /// An icon with a tooltip: in a see-through box (the icon alone does not catch the mouse).
-/// The release a doubt is about.
-fn doubt_release(d: &episodist::release::Doubt) -> String {
-    use episodist::release::Doubt;
-    match d {
-        Doubt::FewSeeders { release, .. } | Doubt::Codec { release, .. } | Doubt::Source { release, .. } | Doubt::Sound { release } => release.clone(),
-    }
-}
-
 /// A doubt in words.
 fn doubt_text(d: &episodist::release::Doubt) -> String {
     use episodist::release::Doubt;
@@ -662,13 +654,23 @@ struct MissingEpisode {
     title: String,
 }
 
+/// How an episode's download goes.
+#[derive(Clone, Debug)]
+enum Downloading {
+    Waiting,
+    Going(episodist::download::Progress),
+    Done,
+    Failed(String),
+}
+
 /// Looking for a season's missing episodes (key: the show's TVmaze id and the season).
 #[derive(Clone, Debug)]
 enum Hunt {
     Searching,
     /// Done: the missing episodes, all releases found, what is chosen of them
-    #[allow(dead_code)] // (found: for choosing another release, next)
-    Done { missing: Vec<MissingEpisode>, found: Vec<episodist::prowlarr::Release>, choice: episodist::release::Choice },
+    /// Done: the missing episodes, all releases found, what is chosen of them; the show's
+    /// name and language (to rank them again)
+    Done { missing: Vec<MissingEpisode>, found: Vec<episodist::prowlarr::Release>, choice: episodist::release::Choice, show: String, language: Option<String> },
     /// Nothing missing
     Complete,
     Failed(String),
@@ -1089,6 +1091,16 @@ enum Msg {
     FindMissing(Vec<usize>),
     /// What was found for a season (show id, season)
     Hunted(Slot<((u64, u32), Hunt)>),
+    /// A missing episode (show, season, episode) checked or not
+    HuntCheck((u64, u32, u32), bool),
+    /// Another release chosen for a missing episode (its title): for the season's others too,
+    /// of the same group, when it has them
+    HuntPick((u64, u32, u32), String),
+    /// Download the missing episodes checked
+    Download,
+    /// How a download goes (its episodes)
+    Downloaded(Slot<(Vec<(u64, u32, u32)>, Downloading)>),
+    DownloadsDone,
     FetchDone,
     CheckFetch(PathBuf, &'static str, bool),
     FetchStop,
@@ -1211,6 +1223,14 @@ struct RenameWindow {
     /// The seasons whose missing episodes are looked for (by show id and season)
     hunts: HashMap<(u64, u32), Hunt>,
     hunt_tasks: Vec<ComponentTask>,
+    /// Missing episodes (show, season, episode) checked to be downloaded
+    hunt_on: HashSet<(u64, u32, u32)>,
+    /// The release chosen by hand for a missing episode (its title)
+    hunt_pick: HashMap<(u64, u32, u32), String>,
+    /// How downloads go (by episode)
+    downloads: HashMap<(u64, u32, u32), Downloading>,
+    download_task: Option<ComponentTask>,
+    download_stop: Arc<std::sync::atomic::AtomicBool>,
     fetch_stop: Arc<std::sync::atomic::AtomicBool>,
     fetch_total: usize,
     /// Also for the episodes that stay as they are (asked for); how many of those lack subtitles
@@ -1946,6 +1966,115 @@ impl RenameWindow {
         })))
     }
 
+    /// The release taken for a missing episode (chosen by hand, else by the preferences), and
+    /// its doubts (none when chosen by hand: the user decided).
+    fn hunt_taken(&self, hunt: &Hunt, k: (u64, u32, u32)) -> Option<(episodist::prowlarr::Release, Vec<episodist::release::Doubt>)> {
+        use episodist::release::Choice;
+        let Hunt::Done { found, choice, language, .. } = hunt else { return None };
+        if let Some(t) = self.hunt_pick.get(&k) {
+            return found.iter().find(|r| &r.title == t).map(|r| (r.clone(), Vec::new()));
+        }
+        let c = match choice {
+            Choice::Picked { pack: Some(c), .. } => c.clone(),
+            Choice::Picked { episodes, .. } => episodes.iter().find(|(n, _)| *n == k.2)?.1.clone(),
+            Choice::Incomplete { .. } => return None,
+        };
+        let doubts = episodist::release::doubts_of(&c, &self.config.torrents.prefs, language.as_deref());
+        Some((c.release, doubts))
+    }
+
+    /// The missing episodes checked to be downloaded, with their releases.
+    fn downloads_wanted(&self) -> Vec<((u64, u32, u32), episodist::prowlarr::Release)> {
+        let mut out: Vec<((u64, u32, u32), episodist::prowlarr::Release)> = self
+            .hunt_on
+            .iter()
+            .filter(|k| !self.downloads.contains_key(k))
+            .filter_map(|&k| Some((k, self.hunt_taken(self.hunts.get(&(k.0, k.1))?, k)?.0)))
+            .collect();
+        out.sort_by_key(|(k, _)| *k);
+        out
+    }
+
+    /// Downloads the missing episodes checked, one release after another, in the background:
+    /// each to its place by the format (the season's folder, in the library when files go there).
+    fn start_downloads(&mut self, context: &ComponentContext<Self>) {
+        if self.download_task.is_some() {
+            return;
+        }
+        let wanted = self.downloads_wanted();
+        if wanted.is_empty() {
+            return;
+        }
+        // (release, its episodes and where they go)
+        let mut jobs: Vec<(episodist::prowlarr::Release, String, Vec<(u64, u32, u32)>, Vec<episodist::download::Wanted>, Vec<String>)> = Vec::new();
+        for (k, release) in wanted {
+            let (show_id, season, episode) = k;
+            let Some(plan) = self.plans.iter().find(|p| p.show.as_ref().is_some_and(|s| s.id == show_id) && p.items.iter().any(|i| i.episode.as_ref().is_some_and(|e| e.season == season))) else { continue };
+            let Some(show) = plan.show.clone() else { continue };
+            let title = match self.hunts.get(&(show_id, season)) {
+                Some(Hunt::Done { missing, .. }) => missing.iter().find(|m| m.episode == episode).map(|m| m.title.clone()).unwrap_or_default(),
+                _ => String::new(),
+            };
+            let part = episodist::naming::release_part(&release.title, "").to_string();
+            let t = if episodist::naming::is_placeholder(&title) { "" } else { title.as_str() };
+            let vars = episodist::naming::Vars { show: &show.name, year: show.year(), season, episodes: &[episode], title: t, airdate: None, release: &part };
+            let Ok(stem) = episodist::naming::render(&self.template, &vars, self.config.naming.windows_compatible) else { continue };
+            let target = episodist::download::Wanted { season, episode, stem: target_dir(plan).join(stem) };
+            // the sound's languages a video may have (checked by its header); "any": none
+            let original = show.language.as_deref().and_then(episodist::sync::language_code).map(str::to_string);
+            let sounds = &self.config.torrents.prefs.sounds;
+            let sound: Vec<String> = if sounds.iter().any(|x| x.eq_ignore_ascii_case("any")) {
+                Vec::new()
+            } else {
+                sounds
+                    .iter()
+                    .filter_map(|x| if x.eq_ignore_ascii_case("original") { original.clone() } else { episodist::sync::language_code(x).map(str::to_string) })
+                    .chain(original.clone())
+                    .collect()
+            };
+            match jobs.iter_mut().find(|j| j.0.title == release.title) {
+                Some(j) => {
+                    j.2.push(k);
+                    j.3.push(target);
+                }
+                None => jobs.push((release, show.name.clone(), vec![k], vec![target], sound)),
+            }
+        }
+        for j in &jobs {
+            for k in &j.2 {
+                self.downloads.insert(*k, Downloading::Waiting);
+            }
+        }
+        let languages = self.subtitle_languages();
+        self.download_stop = Arc::default();
+        let stop = self.download_stop.clone();
+        let report = context.completion();
+        self.download_task = Some(context.spawn_background(move |_| {
+            let tell = |keys: &[(u64, u32, u32)], d: Downloading| {
+                let _ = report.clone().complete(Msg::Downloaded(Arc::new(Mutex::new(Some((keys.to_vec(), d))))));
+            };
+            for (release, show, keys, targets, sound) in jobs {
+                let Some(source) = episodist::download::Source::of(&release) else {
+                    tell(&keys, Downloading::Failed(tr("vydání nemá odkaz", "the release has no link").into()));
+                    continue;
+                };
+                let last = std::cell::Cell::new(std::time::Instant::now() - std::time::Duration::from_secs(5));
+                let got = episodist::download::download(&source, &release.title, &show, &targets, &languages, &sound, &|g| {
+                    // now and then (each message redraws the window)
+                    if last.get().elapsed() >= std::time::Duration::from_millis(900) {
+                        last.set(std::time::Instant::now());
+                        tell(&keys, Downloading::Going(g.clone()));
+                    }
+                }, &stop);
+                match got {
+                    Ok(_) => tell(&keys, Downloading::Done),
+                    Err(e) => tell(&keys, Downloading::Failed(format!("{e:#}"))),
+                }
+            }
+            Msg::DownloadsDone
+        }));
+    }
+
     /// The episodes (by season) these sections have of their show.
     fn present_episodes(&self, show: u64) -> HashMap<u32, Vec<u32>> {
         let mut out: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -2015,7 +2144,7 @@ impl RenameWindow {
                 match p.find_episode(&w) {
                     Ok(found) => {
                         let choice = episodist::release::choose(&found, &show.name, show.language.as_deref(), season, &numbers, &prefs, None);
-                        tell(season, Hunt::Done { missing, found, choice });
+                        tell(season, Hunt::Done { missing, found, choice, show: show.name.clone(), language: show.language.clone() });
                     }
                     Err(e) => tell(season, Hunt::Failed(format!("{e:#}"))),
                 }
@@ -3083,6 +3212,11 @@ impl Component for RenameWindow {
             fetch_task: None,
             hunts: HashMap::new(),
             hunt_tasks: Vec::new(),
+            hunt_on: HashSet::new(),
+            hunt_pick: HashMap::new(),
+            downloads: HashMap::new(),
+            download_task: None,
+            download_stop: Arc::default(),
             fetch_stop: Arc::default(),
             fetch_total: 0,
             fetch_all: false,
@@ -3654,8 +3788,72 @@ impl Component for RenameWindow {
             }
             Msg::FindMissing(sections) => self.find_missing(&sections, context),
             Msg::Hunted(slot) => {
-                if let Some((key, hunt)) = take(&slot) {
-                    self.hunts.insert(key, hunt);
+                if let Some(((show, season), hunt)) = take(&slot) {
+                    // sure ones checked by themselves; the others when the user says so
+                    if let Hunt::Done { missing, .. } = &hunt {
+                        for m in missing {
+                            let k = (show, season, m.episode);
+                            self.hunt_pick.remove(&k);
+                            if self.hunt_taken(&hunt, k).is_some_and(|(_, doubts)| doubts.is_empty()) {
+                                self.hunt_on.insert(k);
+                            } else {
+                                self.hunt_on.remove(&k);
+                            }
+                        }
+                    }
+                    self.hunts.insert((show, season), hunt);
+                }
+            }
+            Msg::HuntCheck(k, on) => {
+                if on {
+                    self.hunt_on.insert(k);
+                } else {
+                    self.hunt_on.remove(&k);
+                }
+            }
+            Msg::HuntPick(k, title) => {
+                let (show, season, _) = k;
+                if let Some(Hunt::Done { missing, found, show: name, language, .. }) = self.hunts.get(&(show, season)).cloned() {
+                    let numbers: Vec<u32> = missing.iter().map(|m| m.episode).collect();
+                    let ranked = episodist::release::ranked(&found, &name, language.as_deref(), season, &numbers, &self.config.torrents.prefs);
+                    let group = ranked.iter().find(|c| c.release.title == title).and_then(|c| c.info.group.clone());
+                    self.hunt_pick.insert(k, title.clone());
+                    self.hunt_on.insert(k);
+                    // the season's others: the same group's, when it has them (one group)
+                    if let Some(g) = group {
+                        for m in &missing {
+                            let o = (show, season, m.episode);
+                            if o == k || self.downloads.contains_key(&o) {
+                                continue;
+                            }
+                            if let Some(c) = ranked.iter().find(|c| c.info.episodes.contains(&m.episode) && c.info.group.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(&g))) {
+                                self.hunt_pick.insert(o, c.release.title.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            Msg::Download => self.start_downloads(context),
+            Msg::Downloaded(slot) => {
+                if let Some((keys, state)) = take(&slot) {
+                    for k in keys {
+                        self.downloads.insert(k, state.clone());
+                    }
+                }
+            }
+            Msg::DownloadsDone => {
+                self.download_task = None;
+                // the episodes are there now: read the folders again
+                let done: Vec<(u64, u32, u32)> = self.downloads.iter().filter(|(_, d)| matches!(d, Downloading::Done)).map(|(k, _)| *k).collect();
+                for k in &done {
+                    self.hunt_on.remove(k);
+                    self.downloads.remove(k);
+                    if let Some(Hunt::Done { missing, .. }) = self.hunts.get_mut(&(k.0, k.1)) {
+                        missing.retain(|m| m.episode != k.2);
+                    }
+                }
+                if !done.is_empty() {
+                    self.load(context);
                 }
             }
             Msg::Fetched(slot) => {
@@ -4922,66 +5120,83 @@ impl Component for RenameWindow {
                         Hunt::Searching => note_row(tr("Hledám chybějící díly…", "Looking for missing episodes…").into(), true, false, &mut cells, &mut row),
                         Hunt::Complete => note_row(tr("Žádný odvysílaný díl nechybí.", "No aired episode is missing.").into(), false, false, &mut cells, &mut row),
                         Hunt::Failed(why) => note_row(note_text(why), false, true, &mut cells, &mut row),
-                        Hunt::Done { missing, choice, .. } => {
-                            use episodist::release::Choice;
-                            // what is taken for each missing episode (a season pack: for all)
-                            let taken = |e: u32| -> Option<String> {
-                                match choice {
-                                    Choice::Picked { pack: Some(c), .. } => Some(c.release.title.clone()),
-                                    Choice::Picked { episodes, .. } => episodes.iter().find(|(n, _)| *n == e).map(|(_, c)| c.release.title.clone()),
-                                    Choice::Incomplete { .. } => None,
-                                }
-                            };
-                            let doubts = match choice {
-                                Choice::Picked { doubts, .. } => doubts.clone(),
-                                Choice::Incomplete { .. } => Vec::new(),
-                            };
+                        Hunt::Done { missing, found, show: show_name, language, .. } => {
+                            let numbers: Vec<u32> = missing.iter().map(|m| m.episode).collect();
+                            // the releases to choose from, best first (with what speaks against each)
+                            let ranked = episodist::release::ranked(found, show_name, language.as_deref(), season, &numbers, &self.config.torrents.prefs);
                             for m in missing {
+                                let k = (show, season, m.episode);
                                 row += 1;
                                 cells.push(line(row));
-                                let release = taken(m.episode);
-                                // on the left ⤓ what is downloaded (the release), on the right its
-                                // name and place by the format (as found subtitles)
-                                let left = release.clone().unwrap_or_else(|| format!("{:02} - {}", m.episode, m.title));
-                                let t = TextBlock::new().text(left.clone()).opacity(if release.is_some() { 1.0 } else { 0.6 }).text_trimming(TextTrimming::CharacterEllipsis).vertical_alignment(VerticalAlignment::Center);
-                                let colour: Brush = if release.is_some() { Color::rgb(0x2E, 0x9E, 0x44).into() } else { ThemeBrush::AccentText.into() };
+                                let taken = self.hunt_taken(hunt, k);
+                                let state = self.downloads.get(&k);
+                                // ☐ to be downloaded (not while it is)
+                                if taken.is_some() && state.is_none() {
+                                    cells.push(check(self.hunt_on.contains(&k), row, indent, Box::new(move |v| Msg::HuntCheck(k, v))));
+                                }
+                                // on the left ⤓ the release (a list to choose another of the season's)
+                                let of_episode: Vec<&episodist::release::Candidate> = ranked.iter().filter(|c| c.info.is_season_pack() || c.info.episodes.contains(&m.episode)).collect();
+                                let left: View = match &taken {
+                                    Some((r, _)) if state.is_none() && of_episode.len() > 1 => {
+                                        let labels: Vec<String> = of_episode
+                                            .iter()
+                                            .map(|c| {
+                                                let notes: Vec<String> = episodist::release::doubts_of(c, &self.config.torrents.prefs, language.as_deref()).iter().map(doubt_text).collect();
+                                                if notes.is_empty() { c.release.title.clone() } else { format!("{}  ({})", c.release.title, notes.join(", ")) }
+                                            })
+                                            .collect();
+                                        let titles: Vec<String> = of_episode.iter().map(|c| c.release.title.clone()).collect();
+                                        let at = titles.iter().position(|t| t == &r.title);
+                                        ComboBox::new()
+                                            .items_source(labels)
+                                            .selected_index(at)
+                                            .horizontal_alignment(HorizontalAlignment::Stretch)
+                                            .on_selection_changed(context.callback(move |i: Option<usize>| match i.and_then(|i| titles.get(i)) {
+                                                Some(t) => Msg::HuntPick(k, t.clone()),
+                                                None => Msg::Nothing,
+                                            }))
+                                            .into()
+                                    }
+                                    Some((r, _)) => TextBlock::new().text(r.title.clone()).text_trimming(TextTrimming::CharacterEllipsis).vertical_alignment(VerticalAlignment::Center).into(),
+                                    None => TextBlock::new().text(format!("{:02} - {}", m.episode, m.title)).opacity(0.6).text_trimming(TextTrimming::CharacterEllipsis).vertical_alignment(VerticalAlignment::Center).into(),
+                                };
+                                let colour: Brush = if taken.is_some() { Color::rgb(0x2E, 0x9E, 0x44).into() } else { ThemeBrush::AccentText.into() };
                                 cells.push(
                                     Grid::new()
                                         .columns([GridLength::Pixel(20.0), GridLength::STAR])
                                         .vertical_alignment(VerticalAlignment::Center)
-                                        .children((glyph_text("\u{E896}", 13.0, colour).vertical_alignment(VerticalAlignment::Center), t.grid_column(1)))
+                                        .children((glyph_text("\u{E896}", 13.0, colour).vertical_alignment(VerticalAlignment::Center), Border::new().grid_column(1).content(left)))
                                         .grid_row(row)
                                         .grid_column(2)
                                         .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
-                                        .tip(format!("{} {:02} – {}\n{left}", tr("Chybí díl", "Missing episode"), m.episode, m.title))
+                                        .tip(format!("{} {:02} – {}", tr("Chybí díl", "Missing episode"), m.episode, m.title))
                                         .into(),
                                 );
+                                // the icon: how sure, or how the download goes
+                                let icon = match (state, &taken) {
+                                    (Some(Downloading::Waiting), _) => Some(ring(tr("Čeká na stažení", "Waiting to download"))),
+                                    (Some(Downloading::Going(g)), _) if g.metadata => Some(ring(tr("Zjišťuji obsah torrentu…", "Getting the torrent's description…"))),
+                                    (Some(Downloading::Going(g)), _) => Some(ring(&format!("{:.0} %  ·  {:.1} MB/s  ·  {} {}", g.done as f64 * 100.0 / g.total.max(1) as f64, g.rate as f64 / 1e6, g.peers, tr("peerů", "peers")))),
+                                    (Some(Downloading::Done), _) => mark(vec![(Level::Fine, tr("Staženo", "Downloaded").into())], false),
+                                    (Some(Downloading::Failed(why)), _) => mark(vec![(Level::Warning, note_text(why))], false),
+                                    (None, Some((_, d))) if d.is_empty() => mark(vec![(Level::Fine, tr("Vybráno podle tvých přání: stáhne se bez ptaní.", "Chosen by your preferences: downloaded without asking.").into())], false),
+                                    (None, Some((_, d))) => mark(vec![(Level::Warning, format!("{}\n{}", tr("Není jisté, vyber vydání:", "Not sure, choose the release:"), d.iter().map(doubt_text).collect::<Vec<_>>().join("\n")))], false),
+                                    (None, None) => mark(vec![(Level::Warning, tr("Žádné vydání nesplňuje pravidla (kvalita, zvuk).", "No release meets the rules (quality, sound).").into())], false),
+                                };
+                                cells.push(details(row, &[], None, None, icon));
+                                // on the right: its name and place by the format (with how far it is)
                                 let stem = plan.show.as_ref().and_then(|s| {
-                                    let part = episodist::naming::release_part(release.as_deref().unwrap_or(""), "").to_string();
+                                    let part = episodist::naming::release_part(taken.as_ref().map_or("", |(r, _)| r.title.as_str()), "").to_string();
                                     let title = if episodist::naming::is_placeholder(&m.title) { "" } else { m.title.as_str() };
                                     let vars = episodist::naming::Vars { show: &s.name, year: s.year(), season, episodes: &[m.episode], title, airdate: None, release: &part };
                                     episodist::naming::render(&self.template, &vars, self.config.naming.windows_compatible).ok()
                                 });
-                                let (_, icon) = match release.clone() {
-                                    Some(title) => {
-                                        let mine: Vec<String> = doubts.iter().filter(|d| doubt_release(d) == title).map(doubt_text).collect();
-                                        let icon = if mine.is_empty() {
-                                            mark(vec![(Level::Fine, tr("Vybráno podle tvých přání: stáhne se bez ptaní.", "Chosen by your preferences: downloaded without asking.").into())], false)
-                                        } else {
-                                            mark(vec![(Level::Warning, format!("{}\n{}", tr("Není jisté, vyber vydání:", "Not sure, choose the release:"), mine.join("\n")))], false)
-                                        };
-                                        (title, icon)
+                                match (stem, state) {
+                                    (Some(stem), Some(Downloading::Going(g))) if !g.metadata => {
+                                        cells.push(same(format!("{stem}.mkv  —  {:.0} %", g.done as f64 * 100.0 / g.total.max(1) as f64), row));
                                     }
-                                    None => (
-                                        tr("nenalezeno v povolené kvalitě", "not found in an allowed quality").to_string(),
-                                        mark(vec![(Level::Warning, tr("Žádné vydání nesplňuje pravidla (kvalita, zvuk).", "No release meets the rules (quality, sound).").into())], false),
-                                    ),
-                                };
-                                cells.push(details(row, &[], None, None, icon));
-                                let dir = target_dir(plan);
-                                match stem {
-                                    Some(stem) => cells.push(target(&plan.dir.join("x"), &dir.join(format!("{stem}.mkv")), row)),
-                                    None => cells.push(same(String::new(), row)),
+                                    (Some(stem), _) => cells.push(target(&plan.dir.join("x"), &target_dir(plan).join(format!("{stem}.mkv")), row)),
+                                    (None, _) => cells.push(same(String::new(), row)),
                                 }
                             }
                         }
@@ -5368,12 +5583,29 @@ impl Component for RenameWindow {
         } else {
             "Ctrl+S".to_string()
         };
+        let downloads = self.downloads_wanted().len();
+        let downloading = self.download_task.is_some();
+        // the missing episodes checked (there only when some were looked for)
+        let download_button: View = if self.hunts.is_empty() {
+            Border::new().grid_column(3).into()
+        } else {
+            Button::new()
+                .grid_column(3)
+                .min_width(120.0)
+                .style(if rename == 0 && subtitles == 0 && downloads > 0 { ButtonStyle::Accent } else { ButtonStyle::Default })
+                .content(if downloading { tr("Stahuje se…", "Downloading…").to_string() } else { count(tr("Stáhnout", "Download"), downloads) })
+                .height(BUTTON_HEIGHT)
+                .is_enabled(!self.loading && !downloading && downloads > 0)
+                .on_click(context.callback(|()| Msg::Download))
+                .into()
+        };
         let footer = Grid::new()
             .grid_row(4)
-            .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
+            .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto, GridLength::Auto])
             .column_spacing(8.0)
             .children((
                 left,
+                download_button,
                 // as in Windows' dialogs the main one first; the one with something to do is blue
                 Button::new()
                     .grid_column(1)

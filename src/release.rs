@@ -334,7 +334,7 @@ pub enum Doubt {
 }
 
 /// What doubts a release taken leaves (see `Doubt`).
-fn doubts_of(c: &Candidate, prefs: &Prefs, original: Option<&str>) -> Vec<Doubt> {
+pub fn doubts_of(c: &Candidate, prefs: &Prefs, original: Option<&str>) -> Vec<Doubt> {
     let title = || c.release.title.clone();
     let mut out = Vec::new();
     let seeders = c.release.seeders.unwrap_or(-1);
