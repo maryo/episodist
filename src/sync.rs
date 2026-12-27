@@ -674,10 +674,18 @@ impl Reference {
         format!("{}: {} lines, first {}, checksum {sum}", self.label, self.spans.len(), first.join(" "))
     }
 
-    /// Another subtitle file to compare with (one known to fit the video).
+    /// Another subtitle file to compare with (one known to fit the video): text ones, or
+    /// VobSub (pictures: their times from the .idx, their ends from the .sub).
     pub fn from_subtitles(path: &Path) -> Result<Reference> {
-        let subs = Subtitles::read(path)?;
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if let Some(idx) = vobsub_index(path) {
+            let spans = vobsub_spans(&idx)?;
+            if spans.is_empty() {
+                bail!("no subtitle lines found");
+            }
+            return Ok(Reference { spans, label: name });
+        }
+        let subs = Subtitles::read(path)?;
         Ok(Reference { spans: subs.spans(), label: name })
     }
 }
@@ -859,17 +867,163 @@ pub fn set_reference(sub: &Path, video: &Path, on: bool) {
     });
 }
 
+/// The VobSub index of `path`: itself (.idx), or the .idx beside a VobSub .sub (pictures, not
+/// the text kind of .sub).
+fn vobsub_index(path: &Path) -> Option<std::path::PathBuf> {
+    let ext = path.extension()?.to_string_lossy().to_lowercase();
+    match ext.as_str() {
+        "idx" => Some(path.to_path_buf()),
+        "sub" => {
+            let mut head = [0u8; 4];
+            let binary = std::fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head)).is_ok() && head == [0, 0, 1, 0xBA];
+            let idx = path.with_extension("idx");
+            let idx = if idx.is_file() { idx } else { path.with_extension("IDX") };
+            (binary && idx.is_file()).then_some(idx)
+        }
+        _ => None,
+    }
+}
+
+/// The times of a VobSub's lines (its first track): where they start, from the .idx
+/// ("timestamp: 00:01:02:345, filepos: 0000a000"); where they end, from each picture's own
+/// "stop" in the .sub (else up to 4 s, not past the next one).
+fn vobsub_spans(idx: &Path) -> Result<Vec<TimeSpan>> {
+    let text = String::from_utf8_lossy(&std::fs::read(idx).with_context(|| format!("cannot read {}", idx.display()))?).into_owned();
+    let sub = ["sub", "SUB"].iter().map(|e| idx.with_extension(e)).find(|p| p.is_file());
+    let data = sub.and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
+    let mut starts: Vec<(i64, usize)> = Vec::new();
+    let (mut tracks, mut delay) = (0, 0i64);
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with("id:") {
+            tracks += 1;
+            delay = 0;
+        } else if tracks <= 1 {
+            if let Some(d) = line.strip_prefix("delay:") {
+                let d = d.trim();
+                let (neg, d) = d.strip_prefix('-').map_or((false, d), |x| (true, x));
+                if let Some(ms) = idx_time(d) {
+                    delay += if neg { -ms } else { ms };
+                }
+            } else if let Some(rest) = line.strip_prefix("timestamp:") {
+                let mut parts = rest.split(',');
+                let t = parts.next().and_then(|t| idx_time(t.trim()));
+                let pos = parts.next().and_then(|p| p.trim().strip_prefix("filepos:")).and_then(|p| usize::from_str_radix(p.trim(), 16).ok());
+                if let (Some(t), Some(pos)) = (t, pos) {
+                    starts.push((t + delay, pos));
+                }
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(starts.len());
+    for (n, &(start, pos)) in starts.iter().enumerate() {
+        let next = starts.get(n + 1).map(|x| x.0);
+        let shown = spu_duration(&data, pos).filter(|d| *d > 0 && *d < 20_000).unwrap_or(4000);
+        let end = next.map_or(start + shown, |nx| (start + shown).min(nx.max(start + 1)));
+        out.push(span(start, end));
+    }
+    Ok(out)
+}
+
+/// "00:01:02:345" (the .idx's times) → ms
+fn idx_time(t: &str) -> Option<i64> {
+    let p: Vec<i64> = t.split(':').map(|x| x.trim().parse().ok()).collect::<Option<_>>()?;
+    match p.as_slice() {
+        [h, m, s, ms] => Some(((h * 60 + m) * 60 + s) * 1000 + ms),
+        _ => None,
+    }
+}
+
+/// How long the picture at `pos` of a VobSub .sub is shown (ms): its packets' payload put
+/// together, then its control sequences' "stop display" date (in 1024/90000 s).
+fn spu_duration(data: &[u8], pos: usize) -> Option<i64> {
+    let mut spu: Vec<u8> = Vec::new();
+    let mut want: Option<usize> = None;
+    let mut at = pos;
+    while at + 14 <= data.len() && want.is_none_or(|w| spu.len() < w) {
+        // the pack header (MPEG-2: 14 bytes and stuffing)
+        if data[at..at + 4] != [0, 0, 1, 0xBA] {
+            return None;
+        }
+        let stuffing = (data[at + 13] & 7) as usize;
+        at += 14 + stuffing;
+        if at + 9 > data.len() || data[at..at + 3] != [0, 0, 1] {
+            return None;
+        }
+        let id = data[at + 3];
+        let len = u16::from_be_bytes([data[at + 4], data[at + 5]]) as usize;
+        let body = at + 6;
+        let end = (body + len).min(data.len());
+        if id == 0xBD {
+            let header = data[body + 2] as usize;
+            let payload = body + 3 + header + 1; // (+1: the substream's id)
+            if payload <= end {
+                spu.extend_from_slice(&data[payload..end]);
+            }
+            if want.is_none() && spu.len() >= 2 {
+                want = Some(u16::from_be_bytes([spu[0], spu[1]]) as usize);
+            }
+        }
+        at = end;
+        // the next pack may be another picture's: stop when this one is whole
+    }
+    let size = want?;
+    if spu.len() < size || size < 4 {
+        return None;
+    }
+    let spu = &spu[..size];
+    let mut ctrl = u16::from_be_bytes([spu[2], spu[3]]) as usize;
+    for _ in 0..32 {
+        if ctrl + 4 > spu.len() {
+            return None;
+        }
+        let date = u16::from_be_bytes([spu[ctrl], spu[ctrl + 1]]) as i64;
+        let next = u16::from_be_bytes([spu[ctrl + 2], spu[ctrl + 3]]) as usize;
+        let mut i = ctrl + 4;
+        while i < spu.len() {
+            let cmd = spu[i];
+            i += 1;
+            match cmd {
+                0x02 => return Some(date * 1024 / 90),
+                0x00 | 0x01 => {}
+                0x03 | 0x04 => i += 2,
+                0x05 => i += 6,
+                0x06 => i += 4,
+                0x07 => return None,
+                _ => break,
+            }
+        }
+        if next == ctrl {
+            return None;
+        }
+        ctrl = next;
+    }
+    None
+}
+
+/// The video's folder and the folders in it ("Subs\"): where its subtitles are looked for.
+fn subtitle_places(video: &Path) -> Vec<std::path::PathBuf> {
+    let Some(dir) = video.parent() else { return Vec::new() };
+    let mut out: Vec<std::path::PathBuf> = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(std::fs::read_dir(&p).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file()));
+        } else if p.is_file() {
+            out.push(p);
+        }
+    }
+    out
+}
+
 /// Subtitles next to the video marked as a reference for it (its name's beginning is the
 /// video's), the first one found.
 pub fn reference_beside(video: &Path) -> Option<Reference> {
     let stem = video.file_stem()?.to_string_lossy().to_lowercase();
-    let dir = video.parent()?;
-    let mut list: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p != video && p.is_file() && p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().starts_with(&stem)))
-        .filter(|p| p.extension().is_some_and(|e| matches!(e.to_string_lossy().to_lowercase().as_str(), "srt" | "ass" | "ssa" | "sub" | "vtt")))
+    let mut list: Vec<std::path::PathBuf> = subtitle_places(video)
+        .into_iter()
+        .filter(|p| p != video && p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().starts_with(&stem)))
+        .filter(|p| p.extension().is_some_and(|e| matches!(e.to_string_lossy().to_lowercase().as_str(), "srt" | "ass" | "ssa" | "sub" | "vtt" | "idx")))
         .collect();
     list.sort();
     list.into_iter().find(|p| is_reference(p, video)).and_then(|p| Reference::from_subtitles(&p).ok())
@@ -878,9 +1032,8 @@ pub fn reference_beside(video: &Path) -> Option<Reference> {
 /// The subtitle file next to `video` ending so (its name the video's, then ".en.srt").
 pub fn source_file(video: &Path, ending: &str) -> Option<std::path::PathBuf> {
     let stem = video.file_stem()?.to_string_lossy().into_owned();
-    let dir = video.parent()?;
     let want = format!("{stem}{ending}").to_lowercase();
-    std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase() == want))
+    subtitle_places(video).into_iter().find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase() == want))
 }
 
 /// What to compare `video`'s subtitles with: subtitles marked as its source (by hand, or made
@@ -1330,5 +1483,28 @@ mod decode_tests {
         assert_eq!(super::decode(&cp), "Příliš žluťoučký");
         assert_eq!(super::decode("Příliš".as_bytes()), "Příliš");
         assert_eq!(super::decode(&[0xEF, 0xBB, 0xBF, b'a']), "a");
+    }
+}
+
+#[cfg(test)]
+mod vobsub_tests {
+    use super::*;
+
+    #[test]
+    fn idx_times() {
+        assert_eq!(idx_time("00:01:02:345"), Some(62_345));
+        assert_eq!(idx_time("01:00:00:000"), Some(3_600_000));
+        assert_eq!(idx_time("1:2"), None);
+    }
+
+    /// A real VobSub (EPISODIST_VOBSUB=…\x.idx): its lines' times.
+    #[test]
+    #[ignore]
+    fn real_vobsub() {
+        let p = std::path::PathBuf::from(std::env::var("EPISODIST_VOBSUB").unwrap());
+        let r = Reference::from_subtitles(&p).unwrap();
+        println!("{}", r.summary());
+        let shown: Vec<i64> = r.spans.iter().map(|s| s.end().as_i64() - s.start().as_i64()).collect();
+        println!("lines {}, 4 s fallbacks {}, first durations {:?}", shown.len(), shown.iter().filter(|d| **d == 4000).count(), &shown[..10.min(shown.len())]);
     }
 }
