@@ -1507,7 +1507,10 @@ pub fn align(subs: &Subtitles, reference: &Reference, tolerance: i64) -> Sync {
     let moved: Vec<TimeSpan> = times.iter().map(|&(a, b)| span(a, b)).collect();
     let after = overlap(&reference.spans, &moved);
     let worst = deltas.iter().copied().max().unwrap_or(0);
-    let fit = if worst <= tolerance {
+    // moving them gains nothing over how they lie, and they lie well: they fit as they are (a
+    // line or two "off" by a little more than the tolerance is the matching's noise)
+    let as_good = before >= 0.5 && after <= before + 0.002;
+    let fit = if worst <= tolerance || as_good {
         Fit::Fine
     } else if after < 0.5 || after < before {
         Fit::Unsure
@@ -1728,5 +1731,23 @@ mod video_fps_tests {
     fn real_video_fps() {
         let p = std::path::PathBuf::from(std::env::var("EPISODIST_VIDEO").unwrap());
         println!("fps {:?}", super::video_fps(&p));
+    }
+}
+
+#[cfg(test)]
+mod compare_tests {
+    use super::*;
+
+    /// Subtitles (EPISODIST_SUBS=a.srt;b.srt) against a reference (EPISODIST_REF=…\x.idx): how
+    /// each fits.
+    #[test]
+    #[ignore]
+    fn real_compare() {
+        let r = Reference::from_subtitles(std::path::Path::new(&std::env::var("EPISODIST_REF").unwrap())).unwrap();
+        for p in std::env::var("EPISODIST_SUBS").unwrap().split(';') {
+            let subs = Subtitles::read(std::path::Path::new(p)).unwrap();
+            let s = align(&subs, &r, 150);
+            println!("{p}: {:?} shift {} overlap {:.3} → {:.3}, lines {}", s.fit, s.shift, s.before, s.after, subs.cues.len());
+        }
     }
 }
