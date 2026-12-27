@@ -291,8 +291,10 @@ const BUTTON_HEIGHT: f64 = 32.0;
 fn chooser(text: &str, menu: Menu) -> View {
     Button::new()
         .style(ButtonStyle::Subtle)
-        .padding(Thickness::new(4.0, 0.0, 4.0, 0.0))
-        // its text where a plain one would be (only the hover's background reaches out)
+        // its text exactly where a plain one would be (as on the rows of found subtitles): the
+        // margin takes back the padding and the button's 1 px border; only the hover's
+        // background reaches out
+        .padding(Thickness::new(3.0, 0.0, 4.0, 0.0))
         .margin(Thickness::new(-4.0, 0.0, 0.0, 0.0))
         .min_height(0.0)
         .height(24.0)
