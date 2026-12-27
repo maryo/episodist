@@ -44,6 +44,26 @@ enum SubLangArg {
 }
 
 #[derive(Subcommand)]
+enum TorrentsAction {
+    /// Which Prowlarr is used (found on this computer, or set in config.json)
+    Prowlarr,
+    /// Look for an episode (or a whole season) of a show, by its name and IDs (from TVmaze)
+    Search {
+        /// The show's name
+        #[arg(required = true)]
+        show: Vec<String>,
+        #[arg(short, long)]
+        season: u32,
+        /// Left out: the whole season
+        #[arg(short, long)]
+        episode: Option<u32>,
+        /// Search Prowlarr with this text instead (no TVmaze, no IDs)
+        #[arg(long)]
+        text: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum TitulkyAction {
     /// Keep the login to a VIP account (asks for it; kept in the Credential Manager)
     Login,
@@ -122,6 +142,11 @@ enum Command {
         dry_run: bool,
         #[arg(long, value_enum, default_value = "cs")]
         language: SubLangArg,
+    },
+    /// Torrents: searching through Prowlarr
+    Torrents {
+        #[command(subcommand)]
+        action: TorrentsAction,
     },
     /// The titulky.com login
     Titulky {
@@ -387,6 +412,47 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Sync { paths, tolerance, yes, video, reference } => sync(&paths, tolerance, yes, video.as_deref(), reference.as_deref()),
         Command::Install => install::install().map(|()| ExitCode::SUCCESS),
         Command::Uninstall => install::uninstall().map(|()| ExitCode::SUCCESS),
+        Command::Torrents { action } => {
+            use episodist::prowlarr;
+            let p = prowlarr::find(config.torrents.prowlarr_url.as_deref(), config.torrents.prowlarr_key.as_deref())
+                .ok_or_else(|| anyhow::anyhow!("no Prowlarr found on this computer, nor set in config.json (torrents.prowlarr_url, prowlarr_key)"))?;
+            match action {
+                TorrentsAction::Prowlarr => {
+                    p.check()?;
+                    println!("{} ({})", p.url, if p.found { "found on this computer" } else { "set in config.json" });
+                }
+                TorrentsAction::Search { show, season, episode, text } => {
+                    let name = show.join(" ");
+                    let found = if text {
+                        let q = match episode {
+                            Some(e) => format!("{name} S{season:02}E{e:02}"),
+                            None => format!("{name} S{season:02}"),
+                        };
+                        p.search(&q, "search")?
+                    } else {
+                        // the show on TVmaze: its exact name and IDs
+                        let client = episodist::tvmaze::new_client(false);
+                        let shows = client.search(&name)?;
+                        let s = shows
+                            .iter()
+                            .find(|s| episodist::naming::norm(&s.name) == episodist::naming::norm(&name))
+                            .or(shows.first())
+                            .ok_or_else(|| anyhow::anyhow!("TVmaze does not know {name}"))?;
+                        println!("{} (TVmaze {}, IMDb {}, TVDB {})", s.label(), s.id, s.externals.imdb.as_deref().unwrap_or("-"), s.externals.thetvdb.map_or("-".into(), |t| t.to_string()));
+                        let w = prowlarr::Wanted { show: &s.name, imdb: s.externals.imdb.as_deref(), tvdb: s.externals.thetvdb, tvmaze: Some(s.id), season, episode };
+                        println!("query: {}", prowlarr::query(&w));
+                        p.find_episode(&w)?
+                    };
+                    for r in &found {
+                        println!("{:>5} seeds  {:>9.1} MB  {}  [{}]", r.seeders.unwrap_or(-1), r.size as f64 / 1e6, r.title, r.indexer);
+                    }
+                    if found.is_empty() {
+                        println!("nothing found");
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Titulky { action: TitulkyAction::Login } => {
             print!("titulky.com user: ");
             std::io::stdout().flush()?;

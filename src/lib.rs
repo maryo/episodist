@@ -15,3 +15,4 @@ pub mod secrets;
 pub mod subtitles;
 pub mod origins;
 pub mod opensubtitles;
+pub mod prowlarr;

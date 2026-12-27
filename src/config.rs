@@ -22,6 +22,7 @@ pub struct Config {
     pub library: Library,
     pub timing: Timing,
     pub subtitles: SubtitleDownload,
+    pub torrents: Torrents,
     /// Shows chosen by hand when the name was ambiguous, keyed by the normalized show name.
     pub shows: BTreeMap<String, ShowRef>,
     pub advanced: Advanced,
@@ -37,6 +38,7 @@ impl Default for Config {
             library: Library::default(),
             timing: Timing::default(),
             subtitles: SubtitleDownload::default(),
+            torrents: Torrents::default(),
             shows: BTreeMap::new(),
             advanced: Advanced::default(),
         }
@@ -112,6 +114,16 @@ pub enum Inside {
     TextOnly,
     /// are not enough: subtitles are downloaded next to the video all the same
     Never,
+}
+
+/// Searching for torrents (through Prowlarr).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Torrents {
+    /// Prowlarr's address ("http://nas:9696"); None: the one on this computer, found by itself
+    pub prowlarr_url: Option<String>,
+    /// Its API key (with the address; one on this computer is found with its key)
+    pub prowlarr_key: Option<String>,
 }
 
 /// Subtitle timing.

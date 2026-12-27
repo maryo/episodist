@@ -46,6 +46,9 @@ pub struct Externals {
     /// "tt1234567"
     #[serde(default)]
     pub imdb: Option<String>,
+    /// TheTVDB's id
+    #[serde(default)]
+    pub thetvdb: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
