@@ -15,6 +15,16 @@ pub const VIDEO_EXT: &[&str] = &[
 ];
 pub const SUBTITLE_EXT: &[&str] = &["srt", "ass", "ssa", "sub", "idx", "vtt", "sup", "smi"];
 
+/// The nearest folder above `dir` (three up at most) with videos in it, when `dir` has none:
+/// subtitles in "Subs\\" or "Subs\\English\\" go next to them.
+fn videos_above(dir: &Path) -> Option<PathBuf> {
+    let has_videos = |d: &Path| list_dir(d).is_ok_and(|l| l.iter().any(|p| media_kind(p) == Some(MediaKind::Video)));
+    if has_videos(dir) {
+        return None;
+    }
+    dir.ancestors().skip(1).take(3).find(|d| has_videos(d)).map(Path::to_path_buf)
+}
+
 /// Subtitles made of pictures: VobSub (.idx, and its .sub: told from the text kind by its
 /// first bytes) and Blu-ray's PGS (.sup).
 pub fn is_picture_subtitle(path: &Path) -> bool {
@@ -658,9 +668,12 @@ fn plan_file(src: &Path, kind: MediaKind, ctx: &FileCtx, opts: &Options, taken: 
     // Its folder in the library (when there is one): moved there, or only marked
     let target = opts.library.as_ref().and_then(|l| library_dir(l, ctx.show, season, opts.rules, opts.windows_compatible));
     let misplaced = target.as_ref().is_some_and(|t| key(t) != key(dir));
+    // subtitles in a folder of their own beside videos ("Season 3\\Subs\\"): next to them,
+    // where players look
+    let beside = (kind == MediaKind::Subtitle).then(|| videos_above(dir)).flatten();
     let to_dir: &Path = match (&target, &opts.library) {
         (Some(t), Some(l)) if l.move_files => t,
-        _ => dir,
+        _ => beside.as_deref().unwrap_or(dir),
     };
 
     // Windows: a whole path of at most 259 characters (room kept for subtitles' tags and a

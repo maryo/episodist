@@ -1100,6 +1100,9 @@ enum Msg {
     CheckSubtitle(usize, usize, usize, bool),
     /// Subtitles in other languages moved with their videos (Settings)
     MoveOthers(bool),
+    /// The box to add a subtitle language: in it (its list open) or left; its text
+    LangFocus(bool),
+    LangText(String),
     /// The timing source chosen: subtitles (next to their videos) no longer the source, those
     /// that are now
     TimingSource(Vec<(PathBuf, PathBuf)>, Vec<(PathBuf, PathBuf)>),
@@ -1256,6 +1259,9 @@ struct RenameWindow {
     unchecked: Vec<PathBuf>,
     /// Subtitles in other languages checked by hand (else left unchecked, see Settings)
     others_on: HashSet<PathBuf>,
+    /// The box to add a subtitle language (Settings): focused, its text
+    lang_focus: bool,
+    lang_text: String,
     /// Files given by name that are no video or subtitles: listed, not renamed
     ignored: Vec<episodist::plan::Ignored>,
     /// Next load asks TVmaze again instead of the answers kept from earlier runs
@@ -1544,7 +1550,10 @@ impl RenameWindow {
     /// library ("Nocturne\\Season 1\\"), or the whole folder outside it.
     fn new_label(&self, from: &Path, to: &Path) -> (String, String) {
         let name = file_name(to);
-        if from.parent() == to.parent() {
+        // the same folder, or one above (subtitles from "Subs\\" going next to their video,
+        // shown under it): the name alone (the whole path in the tooltip)
+        let into_library = |t: &Path| self.config.library.root.as_deref().is_some_and(|r| t.starts_with(r));
+        if from.parent() == to.parent() || to.parent().is_some_and(|t| !into_library(t) && from.parent().is_some_and(|f| f.starts_with(t))) {
             return (String::new(), name);
         }
         let dir = to.parent().unwrap_or(Path::new(""));
@@ -2028,6 +2037,16 @@ impl RenameWindow {
                     // all of them: their marks go, and what was found of their timing too
                     marked.push((c.from.clone(), i.src.clone()));
                 }
+                // subtitles of the same episode in rows of their own (from a subfolder): their
+                // endings by the video's name too
+                let episode = i.episode.as_ref().map(|e| (e.season, e.episodes.clone()));
+                for s in plan.items.iter().filter(|s| !is_video(&s.src) && episode.is_some() && s.episode.as_ref().map(|e| (e.season, e.episodes.clone())) == episode) {
+                    if let Some(e) = subtitle_suffix(&s.src, &i.src)
+                        && !endings.iter().any(|x| x.eq_ignore_ascii_case(&e))
+                    {
+                        endings.push(e);
+                    }
+                }
             }
         }
         // the one in use (also when no file has it here now)
@@ -2449,6 +2468,8 @@ impl RenameWindow {
             || self.header_tracks.get(&item.src).is_some_and(|t| t.iter().any(|t| t.text && !t.forced))
             // a source read before, left behind when the video was moved
             || episodist::sync::has_kept_source(&item.src)
+            // the files chosen as the source, also in a subfolder
+            || self.source_of(plan, item).is_some_and(|e| episodist::sync::source_file(&item.src, &e).is_some())
     }
 
     /// The subtitle's timing is to be fixed (found off, or not sure: shown as a row to check).
@@ -3254,21 +3275,44 @@ impl RenameWindow {
                                         .into()
                                 })
                                 .collect();
-                            // by name (Č, Ř, Š… where they belong, near C, R, S)
-                            let mut others: Vec<&'static str> = SUBTITLE_LANGUAGES.iter().map(|(c, _, _)| *c).filter(|c| !chosen.iter().any(|l| l == c)).collect();
+                            // one more to add: typed and picked from those matching (by name or code)
+                            let typed = self.lang_text.trim().to_lowercase();
                             let plain = |t: String| t.to_lowercase().replace(['č'], "c~").replace(['ř'], "r~").replace(['š'], "s~").replace(['ž'], "z~").replace("ch", "h~");
+                            let mut others: Vec<&'static str> = SUBTITLE_LANGUAGES
+                                .iter()
+                                .map(|(c, _, _)| *c)
+                                .filter(|c| !chosen.iter().any(|l| l == c))
+                                .filter(|c| typed.is_empty() || name(c).to_lowercase().contains(&typed) || *c == typed)
+                                .collect();
                             others.sort_by_key(|c| plain(name(c)));
-                            let labels: Vec<String> = others.iter().map(|c| name(c)).collect();
+                            let suggestions: Vec<String> = if self.lang_focus { others.iter().map(|c| name(c)).collect() } else { Vec::new() };
                             parts.push(
-                                ComboBox::new()
-                                    .placeholder_text(tr("Přidat…", "Add…"))
-                                    .min_width(130.0)
-                                    .items_source(labels)
-                                    .selected_index(None)
-                                    .on_selection_changed(context.callback(move |i: Option<usize>| match i.and_then(|i| others.get(i)) {
-                                        Some(c) => Msg::SubtitleLanguage(c, true),
-                                        None => Msg::Nothing,
-                                    }))
+                                Border::new()
+                                    .width(160.0)
+                                    .on_got_focus(context.callback(|f: FocusEventInfo| if f.state == ElementFocusState::Programmatic { Msg::Nothing } else { Msg::LangFocus(true) }))
+                                    .on_lost_focus(context.callback(|_| Msg::LangFocus(false)))
+                                    .content(Grid::new().children((
+                                        AutoSuggestBox::new()
+                                            .placeholder_text(tr("Přidat…", "Add…"))
+                                            .text(self.lang_text.clone())
+                                            .items_source(suggestions)
+                                            .on_text_changed(context.callback(|t: std::rc::Rc<str>| Msg::LangText(t.to_string())))
+                                            .on_suggestion_chosen(context.callback(move |t: std::rc::Rc<str>| {
+                                                match SUBTITLE_LANGUAGES.iter().find(|(_, cs, en)| *tr(cs, en) == *t) {
+                                                    Some((c, _, _)) => Msg::SubtitleLanguage(c, true),
+                                                    None => Msg::Nothing,
+                                                }
+                                            })),
+                                        PathIcon::new()
+                                            .data("M0,0.9 L0.9,0 L5,4.1 L9.1,0 L10,0.9 L5,5.9 Z")
+                                            .width(10.0)
+                                            .height(6.0)
+                                            .horizontal_alignment(HorizontalAlignment::Right)
+                                            .vertical_alignment(VerticalAlignment::Center)
+                                            .margin(Thickness::new(0.0, 0.0, 12.0, 0.0))
+                                            .opacity(if self.lang_focus && !self.lang_text.is_empty() { 0.0 } else { 1.0 })
+                                            .is_hit_test_visible(false),
+                                    )))
                                     .into(),
                             );
                             StackPanel::new()
@@ -3476,6 +3520,8 @@ impl Component for RenameWindow {
             paths: input.paths.clone(),
             unchecked: Vec::new(),
             others_on: HashSet::new(),
+            lang_focus: false,
+            lang_text: String::new(),
             ignored: Vec::new(),
             refresh: false,
             look_again: false,
@@ -3591,12 +3637,20 @@ impl Component for RenameWindow {
                         // all (Settings, or checked by hand); those whose language cannot be told go
                         if !self.config.subtitles.move_others {
                             let wanted = self.subtitle_languages();
-                            for c in planned.plans.iter_mut().flat_map(|p| &mut p.items).flat_map(|i| &mut i.companions) {
-                                if c.from != c.to
-                                    && !self.others_on.contains(&c.from)
-                                    && episodist::subtitles::subtitle_language(&c.from).is_some_and(|l| !wanted.contains(&l))
+                            let other = |p: &Path| episodist::subtitles::subtitle_language(p).is_some_and(|l| !wanted.contains(&l));
+                            for item in planned.plans.iter_mut().flat_map(|p| &mut p.items) {
+                                // subtitles of their own (from a folder of them, "Subs\\")
+                                if episodist::plan::media_kind(&item.src) == Some(episodist::plan::MediaKind::Subtitle)
+                                    && !self.others_on.contains(&item.src)
+                                    && matches!(&item.action, Action::Rename(dst) if *dst != item.src)
+                                    && other(&item.src)
                                 {
-                                    c.checked = false;
+                                    item.checked = false;
+                                }
+                                for c in &mut item.companions {
+                                    if c.from != c.to && !self.others_on.contains(&c.from) && other(&c.from) {
+                                        c.checked = false;
+                                    }
                                 }
                             }
                         }
@@ -3811,6 +3865,14 @@ impl Component for RenameWindow {
                 let Some(plan) = self.plans.get_mut(g) else { return };
                 let Some(item) = plan.items.get_mut(i) else { return };
                 item.checked = on;
+                // (subtitles of their own checked by hand stay so through a new plan)
+                if !is_video(&item.src) {
+                    if on {
+                        self.others_on.insert(item.src.clone());
+                    } else {
+                        self.others_on.remove(&item.src);
+                    }
+                }
                 // A video takes its subtitles along: the ones named like it and the ones of the same episode.
                 if is_video(&item.src) {
                     for c in &mut item.companions {
@@ -4224,6 +4286,7 @@ impl Component for RenameWindow {
                     list.push(code.to_string());
                 }
                 // in the order chosen (the first comes first)
+                self.lang_text.clear();
                 self.config.subtitles.languages = list;
                 let _ = self.config.save(&self.config_path);
                 self.start_fetch(context);
@@ -4288,6 +4351,8 @@ impl Component for RenameWindow {
                 }
             }
             Msg::Inside(None) => {}
+            Msg::LangFocus(on) => self.lang_focus = on,
+            Msg::LangText(t) => self.lang_text = t,
             Msg::MoveOthers(on) => {
                 self.config.subtitles.move_others = on;
                 let _ = self.config.save(&self.config_path);

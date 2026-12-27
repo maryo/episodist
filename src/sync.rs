@@ -1010,17 +1010,24 @@ fn spu_duration(data: &[u8], pos: usize) -> Option<i64> {
     None
 }
 
-/// The video's folder and the folders in it ("Subs\"): where its subtitles are looked for.
+/// The files in the video's folder and the folders in it ("Subs\\", "Subs\\English\\", three
+/// deep): where its subtitles are looked for.
 fn subtitle_places(video: &Path) -> Vec<std::path::PathBuf> {
-    let Some(dir) = video.parent() else { return Vec::new() };
-    let mut out: Vec<std::path::PathBuf> = Vec::new();
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            out.extend(std::fs::read_dir(&p).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file()));
-        } else if p.is_file() {
-            out.push(p);
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if depth < 3 {
+                    walk(&p, depth + 1, out);
+                }
+            } else if p.is_file() {
+                out.push(p);
+            }
         }
+    }
+    let mut out = Vec::new();
+    if let Some(dir) = video.parent() {
+        walk(dir, 0, &mut out);
     }
     out
 }
