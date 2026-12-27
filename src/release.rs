@@ -33,6 +33,59 @@ pub struct Info {
     pub cam: bool,
     /// Dubbed (an original sound track is preferred)
     pub dubbed: bool,
+    /// The languages its name says its sound is in ("german", "czech"; none said: none)
+    pub languages: Vec<&'static str>,
+    /// Several sound tracks (MULTi, DUAL, German.DL): the original among them
+    pub multi: bool,
+}
+
+/// Sound languages as release names say them: (word, language). Only words that are not
+/// ordinary ones ("it", "de" left out).
+const LANGUAGE_WORDS: &[(&str, &str)] = &[
+    ("english", "english"), ("eng", "english"),
+    ("german", "german"), ("deutsch", "german"), ("ger", "german"),
+    ("french", "french"), ("truefrench", "french"), ("vff", "french"), ("vf2", "french"), ("vfq", "french"),
+    ("italian", "italian"), ("ita", "italian"),
+    ("spanish", "spanish"), ("castellano", "spanish"), ("latino", "spanish"), ("esp", "spanish"),
+    ("czech", "czech"), ("cz", "czech"), ("cze", "czech"), ("czdub", "czech"), ("dabing", "czech"),
+    ("slovak", "slovak"), ("svk", "slovak"),
+    ("polish", "polish"), ("pldub", "polish"), ("lektor", "polish"),
+    ("russian", "russian"), ("rus", "russian"),
+    ("hungarian", "hungarian"), ("hun", "hungarian"),
+    ("portuguese", "portuguese"), ("dublado", "portuguese"),
+    ("dutch", "dutch"), ("flemish", "dutch"),
+    ("turkish", "turkish"), ("japanese", "japanese"), ("korean", "korean"), ("hindi", "hindi"),
+    ("swedish", "swedish"), ("danish", "danish"), ("norwegian", "norwegian"), ("finnish", "finnish"),
+];
+
+impl Info {
+    /// Whether its sound is as wanted (`original`: the show's language).
+    pub fn sound_ok(&self, sound: &Sound, original: Option<&str>) -> bool {
+        match sound {
+            Sound::Any => true,
+            Sound::Original => self.has_original(original),
+            Sound::Language(l) => {
+                let l = l.to_lowercase();
+                // said in its name, or the original one (a release names no language then)
+                self.languages.iter().any(|x| *x == l) || (original.is_some_and(|o| o.eq_ignore_ascii_case(&l)) && self.has_original(original))
+            }
+        }
+    }
+
+    /// Whether its sound has the show's original language (`original`: TVmaze's, "English").
+    /// Several tracks, or no language said (a scene release in its original one), or the
+    /// original one said: yes; only other languages, or dubbed alone: no.
+    pub fn has_original(&self, original: Option<&str>) -> bool {
+        if self.multi {
+            return true;
+        }
+        let original = original.map(str::to_lowercase);
+        if self.languages.is_empty() {
+            // "DUBBED" without saying into which: not the original
+            return !self.dubbed;
+        }
+        original.is_some_and(|o| self.languages.iter().any(|l| *l == o))
+    }
 }
 
 impl Info {
@@ -95,7 +148,16 @@ pub fn read(name: &str) -> Info {
     static GROUP: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"-([A-Za-z0-9]+)\s*(?:\[[^\]]*\]|\([^)]*\))?\s*(?:\.(?:mkv|mp4|avi))?\s*$").unwrap());
     let group = GROUP.captures(name.trim()).map(|c| c[1].to_string()).filter(|g| !g.chars().all(|c| c.is_ascii_digit()));
     let cam = ["cam", "camrip", "hdcam", "ts", "hdts", "telesync", "tc", "telecine"].iter().any(|x| has(x));
-    let dubbed = has("dub") || has("dubbed") || has("dabing") || has("czdub");
+    let dubbed = has("dub") || has("dubbed") || has("dabing") || has("czdub") || has("dublado") || has("pldub");
+    let mut languages: Vec<&'static str> = Vec::new();
+    for (word, lang) in LANGUAGE_WORDS {
+        if has(word) && !languages.contains(lang) {
+            languages.push(lang);
+        }
+    }
+    // "German.DL", "DL.1080p": dual language (not WEB-DL, read above)
+    let dual_language = w.windows(2).any(|p| p[1] == "dl" && p[0] != "web" && LANGUAGE_WORDS.iter().any(|(word, _)| *word == p[0]));
+    let multi = has("multi") || has("dual") || has("dualaudio") || dual_language || languages.len() > 1;
 
     let rules = crate::parse::default_rules();
     let stem = name.trim_end_matches(".torrent");
@@ -110,7 +172,7 @@ pub fn read(name: &str) -> Info {
     } else {
         (None, None, Vec::new())
     };
-    Info { quality, source, codec, group, show, season, episodes, cam, dubbed }
+    Info { quality, source, codec, group, show, season, episodes, cam, dubbed, languages, multi }
 }
 
 static SEASON_WORDS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)^(?P<show>.*?)\b(?:season|série|serie|řada|staffel|saison)\s*(?P<s>\d{1,2})\b").unwrap());
@@ -129,6 +191,21 @@ pub struct Prefs {
     pub sources: Vec<String>,
     /// Codecs, best first
     pub codecs: Vec<String>,
+    /// Which sound a release must have
+    pub sound: Sound,
+}
+
+/// Which sound a release must have (never taken without it, whatever its quality).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Sound {
+    /// The show's original language (more tracks are fine)
+    #[default]
+    Original,
+    /// This language ("czech": dubbed ones wanted), or the original when it is this one
+    Language(String),
+    /// Any
+    Any,
 }
 
 impl Default for Prefs {
@@ -139,6 +216,7 @@ impl Default for Prefs {
             avoided_groups: Vec::new(),
             sources: vec!["WEB-DL".into(), "WEB".into(), "WEBRip".into(), "BluRay".into(), "HDTV".into()],
             codecs: vec!["H.264".into(), "H.265".into()],
+            sound: Sound::Original,
         }
     }
 }
@@ -164,7 +242,9 @@ pub struct Candidate {
 /// The releases that are this show's season (one of `wanted`, or the whole season), in an
 /// allowed quality, not avoided: the rest left out (another show, another season, a cinema
 /// recording, no seeders, too small to be real).
-pub fn candidates(found: &[Release], show: &str, season: u32, wanted: &[u32], prefs: &Prefs) -> Vec<Candidate> {
+/// `original`: the show's original language (TVmaze's, "English"): a release without it is
+/// never taken (more than its quality).
+pub fn candidates(found: &[Release], show: &str, original: Option<&str>, season: u32, wanted: &[u32], prefs: &Prefs) -> Vec<Candidate> {
     let show_n = norm(show);
     let mut seen = BTreeSet::new();
     found
@@ -185,6 +265,7 @@ pub fn candidates(found: &[Release], show: &str, season: u32, wanted: &[u32], pr
             let count = if info.is_season_pack() { wanted.len().max(1) as i64 } else { info.episodes.len().max(1) as i64 };
             let real_size = r.size <= 0 || r.size / 1_000_000 >= least_mb(quality) * count;
             (same_show
+                && info.sound_ok(&prefs.sound, original)
                 && info.season == Some(season)
                 && episodes_ok
                 && !info.cam
@@ -226,8 +307,8 @@ pub enum Choice {
 
 /// Which releases to take for `wanted` (episodes of one season), by the rules above. `library`:
 /// the group of episodes of this season already there (kept the same).
-pub fn choose(found: &[Release], show: &str, season: u32, wanted: &[u32], prefs: &Prefs, library: Option<&str>) -> Choice {
-    let all = candidates(found, show, season, wanted, prefs);
+pub fn choose(found: &[Release], show: &str, original: Option<&str>, season: u32, wanted: &[u32], prefs: &Prefs, library: Option<&str>) -> Choice {
+    let all = candidates(found, show, original, season, wanted, prefs);
     let mut have = Vec::new();
     for quality in &prefs.qualities {
         let here: Vec<&Candidate> = all.iter().filter(|c| c.info.quality == Some(quality.as_str())).collect();
@@ -307,6 +388,30 @@ mod tests {
     }
 
     #[test]
+    fn original_sound() {
+        let en = Some("English");
+        assert!(read("Show.S01E01.1080p.WEB-DL.H264-NTb").has_original(en));
+        assert!(!read("Show.S01E01.GERMAN.1080p.WEB.H264-ABC").has_original(en));
+        assert!(read("Show.S01E01.German.DL.1080p.WEB.H264-ABC").has_original(en));
+        assert!(read("Show.S01E01.MULTi.1080p.WEB.H264-ABC").has_original(en));
+        assert!(!read("Show.S01E01.1080p.CZ.dabing.H264").has_original(en));
+        assert!(read("Show.S01E01.1080p.CZ.ENG.H264").has_original(en));
+        assert!(!read("Show.S01E01.DUBBED.1080p.WEB.H264-ABC").has_original(en));
+        // a Czech show: Czech is the original
+        assert!(read("Serial.S01E01.1080p.CZ.H264").has_original(Some("Czech")));
+        // never taken, whatever its quality
+        let prefs = Prefs::default();
+        let found = vec![rel("Show.S01E01.GERMAN.1080p.WEB.H264-ABC", 1500, 99)];
+        assert!(matches!(choose(&found, "Show", en, 1, &[1], &prefs, None), Choice::Incomplete { .. }));
+        // set to any sound, or to German: taken
+        let any = Prefs { sound: Sound::Any, ..Prefs::default() };
+        assert!(matches!(choose(&found, "Show", en, 1, &[1], &any, None), Choice::Picked { .. }));
+        let german = Prefs { sound: Sound::Language("german".into()), ..Prefs::default() };
+        assert!(matches!(choose(&found, "Show", en, 1, &[1], &german, None), Choice::Picked { .. }));
+        assert!(!read("Show.S01E01.1080p.WEB.H264-NTb").sound_ok(&Sound::Language("german".into()), en));
+    }
+
+    #[test]
     fn one_quality_one_group() {
         let prefs = Prefs { qualities: vec!["1080p".into()], ..Prefs::default() };
         let found = vec![
@@ -316,7 +421,7 @@ mod tests {
             rel("Show.S01E01.720p.WEB.H264-XYZ", 700, 99),
             rel("Other.Show.S01E01.1080p.WEB-DL.H264-NTb", 1500, 99),
         ];
-        match choose(&found, "Show", 1, &[1, 2], &prefs, None) {
+        match choose(&found, "Show", Some("English"), 1, &[1, 2], &prefs, None) {
             Choice::Picked { quality, pack, episodes } => {
                 assert_eq!(quality, "1080p");
                 assert!(pack.is_none());
@@ -332,7 +437,7 @@ mod tests {
     fn never_another_quality_by_itself() {
         let prefs = Prefs { qualities: vec!["1080p".into()], ..Prefs::default() };
         let found = vec![rel("Show.S01E01.1080p.WEB-DL.H264-NTb", 1500, 10), rel("Show.S01E02.720p.WEB.H264-NTb", 700, 10)];
-        match choose(&found, "Show", 1, &[1, 2], &prefs, None) {
+        match choose(&found, "Show", Some("English"), 1, &[1, 2], &prefs, None) {
             Choice::Incomplete { have } => assert_eq!(have, vec![("1080p".to_string(), vec![1])]),
             other => panic!("{other:?}"),
         }
@@ -343,13 +448,13 @@ mod tests {
         let prefs = Prefs { qualities: vec!["2160p".into(), "1080p".into()], ..Prefs::default() };
         let found = vec![rel("Show.S01.1080p.WEB-DL.H264-NTb", 12000, 20), rel("Show.S01E01.2160p.WEB.H265-FLUX", 5000, 9)];
         // 2160p lacks episode 2: the 1080p season pack
-        match choose(&found, "Show", 1, &[1, 2], &prefs, None) {
+        match choose(&found, "Show", Some("English"), 1, &[1, 2], &prefs, None) {
             Choice::Picked { quality, pack: Some(p), .. } => assert_eq!((quality.as_str(), p.info.group.as_deref()), ("1080p", Some("NTb"))),
             other => panic!("{other:?}"),
         }
         let prefs = Prefs { qualities: vec!["1080p".into()], ..Prefs::default() };
         let singles = vec![rel("Show.S01E04.1080p.WEB-DL.H264-NTb", 1500, 50), rel("Show.S01E04.1080p.WEB-DL.H264-FLUX", 1500, 5)];
-        match choose(&singles, "Show", 1, &[4], &prefs, Some("FLUX")) {
+        match choose(&singles, "Show", Some("English"), 1, &[4], &prefs, Some("FLUX")) {
             Choice::Picked { episodes, .. } => assert_eq!(episodes[0].1.info.group.as_deref(), Some("FLUX")),
             other => panic!("{other:?}"),
         }

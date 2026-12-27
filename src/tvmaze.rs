@@ -36,6 +36,9 @@ pub struct Show {
     /// "Drama", "Thriller"…
     #[serde(default)]
     pub genres: Vec<String>,
+    /// The language it was made in ("English"): its original sound
+    #[serde(default)]
+    pub language: Option<String>,
     /// Its ids elsewhere (IMDb: subtitles sites look shows up by it)
     #[serde(default)]
     pub externals: Externals,

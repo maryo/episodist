@@ -447,7 +447,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                             Some(e) => vec![e],
                             None => client.episodes(s.id)?.iter().filter(|e| e.season == season).filter_map(|e| e.number).collect(),
                         };
-                        match episodist::release::choose(&found, &s.name, season, &wanted, &config.torrents.prefs, None) {
+                        match episodist::release::choose(&found, &s.name, s.language.as_deref(), season, &wanted, &config.torrents.prefs, None) {
                             episodist::release::Choice::Picked { quality, pack, episodes } => {
                                 println!("take ({quality}):");
                                 if let Some(c) = pack {
