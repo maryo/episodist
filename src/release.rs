@@ -66,12 +66,16 @@ impl Info {
         match sound {
             Sound::Any => true,
             Sound::Original => self.has_original(original),
-            Sound::Language(l) => {
-                let l = l.to_lowercase();
-                // said in its name, or the original one (a release names no language then)
-                self.languages.iter().any(|x| *x == l) || (original.is_some_and(|o| o.eq_ignore_ascii_case(&l)) && self.has_original(original))
-            }
+            // the language preferred, or the original (offered when no release has it)
+            Sound::Prefer(l) => self.has_language(l, original) || self.has_original(original),
         }
+    }
+
+    /// Whether its sound has the language `l` ("czech"): said in its name, or the original one
+    /// when it is that (a release names no language then).
+    pub fn has_language(&self, l: &str, original: Option<&str>) -> bool {
+        let l = l.to_lowercase();
+        self.languages.iter().any(|x| *x == l) || (original.is_some_and(|o| o.eq_ignore_ascii_case(&l)) && self.has_original(original))
     }
 
     /// Whether its sound has the show's original language (`original`: TVmaze's, "English").
@@ -199,6 +203,8 @@ pub struct Prefs {
     /// Seeders a release needs to count as available: available ones before the others,
     /// whatever else (a preferred codec without seeders loses to another that comes)
     pub min_seeders: i64,
+    /// Seeders a release needs to be downloaded without asking (with every preference met)
+    pub sure_seeders: i64,
 }
 
 /// Which sound a release must have (never taken without it, whatever its quality).
@@ -208,8 +214,10 @@ pub enum Sound {
     /// The show's original language (more tracks are fine)
     #[default]
     Original,
-    /// This language ("czech": dubbed ones wanted), or the original when it is this one
-    Language(String),
+    /// Preferably this language ("czech": dubbed ones): releases with it win; when none has it,
+    /// the original ones are offered to choose from (never taken by themselves)
+    #[serde(alias = "language")]
+    Prefer(String),
     /// Any
     Any,
 }
@@ -227,6 +235,7 @@ impl Default for Prefs {
             codecs: vec!["H.265".into(), "H.264".into(), "AV1".into()],
             sound: Sound::Original,
             min_seeders: 3,
+            sure_seeders: 10,
         }
     }
 }
@@ -323,15 +332,65 @@ fn codec_rank(codecs: &[String], info: &Info) -> i64 {
         .map_or(-(codecs.len() as i64) - 1, |p| -(p as i64))
 }
 
+/// Why a choice is not sure enough to download without asking.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Doubt {
+    /// Fewer seeders than `sure_seeders` (unknown: -1)
+    FewSeeders { release: String, seeders: i64 },
+    /// Not the first codec wanted
+    Codec { release: String, codec: String },
+    /// Not one of the two best sources
+    Source { release: String, source: String },
+    /// Not in the language preferred (none had it)
+    Sound { release: String },
+}
+
+/// What doubts a release taken leaves (see `Doubt`).
+fn doubts_of(c: &Candidate, prefs: &Prefs, original: Option<&str>) -> Vec<Doubt> {
+    let title = || c.release.title.clone();
+    let mut out = Vec::new();
+    let seeders = c.release.seeders.unwrap_or(-1);
+    if seeders < prefs.sure_seeders {
+        out.push(Doubt::FewSeeders { release: title(), seeders });
+    }
+    if !prefs.codecs.is_empty() && codec_rank(&prefs.codecs, &c.info) != 0 {
+        out.push(Doubt::Codec { release: title(), codec: c.info.codec.unwrap_or("?").to_string() + if c.info.ten_bit { " 10bit" } else { "" } });
+    }
+    let source_rank = c.info.source.and_then(|s| prefs.sources.iter().position(|x| x.eq_ignore_ascii_case(s)));
+    if !prefs.sources.is_empty() && source_rank.is_none_or(|p| p > 1) {
+        out.push(Doubt::Source { release: title(), source: c.info.source.unwrap_or("?").to_string() });
+    }
+    if let Sound::Prefer(l) = &prefs.sound
+        && !c.info.has_language(l, original)
+    {
+        out.push(Doubt::Sound { release: title() });
+    }
+    out
+}
+
 /// What is taken for a season.
 #[derive(Clone, Debug)]
 #[allow(clippy::large_enum_variant)] // one per season: its size does not matter
 pub enum Choice {
-    /// In this quality: a season pack, or one release per episode (episode, release)
-    Picked { quality: String, pack: Option<Candidate>, episodes: Vec<(u32, Candidate)> },
+    /// In this quality: a season pack, or one release per episode (episode, release). `doubts`:
+    /// why it is not sure (empty: every preference met, downloaded without asking; else the
+    /// user chooses, from `ranked`)
+    Picked { quality: String, pack: Option<Candidate>, episodes: Vec<(u32, Candidate)>, doubts: Vec<Doubt> },
     /// No allowed quality has every episode: per quality, the episodes it has (best first).
     /// The user decides (take those, or look at other releases).
     Incomplete { have: Vec<(String, Vec<u32>)> },
+}
+
+/// The candidates best first (for the user to choose from).
+pub fn ranked(found: &[Release], show: &str, original: Option<&str>, season: u32, wanted: &[u32], prefs: &Prefs) -> Vec<Candidate> {
+    let mut all = candidates(found, show, original, season, wanted, prefs);
+    let quality = |c: &Candidate| prefs.qualities.iter().position(|q| Some(q.as_str()) == c.info.quality).unwrap_or(usize::MAX);
+    let preferred = |c: &Candidate| match &prefs.sound {
+        Sound::Prefer(l) => c.info.has_language(l, original),
+        _ => true,
+    };
+    all.sort_by_key(|c| (quality(c), std::cmp::Reverse((preferred(c), score(c, prefs, None)))));
+    all
 }
 
 /// Which releases to take for `wanted` (episodes of one season), by the rules above. `library`:
@@ -340,11 +399,18 @@ pub fn choose(found: &[Release], show: &str, original: Option<&str>, season: u32
     let all = candidates(found, show, original, season, wanted, prefs);
     let mut have = Vec::new();
     for quality in &prefs.qualities {
-        let here: Vec<&Candidate> = all.iter().filter(|c| c.info.quality == Some(quality.as_str())).collect();
+        let mut here: Vec<&Candidate> = all.iter().filter(|c| c.info.quality == Some(quality.as_str())).collect();
+        // a language preferred: the releases with it, when there are any (else the original)
+        if let Sound::Prefer(l) = &prefs.sound
+            && here.iter().any(|c| c.info.has_language(l, original))
+        {
+            here.retain(|c| c.info.has_language(l, original));
+        }
         // a season pack: one release, one group, all episodes
         let best_pack = here.iter().filter(|c| c.info.is_season_pack()).max_by_key(|c| score(c, prefs, library)).copied();
         if let Some(pack) = best_pack {
-            return Choice::Picked { quality: quality.clone(), pack: Some(pack.clone()), episodes: Vec::new() };
+            let doubts = doubts_of(pack, prefs, original);
+            return Choice::Picked { quality: quality.clone(), pack: Some(pack.clone()), episodes: Vec::new(), doubts };
         }
         let covered: Vec<u32> = wanted.iter().copied().filter(|e| here.iter().any(|c| c.info.episodes.contains(e))).collect();
         if covered.len() < wanted.len() {
@@ -386,7 +452,8 @@ pub fn choose(found: &[Release], show: &str, original: Option<&str>, season: u32
                 episodes.push((e, (*b).clone()));
             }
         }
-        return Choice::Picked { quality: quality.clone(), pack: None, episodes };
+        let doubts = episodes.iter().flat_map(|(_, c)| doubts_of(c, prefs, original)).collect();
+        return Choice::Picked { quality: quality.clone(), pack: None, episodes, doubts };
     }
     have.sort_by_key(|(_, eps)| std::cmp::Reverse(eps.len()));
     Choice::Incomplete { have }
@@ -445,9 +512,20 @@ mod tests {
         // set to any sound, or to German: taken
         let any = Prefs { sound: Sound::Any, ..Prefs::default() };
         assert!(matches!(choose(&found, "Show", en, 1, &[1], &any, None), Choice::Picked { .. }));
-        let german = Prefs { sound: Sound::Language("german".into()), ..Prefs::default() };
+        let german = Prefs { sound: Sound::Prefer("german".into()), ..Prefs::default() };
         assert!(matches!(choose(&found, "Show", en, 1, &[1], &german, None), Choice::Picked { .. }));
-        assert!(!read("Show.S01E01.1080p.WEB.H264-NTb").sound_ok(&Sound::Language("german".into()), en));
+        // preferring a dub: an original one is taken when no dub is there, with a doubt
+        let only_original = vec![rel("Show.S01E01.1080p.WEB-DL.H265-NTb", 1500, 99)];
+        match choose(&only_original, "Show", en, 1, &[1], &german, None) {
+            Choice::Picked { doubts, .. } => assert!(doubts.iter().any(|d| matches!(d, Doubt::Sound { .. }))),
+            other => panic!("{other:?}"),
+        }
+        // and the dub wins when there is one
+        let both = vec![rel("Show.S01E01.1080p.WEB-DL.H265-NTb", 1500, 99), rel("Show.S01E01.GERMAN.1080p.WEB.H265-DUB", 1500, 5)];
+        match choose(&both, "Show", en, 1, &[1], &german, None) {
+            Choice::Picked { episodes, .. } => assert_eq!(episodes[0].1.info.group.as_deref(), Some("DUB")),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -461,7 +539,7 @@ mod tests {
             rel("Other.Show.S01E01.1080p.WEB-DL.H264-NTb", 1500, 99),
         ];
         match choose(&found, "Show", Some("English"), 1, &[1, 2], &prefs, None) {
-            Choice::Picked { quality, pack, episodes } => {
+            Choice::Picked { quality, pack, episodes, .. } => {
                 assert_eq!(quality, "1080p");
                 assert!(pack.is_none());
                 let groups: Vec<_> = episodes.iter().map(|(e, c)| (*e, c.info.group.clone().unwrap())).collect();
@@ -516,6 +594,19 @@ mod tests {
             Choice::Picked { episodes, .. } => assert_eq!(episodes[0].1.info.group.as_deref(), Some("C")),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn sure_or_not() {
+        let prefs = Prefs::default();
+        let sure = vec![rel("Show.S01E02.1080p.WEB-DL.H265-A", 1500, 40)];
+        assert!(matches!(choose(&sure, "Show", Some("English"), 1, &[2], &prefs, None), Choice::Picked { doubts, .. } if doubts.is_empty()));
+        let few = vec![rel("Show.S01E02.1080p.WEB-DL.H265-A", 1500, 4)];
+        assert!(matches!(choose(&few, "Show", Some("English"), 1, &[2], &prefs, None), Choice::Picked { doubts, .. } if matches!(doubts[0], Doubt::FewSeeders { seeders: 4, .. })));
+        let codec = vec![rel("Show.S01E02.1080p.WEB-DL.H264-A", 1500, 40)];
+        assert!(matches!(choose(&codec, "Show", Some("English"), 1, &[2], &prefs, None), Choice::Picked { doubts, .. } if matches!(doubts[0], Doubt::Codec { .. })));
+        let hdtv = vec![rel("Show.S01E02.1080p.HDTV.H265-A", 1500, 40)];
+        assert!(matches!(choose(&hdtv, "Show", Some("English"), 1, &[2], &prefs, None), Choice::Picked { doubts, .. } if matches!(doubts[0], Doubt::Source { .. })));
     }
 
     #[test]

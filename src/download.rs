@@ -52,6 +52,33 @@ pub struct Progress {
     pub metadata: bool,
 }
 
+/// The release's video has no sound in the language wanted (told by its header, as soon as its
+/// start is there): the download was stopped and what came of it removed; another release is
+/// to be tried.
+#[derive(Debug)]
+pub struct NoSound {
+    /// The languages its sound tracks say
+    pub has: Vec<String>,
+    /// What came of it, put aside in the work folder (not deleted: removed once another
+    /// release proves right, see `discard`)
+    pub kept: Vec<PathBuf>,
+}
+
+/// Removes what a release with the wrong sound left aside (another one proved right).
+pub fn discard(kept: &[PathBuf]) {
+    for p in kept {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+impl std::fmt::Display for NoSound {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "the video has no sound track in the language wanted (it has: {})", self.has.join(", "))
+    }
+}
+
+impl std::error::Error for NoSound {}
+
 /// What was downloaded: the files in place.
 #[derive(Clone, Debug, Default)]
 pub struct Outcome {
@@ -167,8 +194,11 @@ use std::io::Read as _;
 /// Downloads `wanted` (episodes of `show`) out of the torrent `source`; `languages`: the
 /// subtitle languages kept when the torrent has them; `progress` now and then; `stop`: set to
 /// stop (what is there stays, as ".part").
-/// `release`: the release's name (an episode it names alone: see `pick_files`).
-pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], languages: &[String], progress: &dyn Fn(&Progress), stop: &std::sync::atomic::AtomicBool) -> Result<Outcome> {
+/// `release`: the release's name (an episode it names alone: see `pick_files`). `sound`: the
+/// language ("en") its videos' sound must have, checked by their headers as soon as their start
+/// is there (`NoSound` when not; tracks that say no language pass).
+#[allow(clippy::too_many_arguments)]
+pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], languages: &[String], sound: Option<&str>, progress: &dyn Fn(&Progress), stop: &std::sync::atomic::AtomicBool) -> Result<Outcome> {
     let work = work_dir().context("no folder for downloads")?;
     std::fs::create_dir_all(&work)?;
     let mut pack = SettingsPack::new();
@@ -247,6 +277,15 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
     // may not come at all (web seeds do not send them); that neighbour is then let in too, into
     // the work folder (removed at the end)
     let (mut best, mut since, mut widened) = (0i64, Instant::now(), false);
+    // the videos whose sound is checked: (file, its first piece), until told
+    let mut unchecked: Vec<(i32, i32)> = match sound {
+        Some(_) => picked
+            .iter()
+            .filter(|(_, to)| to.extension().is_some_and(|e| VIDEO.contains(&e.to_string_lossy().to_lowercase().as_str())))
+            .map(|(i, _)| (*i, (entries[*i as usize].offset / piece) as i32))
+            .collect(),
+        None => Vec::new(),
+    };
     loop {
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             let _ = manager.session().remove_torrent(&handle, RemoveFlags::DELETE_PARTFILE);
@@ -254,6 +293,37 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
         }
         let have = handle.file_progress(false)?;
         let done: i64 = picked.iter().map(|(i, _)| have.get(*i as usize).copied().unwrap_or(0)).sum();
+        // its start there (its first 4 MB): what its header says of the sound
+        let mut told = Vec::new();
+        for &(i, first) in &unchecked {
+            let pieces = ((4i64 << 20) / piece).max(1) as i32;
+            if !(first..first + pieces).all(|p| handle.have_piece(p).unwrap_or(false)) {
+                continue;
+            }
+            let path = part_of(&picked.iter().find(|(j, _)| *j == i).map(|(_, t)| t.clone()).unwrap_or_default());
+            told.push(i);
+            let Some(tracks) = crate::sync::audio_languages(&path) else { continue };
+            let known: Vec<String> = tracks.iter().flatten().cloned().collect();
+            let want = sound.unwrap_or_default();
+            // none saying a language: cannot be told, kept
+            if !known.is_empty() && !known.iter().any(|l| l == want) && tracks.iter().all(Option::is_some) {
+                let _ = manager.session().remove_torrent(&handle, RemoveFlags::DELETE_PARTFILE);
+                std::thread::sleep(Duration::from_millis(500));
+                // put aside (out of the library), not deleted yet
+                let aside = work.join("set-aside");
+                let _ = std::fs::create_dir_all(&aside);
+                let mut kept = Vec::new();
+                for (_, to) in &picked {
+                    let part = part_of(to);
+                    let there = aside.join(part.file_name().unwrap_or_default());
+                    if std::fs::rename(&part, &there).is_ok() || copy_then_remove(&part, &there) {
+                        kept.push(there);
+                    }
+                }
+                return Err(NoSound { has: known, kept }.into());
+            }
+        }
+        unchecked.retain(|(i, _)| !told.contains(i));
         if done > best {
             (best, since) = (done, Instant::now());
         } else if !widened && since.elapsed() >= Duration::from_secs(60) && total - done <= 2 * piece * picked.len() as i64 {
@@ -311,6 +381,11 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
         let _ = std::fs::remove_file(file);
     }
     Ok(out)
+}
+
+/// Moves a file to another drive (rename cannot): copied, then removed.
+fn copy_then_remove(from: &Path, to: &Path) -> bool {
+    std::fs::copy(from, to).is_ok() && std::fs::remove_file(from).is_ok()
 }
 
 /// Removes `dir` and the folders in it when they are empty (files are left, and so their folders).

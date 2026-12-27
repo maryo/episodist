@@ -472,7 +472,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
                             None => client.episodes(s.id)?.iter().filter(|e| e.season == season).filter_map(|e| e.number).collect(),
                         };
                         match episodist::release::choose(&found, &s.name, s.language.as_deref(), season, &wanted, &config.torrents.prefs, None) {
-                            episodist::release::Choice::Picked { quality, pack, episodes } => {
+                            episodist::release::Choice::Picked { quality, pack, episodes, doubts } => {
+                                if !doubts.is_empty() {
+                                    println!("not sure: {doubts:?}");
+                                }
                                 println!("take ({quality}):");
                                 if let Some(c) = pack {
                                     println!("  season {season}: {}", c.release.title);
@@ -1054,6 +1057,7 @@ fn download_episodes(config: &Config, p: Option<&episodist::prowlarr::Prowlarr>,
         (None, None) => bail!("no Prowlarr found on this computer, nor set in config.json (torrents.prowlarr_url, prowlarr_key)"),
     };
     // (release, its episodes)
+    let source_given = source.clone();
     let picks: Vec<(prowlarr::Release, Vec<u32>)> = if let Some(src) = &source {
         let (link, title) = (src[0].clone(), src[1].clone());
         let magnet = link.starts_with("magnet:").then(|| link.clone());
@@ -1064,6 +1068,16 @@ fn download_episodes(config: &Config, p: Option<&episodist::prowlarr::Prowlarr>,
         match take {
         Some(n) => vec![(found.get(n.saturating_sub(1)).cloned().ok_or_else(|| anyhow::anyhow!("only {} found", found.len()))?, wanted.clone())],
         None => match release::choose(&found, &s.name, s.language.as_deref(), season, &wanted, &config.torrents.prefs, None) {
+            // not sure: the user chooses (here: --take)
+            release::Choice::Picked { doubts, .. } if !doubts.is_empty() => {
+                println!("not sure enough to download without asking: {doubts:?}");
+                println!("the releases, best first (--take N to download one):");
+                for c in release::ranked(&found, &s.name, s.language.as_deref(), season, &wanted, &config.torrents.prefs) {
+                    let n = found.iter().position(|f| f.title == c.release.title).map_or(0, |p| p + 1);
+                    println!("  {n:>3}) {:>5} seeds  {}", c.release.seeders.unwrap_or(-1), c.release.title);
+                }
+                return Ok(());
+            }
             release::Choice::Picked { pack: Some(c), .. } => vec![(c.release, wanted.clone())],
             release::Choice::Picked { episodes, .. } => {
                 let mut by: Vec<(prowlarr::Release, Vec<u32>)> = Vec::new();
@@ -1088,7 +1102,19 @@ fn download_episodes(config: &Config, p: Option<&episodist::prowlarr::Prowlarr>,
         (None, None) => std::env::current_dir()?,
     };
     let languages = config.subtitles.languages.clone();
-    for (r, eps) in picks {
+    // the sound's language the videos must have (checked by their headers)
+    let sound: Option<String> = match &config.torrents.prefs.sound {
+        release::Sound::Original => s.language.as_deref().and_then(episodist::sync::language_code).map(str::to_string),
+        // (a dub preferred: the original is fine too, the choice says when it is not the dub)
+        release::Sound::Prefer(_) => None,
+        release::Sound::Any => None,
+    };
+    let mut queue = picks;
+    let mut rejected: Vec<String> = Vec::new();
+    // what releases with the wrong sound left, set aside (removed once another proves right)
+    let mut aside: Vec<PathBuf> = Vec::new();
+    while !queue.is_empty() {
+        let (r, eps) = queue.remove(0);
         let source = download::Source::of(&r).ok_or_else(|| anyhow::anyhow!("no link for {}", r.title))?;
         let release = episodist::naming::release_part(&r.title, "").to_string();
         let targets: Vec<download::Wanted> = eps
@@ -1103,14 +1129,47 @@ fn download_episodes(config: &Config, p: Option<&episodist::prowlarr::Prowlarr>,
             .collect();
         println!("{} → {}", r.title, dir.display());
         let stop = std::sync::atomic::AtomicBool::new(false);
-        let out = download::download(&source, &r.title, &s.name, &targets, &languages, &|g| {
+        let got = download::download(&source, &r.title, &s.name, &targets, &languages, sound.as_deref(), &|g| {
             if g.metadata {
                 eprint!("\rmetadata…            ");
             } else if g.total > 0 {
                 eprint!("\r{:5.1} %  {:7.1} / {:.1} MB  {:.1} MB/s  {} peers   ", g.done as f64 * 100.0 / g.total as f64, g.done as f64 / 1e6, g.total as f64 / 1e6, g.rate as f64 / 1e6, g.peers);
             }
-        }, &stop)?;
+        }, &stop);
         eprintln!();
+        let out = match got {
+            Ok(out) => {
+                // another release proved right: what the wrong ones left goes
+                download::discard(&aside);
+                aside.clear();
+                out
+            }
+            // not the sound wanted: the next release for these episodes (chosen again without it)
+            Err(e) if e.downcast_ref::<download::NoSound>().is_some() && source_given.is_none() && take.is_none() => {
+                println!("  {e:#}: trying another release");
+                if let Some(n) = e.downcast_ref::<download::NoSound>() {
+                    aside.extend(n.kept.iter().cloned());
+                }
+                rejected.push(r.title.clone());
+                let left: Vec<prowlarr::Release> = found.iter().filter(|x| !rejected.contains(&x.title)).cloned().collect();
+                match release::choose(&left, &s.name, s.language.as_deref(), season, &eps, &config.torrents.prefs, None) {
+                    release::Choice::Picked { pack: Some(c), .. } => queue.insert(0, (c.release, eps)),
+                    release::Choice::Picked { episodes, .. } => {
+                        for (e, c) in episodes.into_iter().rev() {
+                            queue.insert(0, (c.release, vec![e]));
+                        }
+                    }
+                    release::Choice::Incomplete { .. } => {
+                        println!("  no other release for episodes {eps:?}; what came is set aside:");
+                        for p in &aside {
+                            println!("    {}", p.display());
+                        }
+                    }
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         for f in out.files {
             println!("  {}", f.display());
         }

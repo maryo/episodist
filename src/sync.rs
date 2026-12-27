@@ -298,6 +298,40 @@ pub fn header_tracks(video: &Path) -> Vec<Track> {
         .collect()
 }
 
+/// The languages an MKV's sound tracks say they are in ("en", "cs"; one that says none or
+/// "und": None), from its header. None: not an MKV, or its header cannot be read (yet).
+pub fn audio_languages(video: &Path) -> Option<Vec<Option<String>>> {
+    use matroska_demuxer::{MatroskaFile, TrackType};
+    let ext = video.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    // (a file still downloading: "….mkv.part")
+    let ext = if ext == "part" { video.file_stem().and_then(|s| Path::new(s).extension()).map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default() } else { ext };
+    if !matches!(ext.as_str(), "mkv" | "mka" | "webm") {
+        return None;
+    }
+    let file = std::fs::File::open(video).ok()?;
+    let mkv = MatroskaFile::open(std::io::BufReader::with_capacity(1 << 16, file)).ok()?;
+    let list: Vec<Option<String>> = mkv
+        .tracks()
+        .iter()
+        .filter(|t| t.track_type() == TrackType::Audio)
+        .map(|t| t.language_bcp47().or(t.language()).filter(|l| !l.eq_ignore_ascii_case("und")).and_then(short_language))
+        .collect();
+    (!list.is_empty()).then_some(list)
+}
+
+/// "English" (TVmaze's language) as a code: "en"; None: not known here.
+pub fn language_code(name: &str) -> Option<&'static str> {
+    const NAMES: &[(&str, &str)] = &[
+        ("english", "en"), ("czech", "cs"), ("slovak", "sk"), ("german", "de"), ("french", "fr"), ("spanish", "es"),
+        ("italian", "it"), ("polish", "pl"), ("russian", "ru"), ("ukrainian", "uk"), ("hungarian", "hu"),
+        ("portuguese", "pt"), ("dutch", "nl"), ("swedish", "sv"), ("danish", "da"), ("norwegian", "no"),
+        ("finnish", "fi"), ("greek", "el"), ("turkish", "tr"), ("arabic", "ar"), ("hebrew", "he"), ("japanese", "ja"),
+        ("korean", "ko"), ("chinese", "zh"), ("mandarin", "zh"), ("hindi", "hi"), ("romanian", "ro"), ("icelandic", "is"),
+    ];
+    let n = name.trim().to_lowercase();
+    NAMES.iter().find(|(k, _)| *k == n).map(|(_, v)| *v)
+}
+
 /// Per track: the times (ms) of its lines and their durations when known.
 pub type CueTimes = std::collections::HashMap<u64, Vec<(i64, Option<i64>)>>;
 
