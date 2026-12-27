@@ -299,6 +299,14 @@ const SETTINGS_BUTTON: f64 = 120.0;
 const BUTTON_HEIGHT: f64 = 32.0;
 
 /// An icon with a tooltip: in a see-through box (the icon alone does not catch the mouse).
+/// A download waiting to be tried again (the network, a server): a clock, when and why in its
+/// tooltip.
+fn retry_icon(why: &str, in_secs: u64) -> View {
+    let when = if in_secs >= 60 { format!("{} min", in_secs.div_ceil(60)) } else { format!("{in_secs} s") };
+    let tip = format!("{} {when}\n{}", tr("Čeká na spojení, zkusí se znovu za", "Waiting for a connection, tried again in"), note_text(why));
+    Border::new().background(Color::transparent()).content(glyph_text("\u{E916}", 13.0, ThemeBrush::PrimaryText.into()).opacity(0.6)).tip(tip).into()
+}
+
 /// "42 %" of a download (⏸ before it when paused), with its speed, time left and peers in the
 /// tooltip.
 fn progress_text(g: &episodist::download::Progress) -> View {
@@ -777,6 +785,8 @@ fn note_text(text: &str) -> String {
             (r#"^(S\d+E\d+) has no title yet \("(.*)"\)$"#, "$1 zatím nemá název („$2“)"),
             (r"^(S\d+E\d+) is not on TVmaze$", "$1 na TVmaze není"),
             (r"^the template produced an empty name$", "ze šablony vyšel prázdný název"),
+            (r"^Prowlarr does not answer: .*$", "Prowlarr neodpovídá"),
+            (r"^the source does not answer: .*$", "zdroj neodpovídá"),
             (r"^the path would be too long for Windows \(move the library higher up\)$", "cesta by byla na Windows příliš dlouhá (přesuň knihovnu výš)"),
             (r"^template: (.*)$", "šablona: $1"),
             (r"^paired with the only episode without subtitles$", "spárováno s jediným dílem bez titulků"),
@@ -4389,6 +4399,17 @@ impl Component for RenameWindow {
             Msg::Dropped(_) => {}
             Msg::Clear if self.moving => {}
             Msg::Clear => {
+                // what is being looked for or checked of the files gone stops (downloads go on:
+                // they are the downloading process's, and keep their bar; saving subtitles is
+                // left to end, not cut off halfway)
+                self.fetch_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.fetch_all = false;
+                self.timing_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.timing_all = false;
+                self.hunts.clear();
+                self.hunt_tasks.clear();
+                self.hunt_on.clear();
+                self.hunt_pick.clear();
                 self.fetched.clear();
                 self.paths.clear();
                 self.ignored.clear();
@@ -6493,6 +6514,7 @@ impl Component for RenameWindow {
                         let icon = match state {
                             Downloading::Going(g) if !g.metadata => Some(progress_text(g)),
                             Downloading::Going(_) => Some(ring(tr("Zjišťuji obsah torrentu…", "Getting the torrent's description…"))),
+                            Downloading::Retrying { why, in_secs } => Some(retry_icon(why, *in_secs)),
                             _ if self.download_paused(k) => Some(glyph_text("\u{E769}", 12.0, ThemeBrush::PrimaryText.into()).opacity(0.6).tip(tr("Pozastaveno (čeká na řadu)", "Paused (waiting for its turn)"))),
                             _ => Some(ring(tr("Čeká na řadu", "Waiting for its turn"))),
                         };
@@ -6587,6 +6609,7 @@ impl Component for RenameWindow {
                                 ));
                                 // the icon: how sure, or how the download goes
                                 let icon = match (state, &taken) {
+                                    (Some(Downloading::Retrying { why, in_secs }), _) => Some(retry_icon(why, *in_secs)),
                                     (Some(Downloading::Waiting), _) if self.download_paused(k) => Some(glyph_text("\u{E769}", 12.0, ThemeBrush::PrimaryText.into()).opacity(0.6).tip(tr("Pozastaveno (čeká na řadu)", "Paused (waiting for its turn)"))),
                                     (Some(Downloading::Waiting), _) => Some(ring(tr("Čeká na řadu", "Waiting for its turn"))),
                                     (Some(Downloading::Going(g)), _) if g.metadata => Some(ring(tr("Zjišťuji obsah torrentu…", "Getting the torrent's description…"))),
@@ -6843,7 +6866,9 @@ impl Component for RenameWindow {
                 // the show (bold) and its seasons on the left; how many and how far on the right,
                 // over the bar's end
                 let seasons_text = seasons_label(&seasons, false, self.season_folders());
+                let offline = mine.iter().all(|(_, d)| matches!(d, Downloading::Retrying { .. }));
                 let far = match (paused, total > 0) {
+                    _ if offline => tr("čeká na spojení", "waiting for a connection").to_string(),
                     (true, _) => tr("pozastaveno", "paused").to_string(),
                     (false, true) => format!("{:.0} %", (done as f64 * 100.0 / total as f64).floor()),
                     (false, false) => String::new(),
@@ -6867,9 +6892,19 @@ impl Component for RenameWindow {
                         StackPanel::new().grid_column(2).orientation(Orientation::Horizontal).spacing(10.0).children(right),
                     ));
                 let (pause_keys, cancel_keys) = (keys.clone(), keys);
+                // its colour by how it goes: green while something comes, blue paused, white (as a
+                // card) while waiting (its turn, the torrent's description, a connection)
+                let coming = mine.iter().any(|(_, d)| matches!(d, Downloading::Going(g) if !g.metadata && !g.paused));
+                let (background, icon): (Brush, Brush) = if paused {
+                    (Color::argb(0x26, 0x00, 0x78, 0xD4).into(), ThemeBrush::AccentText.into())
+                } else if coming {
+                    (Color::argb(0x26, 0x2E, 0x9E, 0x44).into(), Color::rgb(0x2E, 0x9E, 0x44).into())
+                } else {
+                    (ThemeBrush::CardBackground.into(), ThemeBrush::PrimaryText.into())
+                };
                 bars.push(
                     Border::new()
-                        .background(Color::argb(0x26, 0x2E, 0x9E, 0x44))
+                        .background(background)
                         .border_brush(ThemeBrush::CardStroke)
                         .border_thickness(Thickness::uniform(1.0))
                         .corner_radius(CornerRadius::uniform(6.0))
@@ -6879,7 +6914,7 @@ impl Component for RenameWindow {
                                 .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto, GridLength::Auto])
                                 .column_spacing(10.0)
                                 .children((
-                                    glyph_text("\u{E896}", 16.0, Color::rgb(0x2E, 0x9E, 0x44).into()).vertical_alignment(VerticalAlignment::Center),
+                                    glyph_text("\u{E896}", 16.0, icon).opacity(if paused || coming { 1.0 } else { 0.6 }).vertical_alignment(VerticalAlignment::Center),
                                     StackPanel::new()
                                         .grid_column(1)
                                         .spacing(4.0)

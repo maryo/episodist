@@ -17,6 +17,9 @@ struct Entry {
     state: JobState,
     control: Arc<Control>,
     ended: Option<Instant>,
+    /// Failed for a while: tried again then; how many times it failed so in a row
+    retry_at: Option<Instant>,
+    tries: u32,
 }
 
 #[derive(Default)]
@@ -46,7 +49,7 @@ impl Shared {
             paused: false,
             targets: job.targets.iter().map(|t| t.stem.clone()).collect(),
         };
-        self.entries.push(Entry { job, state, control: Arc::new(Control::default()), ended: None });
+        self.entries.push(Entry { job, state, control: Arc::new(Control::default()), ended: None, retry_at: None, tries: 0 });
     }
 
     fn save(&self) {
@@ -71,7 +74,7 @@ impl Shared {
         for e in self.touching(keys) {
             Control::set(&e.control.cancel, true);
             // not begun: gone at once (one going ends when its download notices)
-            if matches!(e.state.status, Status::Waiting) {
+            if matches!(e.state.status, Status::Waiting | Status::Retrying { .. }) {
                 e.state.status = Status::Cancelled;
                 e.ended = Some(Instant::now());
             }
@@ -133,7 +136,17 @@ fn work(shared: &Arc<Mutex<Shared>>) {
         let next = {
             let mut s = shared.lock().unwrap();
             s.entries.retain(|e| e.ended.is_none_or(|t| t.elapsed() < Duration::from_secs(600)));
-            s.entries.iter().position(|e| matches!(e.state.status, Status::Waiting)).map(|i| (s.entries[i].job.clone(), s.entries[i].control.clone()))
+            let now = Instant::now();
+            // (one waiting to be tried again: how long still, said in its state)
+            for e in s.entries.iter_mut() {
+                if let (Status::Retrying { why, .. }, Some(at)) = (&e.state.status, e.retry_at) {
+                    e.state.status = Status::Retrying { why: why.clone(), in_secs: at.saturating_duration_since(now).as_secs() };
+                }
+            }
+            s.entries
+                .iter()
+                .position(|e| matches!(e.state.status, Status::Waiting) || matches!(e.state.status, Status::Retrying { .. }) && e.retry_at.is_none_or(|t| t <= now))
+                .map(|i| (s.entries[i].job.clone(), s.entries[i].control.clone()))
         };
         let Some((job, control)) = next else {
             std::thread::sleep(Duration::from_millis(500));
@@ -158,6 +171,8 @@ fn work(shared: &Arc<Mutex<Shared>>) {
         // the release, then those to try instead when its sound is not the one wanted
         let mut set_aside: Vec<PathBuf> = Vec::new();
         let mut outcome: Option<Result<(String, download::Outcome), String>> = None;
+        // (one failing for a while: the job is tried again later, not failed)
+        let mut transient = false;
         for release in std::iter::once(job.release.clone()).chain(job.alternatives.iter().cloned()) {
             set_release(&release.title);
             let Some(source) = download::Source::of(&release) else {
@@ -176,6 +191,7 @@ fn work(shared: &Arc<Mutex<Shared>>) {
                         outcome = Some(Err(format!("{e:#}")));
                     }
                     None => {
+                        transient = download::is_transient(&e);
                         outcome = Some(Err(format!("{e:#}")));
                         break;
                     }
@@ -204,7 +220,23 @@ fn work(shared: &Arc<Mutex<Shared>>) {
                     let what = keys.iter().map(|k| format!("{}×{:02}", k.1, k.2)).collect::<Vec<_>>().join(", ");
                     shared.lock().unwrap().finished.push(format!("{} {what}", job.show));
                 }
+                // a short outage: again in 5, then 10 seconds; then failed, saying who did not answer
+                Some(Err(e)) if transient && retry_in(&shared.lock().unwrap(), &keys).is_some() => {
+                    let mut s = shared.lock().unwrap();
+                    if let (Some(secs), Some(entry)) = (retry_in(&s, &keys), s.entries.iter_mut().find(|x| x.job.keys == keys && x.state.status.is_running())) {
+                        entry.tries += 1;
+                        entry.retry_at = Some(Instant::now() + Duration::from_secs(secs));
+                        entry.state.status = Status::Retrying { why: e, in_secs: secs };
+                    }
+                }
                 Some(Err(e)) => {
+                    let e = if transient {
+                        // the link goes through Prowlarr (its own address), else to the source
+                        let prowlarr = job.release.download_url.as_deref().is_some_and(|u| u.contains("/download?"));
+                        format!("{}: {e}", if prowlarr { "Prowlarr does not answer" } else { "the source does not answer" })
+                    } else {
+                        e
+                    };
                     let what = keys.iter().map(|k| format!("{}×{:02}", k.1, k.2)).collect::<Vec<_>>().join(", ");
                     shared.lock().unwrap().failed.push(format!("{} {what}: {e}", job.show));
                     set(Status::Failed(e));
@@ -214,6 +246,12 @@ fn work(shared: &Arc<Mutex<Shared>>) {
         }
         shared.lock().unwrap().save();
     }
+}
+
+/// When a job failing for a while is tried again (seconds): 5, then 10; None after that.
+fn retry_in(s: &Shared, keys: &[Key]) -> Option<u64> {
+    let tries = s.entries.iter().find(|x| x.job.keys == keys && x.state.status.is_running())?.tries;
+    [5u64, 10].get(tries as usize).copied()
 }
 
 /// One HTTP request: GET /state; POST /add (jobs), /pause ({keys, on}), /cancel ({keys}).

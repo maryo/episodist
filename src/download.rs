@@ -119,6 +119,26 @@ pub struct Outcome {
     pub files: Vec<PathBuf>,
 }
 
+/// Whether an error passes (the network, a server not answering, one busy for a while): the
+/// download is tried again later. Others (no such torrent, none of the episodes in it, not a
+/// torrent at all) stay.
+pub fn is_transient(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        if let Some(u) = c.downcast_ref::<ureq::Error>() {
+            return match u {
+                ureq::Error::Transport(_) => true,
+                // too many asks, the server or a gateway in trouble: later
+                ureq::Error::Status(code, _) => matches!(code, 408 | 429 | 500 | 502 | 503 | 504),
+            };
+        }
+        if let Some(io) = c.downcast_ref::<std::io::Error>() {
+            use std::io::ErrorKind::*;
+            return matches!(io.kind(), ConnectionRefused | ConnectionReset | ConnectionAborted | NotConnected | TimedOut | Interrupted | NetworkUnreachable | HostUnreachable);
+        }
+        false
+    })
+}
+
 /// Episodist's own folder for downloads (libtorrent's part files and state):
 /// %LOCALAPPDATA%\episodist\downloads, ~/.cache/episodist/downloads.
 pub fn work_dir() -> Option<PathBuf> {

@@ -29,6 +29,8 @@ pub struct Job {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Status {
     Waiting,
+    /// Failed for a while (the network, a server): tried again in so many seconds (why)
+    Retrying { why: String, in_secs: u64 },
     Going(Progress),
     Done,
     Failed(String),
@@ -37,7 +39,7 @@ pub enum Status {
 
 impl Status {
     pub fn is_running(&self) -> bool {
-        matches!(self, Status::Waiting | Status::Going(_))
+        matches!(self, Status::Waiting | Status::Retrying { .. } | Status::Going(_))
     }
 }
 
