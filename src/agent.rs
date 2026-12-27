@@ -24,6 +24,8 @@ pub(crate) struct Shared {
     entries: Vec<Entry>,
     /// Finished since the tray last looked: what to tell ("Supacell 1×02")
     pub(crate) finished: Vec<String>,
+    /// Failed since the tray last looked: what and why
+    pub(crate) failed: Vec<String>,
 }
 
 impl Shared {
@@ -202,7 +204,11 @@ fn work(shared: &Arc<Mutex<Shared>>) {
                     let what = keys.iter().map(|k| format!("{}×{:02}", k.1, k.2)).collect::<Vec<_>>().join(", ");
                     shared.lock().unwrap().finished.push(format!("{} {what}", job.show));
                 }
-                Some(Err(e)) => set(Status::Failed(e)),
+                Some(Err(e)) => {
+                    let what = keys.iter().map(|k| format!("{}×{:02}", k.1, k.2)).collect::<Vec<_>>().join(", ");
+                    shared.lock().unwrap().failed.push(format!("{} {what}: {e}", job.show));
+                    set(Status::Failed(e));
+                }
                 None => set(Status::Failed("nothing to download".into())),
             }
         }

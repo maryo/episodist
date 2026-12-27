@@ -1442,6 +1442,8 @@ enum Msg {
     AgentState(Slot<Option<Vec<episodist::queue::JobState>>>),
     /// Sending to the downloading process failed (why)
     AgentFailed(String),
+    /// A failed download's red bar closed (its episodes)
+    FailedClose(Vec<(u64, u32, u32)>),
     FetchDone,
     CheckFetch(PathBuf, &'static str, bool),
     FetchStop,
@@ -1591,6 +1593,8 @@ struct RenameWindow {
     job_shows: HashMap<u64, String>,
     /// Episodes whose downloads are paused
     download_paused: HashSet<(u64, u32, u32)>,
+    /// Failed downloads whose red bar was closed
+    failed_closed: HashSet<(u64, u32, u32)>,
     /// What each episode being downloaded is: the release taken, where it goes (without the
     /// extension)
     download_info: HashMap<(u64, u32, u32), (String, PathBuf)>,
@@ -4225,6 +4229,7 @@ impl Component for RenameWindow {
             job_shows: HashMap::new(),
             download_paused: HashSet::new(),
             download_info: HashMap::new(),
+            failed_closed: HashSet::new(),
             downloading_here: HashSet::new(),
             fetch_stop: Arc::default(),
             fetch_total: 0,
@@ -4917,6 +4922,7 @@ impl Component for RenameWindow {
                 });
             }
             Msg::AgentFailed(why) => self.error = Some(note_text(&why)),
+            Msg::FailedClose(keys) => self.failed_closed.extend(keys),
             Msg::AgentState(slot) => {
                 let Some(state) = take(&slot) else { return };
                 let jobs = state.unwrap_or_default();
@@ -6897,11 +6903,50 @@ impl Component for RenameWindow {
                                         .height(BUTTON_HEIGHT)
                                         .padding(Thickness::uniform(0.0))
                                         // (a bin: what came is removed)
-                                        .content(FontIcon::new().glyph("\u{E74D}").font_size(14.0))
+                                        .content(FontIcon::new().glyph("\u{E74D}").font_size(14.0).foreground(ThemeBrush::SystemCritical))
                                         .on_click(context.callback(move |()| Msg::DownloadCancel(cancel_keys.clone())))
                                         .tip(tr("Zrušit stahování (co se stáhlo, se smaže)", "Cancel the downloads (what came is removed)")),
                                 )),
                         )
+                        .into(),
+                );
+            }
+            // downloads that failed (after Download: no peers, no release of the sound wanted…):
+            // a red bar a show, until closed
+            let mut failed: Vec<(u64, Vec<(u64, u32, u32)>, String)> = Vec::new();
+            for (k, d) in &self.downloads {
+                let Downloading::Failed(why) = d else { continue };
+                if self.failed_closed.contains(k) {
+                    continue;
+                }
+                match failed.iter_mut().find(|(s, _, w)| *s == k.0 && w == why) {
+                    Some((_, keys, _)) => keys.push(*k),
+                    None => failed.push((k.0, vec![*k], why.clone())),
+                }
+            }
+            failed.sort_by_key(|(s, ..)| *s);
+            for (show, mut keys, why) in failed {
+                keys.sort_unstable();
+                let mut seasons: Vec<u32> = keys.iter().map(|k| k.1).collect();
+                seasons.dedup();
+                let name = self.job_shows.get(&show).cloned().unwrap_or_default();
+                let episodes = keys.iter().map(|k| format!("{}", k.2)).collect::<Vec<_>>().join(", ");
+                let text = format!(
+                    "{name} {}, {} {episodes}: {} {}",
+                    seasons_label(&seasons, false, self.season_folders()),
+                    if keys.len() == 1 { tr("díl", "episode") } else { tr("díly", "episodes") },
+                    tr("stažení se nepodařilo:", "the download failed:"),
+                    note_text(&why)
+                );
+                let close = keys.clone();
+                bars.push(
+                    InfoBar::new()
+                        .severity(InfoBarSeverity::Error)
+                        .message(text)
+                        .is_open(true)
+                        // its own ✕ closes it
+                        .is_closable(true)
+                        .on_closed(context.callback(move |()| Msg::FailedClose(close.clone())))
                         .into(),
                 );
             }

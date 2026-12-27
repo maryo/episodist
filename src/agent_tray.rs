@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Shell::{NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW};
+use windows::Win32::UI::Shell::{NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
@@ -106,10 +106,10 @@ unsafe fn show(t: &mut Tray, on: bool) {
 }
 
 unsafe fn tick(t: &mut Tray) {
-    let (running, text, finished) = {
+    let (running, text, finished, failed) = {
         let mut s = t.shared.lock().unwrap();
         let running = s.states().iter().any(|j| j.status.is_running());
-        (running, tip(&s), std::mem::take(&mut s.finished))
+        (running, tip(&s), std::mem::take(&mut s.finished), std::mem::take(&mut s.failed))
     };
     if running {
         t.idle_since = None;
@@ -119,7 +119,7 @@ unsafe fn tick(t: &mut Tray) {
     } else if t.shown {
         // a little longer, for the note of the last one
         let since = *t.idle_since.get_or_insert_with(Instant::now);
-        if since.elapsed().as_secs() >= 15 && finished.is_empty() {
+        if since.elapsed().as_secs() >= 15 && finished.is_empty() && failed.is_empty() {
             unsafe { show(t, false) };
         }
     }
@@ -129,7 +129,13 @@ unsafe fn tick(t: &mut Tray) {
     let mut d = data(t.hwnd);
     d.uFlags = NIF_TIP;
     wide(&if running { text } else { tr("Episodist: staženo", "Episodist: downloaded").to_string() }, &mut d.szTip);
-    if !finished.is_empty() {
+    // (a failure said first: it needs the user)
+    if !failed.is_empty() {
+        d.uFlags |= NIF_INFO;
+        d.dwInfoFlags = NIIF_ERROR;
+        wide(tr("Stažení se nepodařilo", "The download failed"), &mut d.szInfoTitle);
+        wide(&failed.join("\n"), &mut d.szInfo);
+    } else if !finished.is_empty() {
         d.uFlags |= NIF_INFO;
         d.dwInfoFlags = NIIF_INFO;
         wide(tr("Staženo", "Downloaded"), &mut d.szInfoTitle);
