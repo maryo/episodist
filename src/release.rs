@@ -37,6 +37,8 @@ pub struct Info {
     pub languages: Vec<&'static str>,
     /// Several sound tracks (MULTi, DUAL, German.DL): the original among them
     pub multi: bool,
+    /// 10-bit video (a TV may have to convert it: 8-bit preferred)
+    pub ten_bit: bool,
 }
 
 /// Sound languages as release names say them: (word, language). Only words that are not
@@ -172,7 +174,8 @@ pub fn read(name: &str) -> Info {
     } else {
         (None, None, Vec::new())
     };
-    Info { quality, source, codec, group, show, season, episodes, cam, dubbed, languages, multi }
+    let ten_bit = has("10bit") || pair("10", "bit") || has("hi10p") || has("hdr") || has("hdr10") || has("dv");
+    Info { quality, source, codec, group, show, season, episodes, cam, dubbed, languages, multi, ten_bit }
 }
 
 static SEASON_WORDS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)^(?P<show>.*?)\b(?:season|série|serie|řada|staffel|saison)\s*(?P<s>\d{1,2})\b").unwrap());
@@ -193,6 +196,9 @@ pub struct Prefs {
     pub codecs: Vec<String>,
     /// Which sound a release must have
     pub sound: Sound,
+    /// Seeders a release needs to count as available: available ones before the others,
+    /// whatever else (a preferred codec without seeders loses to another that comes)
+    pub min_seeders: i64,
 }
 
 /// Which sound a release must have (never taken without it, whatever its quality).
@@ -217,6 +223,7 @@ impl Default for Prefs {
             sources: vec!["WEB-DL".into(), "WEB".into(), "WEBRip".into(), "BluRay".into(), "HDTV".into()],
             codecs: vec!["H.264".into(), "H.265".into()],
             sound: Sound::Original,
+            min_seeders: 3,
         }
     }
 }
@@ -278,19 +285,27 @@ pub fn candidates(found: &[Release], show: &str, original: Option<&str>, season:
         .collect()
 }
 
-/// How good a candidate is within its quality (higher is better).
-fn score(c: &Candidate, prefs: &Prefs, group: Option<&str>) -> (bool, i64, i64, i64, bool, i64) {
+/// How good a candidate is within its quality (higher is better): one that comes (enough
+/// seeders) first; then the group wanted, preferred groups, source, codec, 8-bit, original
+/// sound, seeders.
+type Score = (bool, bool, i64, i64, i64, bool, bool, i64);
+
+fn score(c: &Candidate, prefs: &Prefs, group: Option<&str>) -> Score {
     let rank = |list: &[String], v: Option<&str>| -> i64 {
         v.and_then(|v| list.iter().position(|x| x.eq_ignore_ascii_case(v))).map_or(-(list.len() as i64) - 1, |p| -(p as i64))
     };
     let g = c.info.group.as_deref();
+    let seeders = c.release.seeders.unwrap_or(0);
     (
+        // (seeders unknown: taken as coming)
+        c.release.seeders.is_none() || seeders >= prefs.min_seeders,
         group.is_some_and(|want| g.is_some_and(|g| g.eq_ignore_ascii_case(want))),
         rank(&prefs.groups, g),
         rank(&prefs.sources, c.info.source),
         rank(&prefs.codecs, c.info.codec),
+        !c.info.ten_bit,
         !c.info.dubbed,
-        c.release.seeders.unwrap_or(0),
+        seeders,
     )
 }
 
@@ -325,7 +340,9 @@ pub fn choose(found: &[Release], show: &str, original: Option<&str>, season: u32
         // one group for them all: the library's, else the one with most of them (preferred
         // groups first among equals)
         let groups: BTreeSet<String> = here.iter().filter_map(|c| c.info.group.clone()).collect();
-        let covers = |g: &str| wanted.iter().filter(|e| here.iter().any(|c| c.info.episodes.contains(e) && c.info.group.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(g)))).count();
+        // (counting releases that come: a group nobody shares is no group to keep to)
+        let comes = |c: &Candidate| c.release.seeders.is_none_or(|s| s >= prefs.min_seeders);
+        let covers = |g: &str| wanted.iter().filter(|e| here.iter().any(|c| comes(c) && c.info.episodes.contains(e) && c.info.group.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(g)))).count();
         // (among equals: the preferred one, then the one whose best release is best: source,
         // codec, seeders)
         let best_of = |g: &str| here.iter().filter(|c| c.info.group.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(g))).map(|c| score(c, prefs, None)).max();
@@ -347,7 +364,9 @@ pub fn choose(found: &[Release], show: &str, original: Option<&str>, season: u32
                 // the group's; else the most like it (its source and codec), then the best
                 .max_by_key(|c| {
                     let like = lead.map_or((false, false), |l| (c.info.source == l.info.source, c.info.codec == l.info.codec));
-                    (score(c, prefs, group.as_deref()).0, like, score(c, prefs, group.as_deref()))
+                    let s = score(c, prefs, group.as_deref());
+                    // available first, then the group's, then the most like it
+                    (s.0, s.1, like, s)
                 });
             if let Some(b) = best {
                 episodes.push((e, (*b).clone()));
@@ -445,6 +464,39 @@ mod tests {
         let found = vec![rel("Show.S01E02.1080p.WEB-DL.H264-TEST", 1500, 20), rel("Show.S01E02.1080p.WEB-DL.H264-OTHER", 1500, 80)];
         match choose(&found, "Show", Some("English"), 1, &[2], &prefs, None) {
             Choice::Picked { episodes, .. } => assert_eq!(episodes[0].1.info.group.as_deref(), Some("OTHER")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn codec_after_availability() {
+        let prefs = Prefs::default();
+        // H.264 that comes beats H.265 with many more seeders
+        let found = vec![rel("Show.S01E02.1080p.WEB-DL.H264-A", 1500, 4), rel("Show.S01E02.1080p.WEB-DL.H265-B", 1500, 200)];
+        let pick = |found: &[Release]| match choose(found, "Show", Some("English"), 1, &[2], &prefs, None) {
+            Choice::Picked { episodes, .. } => episodes[0].1.info.group.clone().unwrap(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(pick(&found), "A");
+        // H.264 hardly anybody has: the H.265 that comes
+        let found = vec![rel("Show.S01E02.1080p.WEB-DL.H264-A", 1500, 1), rel("Show.S01E02.1080p.WEB-DL.H265-B", 1500, 200)];
+        assert_eq!(pick(&found), "B");
+        // 8-bit before 10-bit
+        let found = vec![rel("Show.S01E02.1080p.WEB-DL.10bit.H265-C", 1500, 50), rel("Show.S01E02.1080p.WEB-DL.H265-D", 1500, 10)];
+        assert_eq!(pick(&found), "D");
+    }
+
+    #[test]
+    fn group_that_comes() {
+        let prefs = Prefs::default();
+        let found = vec![
+            rel("Show.S01E01.1080p.WEB-DL.H264-DEAD", 1500, 0),
+            rel("Show.S01E02.1080p.WEB-DL.H264-DEAD", 1500, 0),
+            rel("Show.S01E01.1080p.WEB-DL.H264-LIVE", 1500, 30),
+            rel("Show.S01E02.1080p.WEB-DL.H264-LIVE", 1500, 30),
+        ];
+        match choose(&found, "Show", Some("English"), 1, &[1, 2], &prefs, None) {
+            Choice::Picked { episodes, .. } => assert!(episodes.iter().all(|(_, c)| c.info.group.as_deref() == Some("LIVE"))),
             other => panic!("{other:?}"),
         }
     }
