@@ -221,8 +221,9 @@ impl Default for Prefs {
             groups: Vec::new(),
             avoided_groups: Vec::new(),
             sources: vec!["WEB-DL".into(), "WEB".into(), "WEBRip".into(), "BluRay".into(), "HDTV".into()],
-            // (the bit depth told apart only when listed: "H.265 8bit", "H.265 10bit")
-            codecs: vec!["H.264".into(), "H.265".into(), "AV1".into()],
+            // newer first: the same quality in a smaller file (an older TV may want H.264 first);
+            // the bit depth told apart only when listed: "H.265 8bit", "H.265 10bit"
+            codecs: vec!["AV1".into(), "H.265".into(), "H.264".into()],
             sound: Sound::Original,
             min_seeders: 3,
         }
@@ -482,7 +483,8 @@ mod tests {
 
     #[test]
     fn codec_after_availability() {
-        let prefs = Prefs::default();
+        // (an older TV: H.264 first)
+        let prefs = Prefs { codecs: vec!["H.264".into(), "H.265".into(), "AV1".into()], ..Prefs::default() };
         // H.264 that comes beats H.265 with many more seeders
         let found = vec![rel("Show.S01E02.1080p.WEB-DL.H264-A", 1500, 4), rel("Show.S01E02.1080p.WEB-DL.H265-B", 1500, 200)];
         let pick = |found: &[Release]| match choose(found, "Show", Some("English"), 1, &[2], &prefs, None) {
@@ -493,9 +495,15 @@ mod tests {
         // H.264 hardly anybody has: the H.265 that comes
         let found = vec![rel("Show.S01E02.1080p.WEB-DL.H264-A", 1500, 1), rel("Show.S01E02.1080p.WEB-DL.H265-B", 1500, 200)];
         assert_eq!(pick(&found), "B");
-        // the bit depth not told apart by default (more seeders win)…
+        // the bit depth not told apart unless listed (more seeders win)…
         let found = vec![rel("Show.S01E02.1080p.WEB-DL.10bit.H265-C", 1500, 50), rel("Show.S01E02.1080p.WEB-DL.H265-D", 1500, 10)];
         assert_eq!(pick(&found), "C");
+        // the default order: newer first
+        let both = vec![rel("Show.S01E02.1080p.WEB-DL.H264-A", 1500, 40), rel("Show.S01E02.1080p.WEB-DL.H265-B", 1500, 10)];
+        match choose(&both, "Show", Some("English"), 1, &[2], &Prefs::default(), None) {
+            Choice::Picked { episodes, .. } => assert_eq!(episodes[0].1.info.group.as_deref(), Some("B")),
+            other => panic!("{other:?}"),
+        }
         let eight_first = Prefs { codecs: vec!["H.264".into(), "H.265 8bit".into(), "H.265 10bit".into()], ..Prefs::default() };
         match choose(&found, "Show", Some("English"), 1, &[2], &eight_first, None) {
             Choice::Picked { episodes, .. } => assert_eq!(episodes[0].1.info.group.as_deref(), Some("D")),
