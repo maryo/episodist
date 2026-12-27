@@ -336,7 +336,20 @@ fn progress_text(g: &episodist::download::Progress) -> View {
 
 /// Seasons as said: "1. série", "1. a 2. série", "1., 2. a 3. série"; "season 1", "seasons 1
 /// and 2" ("Season 1" at the start of a line).
-fn seasons_label(seasons: &[u32], first: bool) -> String {
+/// Named as the library's season folders are, when there is a library and it has them
+/// (`structure`: "{show}\\Season {season}" → "Season 1", "Season 1, Season 2"; "S{season:2}"
+/// → "S01").
+fn seasons_label(seasons: &[u32], first: bool, structure: Option<&str>) -> String {
+    if let Some(folder) = structure.and_then(|s| s.split(['\\', '/']).find(|p| p.contains("{season")))
+        && !folder.contains("{show")
+        && !seasons.is_empty()
+    {
+        return seasons
+            .iter()
+            .map(|n| folder.replace("{season:2}", &format!("{n:02}")).replace("{season}", &n.to_string()))
+            .collect::<Vec<_>>()
+            .join(", ");
+    }
     let joined = |items: Vec<String>, and: &str| match items.as_slice() {
         [] => String::new(),
         [one] => one.clone(),
@@ -2523,6 +2536,11 @@ impl RenameWindow {
     /// Whether `item`'s subtitles have something to be compared with: a timing source chosen
     /// or marked there, or text subtitles of its own (not forced; whole or not is told only when
     /// read).
+    /// How the library names its season folders (its structure), when there is a library.
+    fn season_folders(&self) -> Option<&str> {
+        self.config.library.root.as_ref().map(|_| self.config.library.structure.as_str())
+    }
+
     /// Whether `item` is subtitles in a row of their own (from a subfolder) that are the timing
     /// source of their episode's video.
     fn is_own_source(&self, plan: &GroupPlan, item: &episodist::plan::Item) -> bool {
@@ -5603,7 +5621,7 @@ impl Component for RenameWindow {
                                 seasons.sort_unstable();
                                 seasons.dedup();
                                 let text = match seasons.as_slice() {
-                                    [s] => seasons_label(&[*s], true),
+                                    [s] => seasons_label(&[*s], true, self.season_folders()),
                                     _ => String::new(),
                                 };
                                 TextBlock::new()
@@ -6281,7 +6299,7 @@ impl Component for RenameWindow {
                     .cloned()
                     .or_else(|| self.plans.iter().filter_map(|p| p.show.as_ref()).find(|s| s.id == show).map(|s| s.name.clone()))
                     .unwrap_or_default();
-                let mut text = format!("{name} · {} · {n} {what}", seasons_label(&seasons, false));
+                let mut text = format!("{name} · {} · {n} {what}", seasons_label(&seasons, false, self.season_folders()));
                 text += &if paused { format!(" · {}", tr("pozastaveno", "paused")) } else { String::new() };
                 if total > 0 {
                     text += &format!(" · {:.0} %", (done as f64 * 100.0 / total as f64).floor());
