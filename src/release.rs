@@ -122,14 +122,15 @@ fn bracket_group(name: &str) -> Option<String> {
 const SITES: &[&str] = &["eztv", "eztvx", "ettv", "rartv", "rarbg", "vtv", "tgx", "torrentgalaxy", "publichd"];
 
 /// Groups known to release TV shows, as they write their names (to tell them in a name that lost
-/// its dash, wherever they stand in it).
+/// its dash, wherever they stand in it). None that is a plain word written as such ("Joy"): an
+/// episode's title could have it.
 const KNOWN_GROUPS: &[&str] = &[
     "NTb", "FLUX", "CAKES", "EDITH", "SMURF", "NOGRP", "KiNGS", "SuccessfulCrab", "MeGusta", "ELiTE", "GalaxyTV", "ION10", "TEPES", "BLOOM",
     "SYNCOPY", "HONE", "KOGi", "PECULATE", "NTG", "CasStudio", "RTN", "SiGMA", "PSA", "QxR", "DEPTH", "ROVERS", "DEMAND", "KILLERS", "FLEET",
     "AVS", "SVA", "LOL", "DIMENSION", "FUM", "TBS", "KOMPOST", "playWEB", "GGEZ", "GGWP", "APEX", "MIXED", "CtrlHD", "EbP", "CRiSC", "TRiPS",
     "CAFFEiNE", "DEFLATE", "TOMMY", "MZABI", "BAE", "STRiFE", "TiMELORDS", "HiQVE", "NAISU", "ViSUM", "DEFiNE", "AMIABLE", "SPARKS",
     "SHORTBREHD", "REWARD", "W4F", "TURBO", "ETHEL", "JFF", "xlf", "RAWR", "NHTFS", "MiNX", "PHOENiX", "BATV", "AFG", "ASAP",
-    "IMMERSE", "FQM", "SKGTV", "SNEAkY", "TLA", "2HD", "FTP", "ORENJI", "Joy", "EVO", "HDTVO",
+    "IMMERSE", "FQM", "SKGTV", "SNEAkY", "TLA", "2HD", "FTP", "ORENJI", "EVO", "HDTVO",
 ];
 
 /// A known group in a name, after its season or episode ("S04E02", "S04"; the show's and
@@ -231,8 +232,9 @@ pub fn read(name: &str) -> Info {
             let l = g.to_lowercase();
             !NOT_AFTER_DASH.contains(&l.as_str()) && (l == "rarbg" || !SITES.contains(&l.as_str()))
         })
-        .or_else(|| bracket_group(&whole))
+        // (a known group is sure; a bracket at the end may be some site's or uploader's tag)
         .or_else(|| known_group(&whole))
+        .or_else(|| bracket_group(&whole))
         .or_else(|| group_without_dash(&whole))
         .filter(|g| !g.chars().all(|c| c.is_ascii_digit()));
     let cam = ["cam", "camrip", "hdcam", "ts", "hdts", "telesync", "tc", "telecine"].iter().any(|x| has(x));
@@ -851,6 +853,8 @@ mod cut_names {
         assert_eq!(read("Orphan Black (2013) Season 4 S04 + Extras (1080p BluRay x265 HEVC 10bit AAC 5 1 English+German RCVR) [QxR]").group.as_deref(), Some("QxR"));
         assert_eq!(read("Show S01E02 1080p WEB H264 [eztv]").group, None);
         assert_eq!(read("Show S01E02 WEB H264 [1080p]").group, None);
+        // a known group before a bracket at the end (that may be anyone's tag)
+        assert_eq!(read("Show S01E02 1080p WEB H264 KILLERS [someuploader]").group.as_deref(), Some("KILLERS"));
         // after a dash, yet no group
         assert_eq!(read("Show.S01E02.1080p.WEB-DL").group, None);
         assert_eq!(read("Show.S01E02.1080p.BluRay.DTS-HD").group, None);
