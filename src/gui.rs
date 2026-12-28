@@ -449,7 +449,9 @@ fn season_options(hunt: &Hunt, season: u32, prefs: &episodist::release::Prefs) -
     let ranked = episodist::release::ranked(found, show, language.as_deref(), season, &numbers, &episodist::release::any_quality(prefs));
     let mut out: Vec<SeasonOption> = Vec::new();
     for c in &ranked {
-        let (Some(g), Some(q)) = (c.info.group.clone(), c.info.quality) else { continue };
+        // (a release without a group in its name: its own option, "" for the group)
+        let Some(q) = c.info.quality else { continue };
+        let g = c.info.group.clone().unwrap_or_default();
         if out.iter().any(|o| o.group.eq_ignore_ascii_case(&g) && o.quality == q) {
             continue;
         }
@@ -464,7 +466,7 @@ fn season_options(hunt: &Hunt, season: u32, prefs: &episodist::release::Prefs) -
 }
 
 fn same_option(c: &episodist::release::Candidate, group: &str, quality: &str) -> bool {
-    c.info.quality == Some(quality) && c.info.group.as_deref().is_some_and(|g| g.eq_ignore_ascii_case(group))
+    c.info.quality == Some(quality) && c.info.group.as_deref().unwrap_or("").eq_ignore_ascii_case(group)
 }
 
 fn option_has(c: &episodist::release::Candidate, episode: u32) -> bool {
@@ -745,6 +747,13 @@ fn hunt_seasons(
             };
             match p.find_episode(&w) {
                 Ok(found) => {
+                    // in the log: what the sources gave, and why each is left out (any quality)
+                    let loose = episodist::release::any_quality(prefs);
+                    crate::log(&format!("hunt {} S{season:02}: {} found", show.name, found.len()));
+                    for r in &found {
+                        let why = episodist::release::why_not(r, &show.name, show.language.as_deref(), season, &numbers, &loose).unwrap_or_else(|| "candidate".into());
+                        crate::log(&format!("  {} [{} MB, {} seeders] {why}", r.title, r.size / 1_000_000, r.seeders.unwrap_or(-1)));
+                    }
                     let mut choice = episodist::release::choose(&found, &show.name, show.language.as_deref(), season, &numbers, &prefs, groups.get(&season).map(String::as_str));
                     // nothing whole in an allowed quality: the best there is (said as a doubt)
                     if matches!(choice, episodist::release::Choice::Incomplete { .. }) {
@@ -4322,7 +4331,10 @@ impl RenameWindow {
                             let taken = option_releases(hunt, &ranked, &option);
                             episodes_to_get += taken.len();
                             // the release: the season's others to choose from
-                            let label = |o: &SeasonOption| format!("{} ({}), {} {} {}", o.group, o.desc, o.count, tr("z", "of"), episodes_of(missing.len()));
+                            let label = |o: &SeasonOption| {
+                                let group = if o.group.is_empty() { tr("bez skupiny", "no group") } else { o.group.as_str() };
+                                format!("{group} ({}), {} {} {}", o.desc, o.count, tr("z", "of"), episodes_of(missing.len()))
+                            };
                             // (a usual drop-down: in a dialog it need not blend in)
                             let labels: Vec<String> = options.iter().map(label).collect();
                             let at = options.iter().position(|o| *o == option);

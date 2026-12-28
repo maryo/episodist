@@ -286,6 +286,49 @@ pub fn candidates(found: &[Release], show: &str, original: Option<&str>, season:
         .collect()
 }
 
+/// Why a release found is no candidate (None: it is one): for the log, to see what a source
+/// gives and what is left out.
+pub fn why_not(r: &Release, show: &str, original: Option<&str>, season: u32, wanted: &[u32], prefs: &Prefs) -> Option<String> {
+    let info = read(&r.title);
+    let Some(quality) = info.quality else { return Some("no quality read".into()) };
+    let show_n = norm(show);
+    if !info.show.as_deref().is_some_and(|s| {
+        let s = norm(s);
+        s == show_n || s.trim_start_matches("the ") == show_n.trim_start_matches("the ")
+    }) {
+        return Some(format!("show read as {:?}", info.show));
+    }
+    if info.season != Some(season) {
+        return Some(format!("season read as {:?}", info.season));
+    }
+    if !(info.is_season_pack() || info.episodes.iter().any(|e| wanted.contains(e))) {
+        return Some(format!("episodes {:?} not wanted", info.episodes));
+    }
+    if info.sound_rank(&prefs.sounds, original).is_none() {
+        return Some("sound not allowed".into());
+    }
+    if info.cam {
+        return Some("cam".into());
+    }
+    if info.group.as_deref().is_some_and(|g| prefs.avoided_groups.iter().any(|a| a.eq_ignore_ascii_case(g))) {
+        return Some("group avoided".into());
+    }
+    if r.seeders.is_some_and(|s| s <= 0) {
+        return Some("no seeders".into());
+    }
+    let count = if info.is_season_pack() { wanted.len().max(1) as i64 } else { info.episodes.len().max(1) as i64 };
+    if r.size > 0 && r.size / 1_000_000 < least_mb(quality) * count {
+        return Some(format!("too small ({} MB)", r.size / 1_000_000));
+    }
+    if !prefs.qualities.iter().any(|q| q == quality) {
+        return Some(format!("quality {quality} not allowed"));
+    }
+    if info.group.is_none() {
+        return Some("candidate, no group".into());
+    }
+    None
+}
+
 /// How good a candidate is within its quality (higher is better): one that comes (enough
 /// seeders) first; then the group wanted, preferred groups, source, codec (with its bit depth,
 /// as listed), original sound, seeders.

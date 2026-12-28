@@ -378,7 +378,21 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         };
         log(&format!("window: {} path(s), package identity: {}", paths.len(), has_package_identity()));
-        return match gui::run(paths, config_path) {
+        let result = gui::run(paths, config_path);
+        log(&format!("window: closed ({})", if result.is_ok() { "ok" } else { "error" }));
+        // the window is gone: the process ends; should something hold it (a thread at the end,
+        // seen once: the process stayed without a window), it is ended anyway after 5 seconds
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            log("window: the process did not end, ended now");
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetCurrentProcess() -> isize;
+                fn TerminateProcess(process: isize, code: u32) -> i32;
+            }
+            unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+        });
+        return match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 // started from Explorer there is no console to say it in: a message box, and the log
