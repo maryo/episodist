@@ -4994,13 +4994,17 @@ impl Component for RenameWindow {
                 ensure_agent();
             }
             loop {
-                let mut state = episodist::queue::state();
-                // jobs on the queue and the process gone (it fell): started again at once
-                if state.is_none() && !episodist::queue::load().is_empty() && ensure_agent() {
-                    state = episodist::queue::state();
+                // listened to while it runs: its states as they change (no asking every second)
+                let listened = episodist::queue::listen(&mut |jobs| {
+                    let _ = tick.clone().complete(Msg::AgentState(Arc::new(Mutex::new(Some(Some(jobs))))));
+                });
+                // it does not run (or stopped): said so; jobs on the queue: started again
+                let _ = tick.clone().complete(Msg::AgentState(Arc::new(Mutex::new(Some(None)))));
+                if !episodist::queue::load().is_empty() {
+                    ensure_agent();
                 }
-                let _ = tick.clone().complete(Msg::AgentState(Arc::new(Mutex::new(Some(state)))));
-                std::thread::sleep(std::time::Duration::from_secs(1));
+                // (not running: looked for again in a moment, it starts when a download is sent)
+                std::thread::sleep(std::time::Duration::from_secs(if listened.is_ok() { 1 } else { 2 }));
             }
         }));
         me

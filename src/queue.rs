@@ -111,6 +111,24 @@ pub fn state() -> Option<Vec<JobState>> {
     agent().get(&format!("{}/state", base()?)).call().ok()?.into_json().ok()
 }
 
+/// Listens to the process: `told` gets its jobs' states at once and at each change, until the
+/// connection ends (the process stopped). Err: it does not run.
+pub fn listen(told: &mut dyn FnMut(Vec<JobState>)) -> Result<()> {
+    use std::io::BufRead as _;
+    // (no time limit on reading: the answer goes on for as long as the process runs)
+    let listening = ureq::AgentBuilder::new().timeout_connect(std::time::Duration::from_secs(5)).build();
+    let r = listening.get(&format!("{}/events", base().context("the downloading process does not run")?)).call().context("the downloading process does not answer")?;
+    for line in std::io::BufReader::new(r.into_reader()).lines() {
+        let line = line?;
+        if let Some(data) = line.strip_prefix("data: ")
+            && let Ok(jobs) = serde_json::from_str(data)
+        {
+            told(jobs);
+        }
+    }
+    Ok(())
+}
+
 /// Whether the process runs (answers).
 pub fn running() -> bool {
     state().is_some()

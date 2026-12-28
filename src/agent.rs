@@ -102,6 +102,44 @@ impl Shared {
 
 }
 
+/// Each change of the jobs' states (counted), and a wake-up for the windows listening for them.
+static CHANGES: Mutex<u64> = Mutex::new(0);
+static CHANGED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Something about the jobs changed: told to the windows listening.
+fn changed() {
+    *CHANGES.lock().unwrap() += 1;
+    CHANGED.notify_all();
+}
+
+/// Tells a window the jobs' states as they change (Server-Sent Events): the state at once, then
+/// at each change; a ping now and then (a window gone ends this).
+fn events(mut out: std::net::TcpStream, shared: &Arc<Mutex<Shared>>) -> std::io::Result<()> {
+    write!(out, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n")?;
+    let mut last = String::new();
+    let mut seen = u64::MAX;
+    loop {
+        let now = *CHANGES.lock().unwrap();
+        if now != seen {
+            seen = now;
+            let state = serde_json::to_string(&shared.lock().unwrap().states()).unwrap_or_default();
+            if state != last {
+                write!(out, "data: {state}\n\n")?;
+                out.flush()?;
+                last = state;
+            }
+        }
+        // a change, or a ping after a while (to notice a window gone)
+        let changes = CHANGES.lock().unwrap();
+        let (changes, waited) = CHANGED.wait_timeout_while(changes, Duration::from_secs(15), |c| *c == seen).unwrap();
+        drop(changes);
+        if waited.timed_out() {
+            write!(out, ": ping\n\n")?;
+            out.flush()?;
+        }
+    }
+}
+
 /// Runs the process: None when another one runs already (this one then just ends).
 pub(crate) fn run() -> anyhow::Result<()> {
     let dir = queue::dir().ok_or_else(|| anyhow::anyhow!("no folder for downloads"))?;
@@ -310,12 +348,20 @@ fn work(shared: &Arc<Mutex<Shared>>) {
         let next = {
             let mut s = shared.lock().unwrap();
             // (failed ones stay: tried again or cancelled by hand)
+            let before = s.entries.len();
             s.entries.retain(|e| matches!(e.state.status, Status::Failed(_)) || e.ended.is_none_or(|t| t.elapsed() < Duration::from_secs(600)));
+            if s.entries.len() != before {
+                changed();
+            }
             let now = Instant::now();
             // (one waiting to be tried again: how long still, said in its state)
             for e in s.entries.iter_mut() {
-                if let (Status::Retrying { why, .. }, Some(at)) = (&e.state.status, e.retry_at) {
-                    e.state.status = Status::Retrying { why: why.clone(), in_secs: at.saturating_duration_since(now).as_secs() };
+                if let (Status::Retrying { why, in_secs }, Some(at)) = (&e.state.status, e.retry_at) {
+                    let left = at.saturating_duration_since(now).as_secs();
+                    if left != *in_secs {
+                        e.state.status = Status::Retrying { why: why.clone(), in_secs: left };
+                        changed();
+                    }
                 }
             }
             // of the ready ones: the show first queued, and of its jobs the lowest season and
@@ -344,12 +390,16 @@ fn work(shared: &Arc<Mutex<Shared>>) {
                 }
                 e.state.status = status;
             }
+            drop(s);
+            changed();
         };
         let set_release = |title: &str| {
             let mut s = shared.lock().unwrap();
             if let Some(e) = s.entries.iter_mut().find(|e| e.job.keys == keys && e.state.status.is_running()) {
                 e.state.release = title.to_string();
             }
+            drop(s);
+            changed();
         };
         // the subtitles wanted: fetched by a thread of their own as each episode plays
         let subs = subtitle_worker(&job);
@@ -490,6 +540,10 @@ fn serve(stream: std::net::TcpStream, shared: &Arc<Mutex<Shared>>) -> std::io::R
     }
     let mut body = vec![0u8; length.min(16 << 20)];
     reader.read_exact(&mut body)?;
+    // listened to: the states as they change, for as long as the window stays
+    if method == "GET" && path == "/events" {
+        return events(stream, shared);
+    }
     let answer: Result<String, String> = (|| {
         let mut s = shared.lock().unwrap();
         match (method.as_str(), path.as_str()) {
@@ -533,6 +587,7 @@ fn serve(stream: std::net::TcpStream, shared: &Arc<Mutex<Shared>>) -> std::io::R
             _ => Err("not found".into()),
         }
     })();
+    changed();
     let (status, text) = match answer {
         Ok(t) => ("200 OK", t),
         Err(e) => ("400 Bad Request", serde_json::json!({ "error": e }).to_string()),
