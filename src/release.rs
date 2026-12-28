@@ -221,9 +221,12 @@ pub fn read(name: &str) -> Info {
         regex::Regex::new(r"(?i)(-(RP|1|NZBGeek|Obfuscated|Scrambled|sample|Pre|postbot|xpost|Rakuv[a-z0-9]*|WhiteRev|BUYMORE|AsRequested|AlternativeToRequested|GEROV|Z0iDS3N|Chamele0n|4P|4Planet|AlteZachen|RePACKPOST))+(\s*(\[[^\]]*\]|\([^)]*\)))?(\.(mkv|mp4|avi))?\s*$").unwrap()
     });
     let whole = JUNK.replace(whole.trim(), "");
+    // (what follows a dash yet is no group: "WEB-DL", "DTS-HD", "DTS-X", "AAC-EN", "10-bit")
+    const NOT_AFTER_DASH: &[&str] = &["dl", "hd", "ma", "x", "es", "en", "cat", "ger", "fra", "fre", "ita", "bit", "rip", "dts", "aac", "ac3", "mkv"];
     let group = GROUP
         .captures(whole.trim())
         .map(|c| c[1].to_string())
+        .filter(|g| !NOT_AFTER_DASH.contains(&g.to_lowercase().as_str()))
         .or_else(|| bracket_group(&whole))
         .or_else(|| known_group(&whole))
         .or_else(|| group_without_dash(&whole))
@@ -844,6 +847,10 @@ mod cut_names {
         assert_eq!(read("Orphan Black (2013) Season 4 S04 + Extras (1080p BluRay x265 HEVC 10bit AAC 5 1 English+German RCVR) [QxR]").group.as_deref(), Some("QxR"));
         assert_eq!(read("Show S01E02 1080p WEB H264 [eztv]").group, None);
         assert_eq!(read("Show S01E02 WEB H264 [1080p]").group, None);
+        // after a dash, yet no group
+        assert_eq!(read("Show.S01E02.1080p.WEB-DL").group, None);
+        assert_eq!(read("Show.S01E02.1080p.BluRay.DTS-HD").group, None);
+        assert_eq!(read("Show.S01E02.1080p.WEB-DL.x264-NTb").group.as_deref(), Some("NTb"));
     }
 
     #[test]
