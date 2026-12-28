@@ -1053,6 +1053,8 @@ struct NewShow {
     error: Option<String>,
     /// Subtitles not wanted with the episodes (unchecked)
     no_subtitles: bool,
+    /// Changes of the text so far: a search waits for a pause in typing (the latest change only)
+    typed: u64,
 }
 
 /// Looking for a season's missing episodes (key: the show's TVmaze id and the season).
@@ -1528,6 +1530,8 @@ enum Msg {
     HuntCheck((u64, u32, u32), bool),
     /// The dialog's "with subtitles" checked or not
     NewShowSubtitles(bool),
+    /// A pause in typing after the text's change so many (searched when it is still the latest)
+    NewShowPause(u64),
     /// A missing episode's subtitles (in a language) checked or not
     HuntSubtitles((u64, u32, u32), String, bool),
     /// Another release chosen for a missing episode (its title): for that one alone
@@ -5413,7 +5417,22 @@ impl Component for RenameWindow {
             }
             Msg::NewShowText(t) => {
                 let Some(n) = &mut self.new_show else { return };
-                n.text = t.clone();
+                n.text = t;
+                // searched after a pause in typing (300 ms), not after every letter
+                n.typed += 1;
+                let typed = n.typed;
+                let report = context.completion();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    let _ = report.complete(Msg::NewShowPause(typed));
+                });
+            }
+            Msg::NewShowPause(typed) => {
+                let Some(n) = &self.new_show else { return };
+                if n.typed != typed {
+                    return;
+                }
+                let t = n.text.clone();
                 // TVmaze asked for shows of that name (a few letters at least)
                 if t.trim().chars().count() >= 2
                     && let Some(engine) = self.any_engine()
