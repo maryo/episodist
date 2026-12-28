@@ -348,177 +348,244 @@ fn what(keys: &[Key]) -> String {
     keys.iter().map(|k| format!("{}×{:02}", k.1, k.2)).collect::<Vec<_>>().join(", ")
 }
 
+/// A download going on its own thread.
+struct Running {
+    keys: Vec<Key>,
+    control: Arc<Control>,
+    since: Instant,
+    thread: std::thread::JoinHandle<()>,
+}
+
+/// The downloads, several at once when the line has room: the first one (the lowest episode)
+/// goes as fast as it can, those started beside it only get what it leaves of the line.
 fn work(shared: &Arc<Mutex<Shared>>) {
+    // (at most this many at once)
+    const MOST: usize = 3;
+    // the line's speed (B/s): the most all of them together reached, slowly forgotten
+    let mut line: f64 = 0.0;
+    let mut running: Vec<Running> = Vec::new();
     loop {
-        // the next one waiting; the ended ones kept ten minutes (for the windows to see)
-        let next = {
-            let mut s = shared.lock().unwrap();
-            // (failed ones stay: tried again or cancelled by hand)
-            let before = s.entries.len();
-            s.entries.retain(|e| matches!(e.state.status, Status::Failed(_)) || e.ended.is_none_or(|t| t.elapsed() < Duration::from_secs(600)));
-            if s.entries.len() != before {
-                changed();
+        running.retain(|r| !r.thread.is_finished());
+        let next = next_ready(shared);
+        let rates: Vec<f64> = {
+            let s = shared.lock().unwrap();
+            running
+                .iter()
+                .map(|r| match s.entries.iter().find(|e| e.job.keys == r.keys).map(|e| &e.state.status) {
+                    Some(Status::Going(g)) => g.rate.max(0) as f64,
+                    _ => 0.0,
+                })
+                .collect()
+        };
+        let total: f64 = rates.iter().sum();
+        // (each half second: about half of it forgotten in six minutes)
+        line = (line * 0.999).max(total);
+        // the first one unlimited; the others share what it leaves (a fifth more than the line
+        // is known to take: a faster line is found out), never under 256 kB/s
+        if let Some(first) = running.first() {
+            first.control.limit.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        if running.len() > 1 {
+            let left = (line * 1.2 - rates[0]).max(256e3) / (running.len() - 1) as f64;
+            for r in running.iter().skip(1) {
+                r.control.limit.store(left as i64, std::sync::atomic::Ordering::Relaxed);
             }
-            let now = Instant::now();
-            // (one waiting to be tried again: how long still, said in its state)
-            for e in s.entries.iter_mut() {
-                if let (Status::Retrying { why, in_secs }, Some(at)) = (&e.state.status, e.retry_at) {
-                    let left = at.saturating_duration_since(now).as_secs();
-                    if left != *in_secs {
-                        e.state.status = Status::Retrying { why: why.clone(), in_secs: left };
-                        changed();
-                    }
+        }
+        // another one started: none running; or room (they have had time to get going, and
+        // take little of the line, or little at all)
+        let room = running.is_empty() || (running.len() < MOST && running.iter().all(|r| r.since.elapsed() >= Duration::from_secs(45)) && (total < 0.6 * line || total < 2e6));
+        if let (true, Some((job, control))) = (room, next) {
+            {
+                // (going: not ready any more)
+                let mut s = shared.lock().unwrap();
+                if let Some(e) = s.entries.iter_mut().find(|e| e.job.keys == job.keys && e.state.status.is_running()) {
+                    e.state.status = Status::Going(download::Progress::default());
                 }
             }
-            // of the ready ones: the show first queued, and of its jobs the lowest season and
-            // episode (an episode further on waits for those before it, whenever it was sent)
-            let ready = |e: &Entry| matches!(e.state.status, Status::Waiting) || matches!(e.state.status, Status::Retrying { .. }) && e.retry_at.is_none_or(|t| t <= now);
-            let first = s.entries.iter().find(|e| ready(e)).map(|e| e.job.show.clone());
-            first
-                .and_then(|show| {
-                    s.entries
-                        .iter()
-                        .filter(|e| ready(e) && e.job.show == show)
-                        .min_by_key(|e| e.job.keys.iter().map(|k| (k.1, k.2)).min().unwrap_or((u32::MAX, u32::MAX)))
-                })
-                .map(|e| (e.job.clone(), e.control.clone()))
-        };
-        let Some((job, control)) = next else {
-            std::thread::sleep(Duration::from_millis(500));
+            changed();
+            let keys = job.keys.clone();
+            let shared2 = shared.clone();
+            let c = control.clone();
+            let thread = std::thread::spawn(move || run_job(&shared2, job, c));
+            running.push(Running { keys, control, since: Instant::now(), thread });
+            continue;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// The next job to start: of the ready ones, the show first queued, and of its jobs the
+/// lowest season and episode. (Ended ones dropped after ten minutes, the countdowns of those
+/// waiting to be tried again told.)
+fn next_ready(shared: &Arc<Mutex<Shared>>) -> Option<(Job, Arc<Control>)> {
+    {
+        let mut s = shared.lock().unwrap();
+        // (failed ones stay: tried again or cancelled by hand)
+        let before = s.entries.len();
+        s.entries.retain(|e| matches!(e.state.status, Status::Failed(_)) || e.ended.is_none_or(|t| t.elapsed() < Duration::from_secs(600)));
+        if s.entries.len() != before {
+            changed();
+        }
+        let now = Instant::now();
+        // (one waiting to be tried again: how long still, said in its state)
+        for e in s.entries.iter_mut() {
+            if let (Status::Retrying { why, in_secs }, Some(at)) = (&e.state.status, e.retry_at) {
+                let left = at.saturating_duration_since(now).as_secs();
+                if left != *in_secs {
+                    e.state.status = Status::Retrying { why: why.clone(), in_secs: left };
+                    changed();
+                }
+            }
+        }
+        // of the ready ones: the show first queued, and of its jobs the lowest season and
+        // episode (an episode further on waits for those before it, whenever it was sent)
+        let ready = |e: &Entry| matches!(e.state.status, Status::Waiting) || matches!(e.state.status, Status::Retrying { .. }) && e.retry_at.is_none_or(|t| t <= now);
+        let first = s.entries.iter().find(|e| ready(e)).map(|e| e.job.show.clone());
+        first
+            .and_then(|show| {
+                s.entries
+                    .iter()
+                    .filter(|e| ready(e) && e.job.show == show)
+                    .min_by_key(|e| e.job.keys.iter().map(|k| (k.1, k.2)).min().unwrap_or((u32::MAX, u32::MAX)))
+            })
+            .map(|e| (e.job.clone(), e.control.clone()))
+    }
+}
+
+/// Downloads one job (its release, else the others that may stand in for it), telling how it
+/// goes in its state.
+fn run_job(shared: &Arc<Mutex<Shared>>, job: Job, control: Arc<Control>) {
+    let keys = job.keys.clone();
+    let set = |status: Status| {
+        let mut s = shared.lock().unwrap();
+        if let Some(e) = s.entries.iter_mut().find(|e| e.job.keys == keys && e.state.status.is_running()) {
+            if !status.is_running() {
+                e.ended = Some(Instant::now());
+            }
+            e.state.status = status;
+        }
+        drop(s);
+        changed();
+    };
+    let set_release = |title: &str| {
+        let mut s = shared.lock().unwrap();
+        if let Some(e) = s.entries.iter_mut().find(|e| e.job.keys == keys && e.state.status.is_running()) {
+            e.state.release = title.to_string();
+        }
+        drop(s);
+        changed();
+    };
+    // the subtitles wanted: fetched by a thread of their own as each episode plays
+    let subs = subtitle_worker(&job);
+    let seen: std::cell::RefCell<std::collections::HashSet<PathBuf>> = Default::default();
+    let told_files = std::cell::Cell::new(false);
+    // the release, then those to try instead when its sound is not the one wanted
+    let mut set_aside: Vec<PathBuf> = Vec::new();
+    let mut outcome: Option<Result<(String, download::Outcome), String>> = None;
+    // (one failing for a while: the job is tried again later, not failed)
+    let mut transient = false;
+    // (a release whose files were in error, fixed: tried again at once, once)
+    let mut fixed = false;
+    let releases: Vec<_> = std::iter::once(job.release.clone()).chain(job.alternatives.iter().cloned()).collect();
+    let mut at = 0;
+    while let Some(release) = releases.get(at).cloned() {
+        at += 1;
+        set_release(&release.title);
+        episodist::log(&format!("download: {} {}: {} ({} MB)", job.show, what(&keys), release.title, release.size / 1_000_000));
+        let Some(source) = download::Source::of(&release) else {
+            outcome = Some(Err("the release has no link".into()));
             continue;
         };
-        let keys = job.keys.clone();
-        let set = |status: Status| {
-            let mut s = shared.lock().unwrap();
-            if let Some(e) = s.entries.iter_mut().find(|e| e.job.keys == keys && e.state.status.is_running()) {
-                if !status.is_running() {
-                    e.ended = Some(Instant::now());
+        let progress = |g: &download::Progress| {
+            if let Some(tx) = &subs {
+                // (once: the torrent's files known)
+                if !g.files.is_empty() && !told_files.replace(true) {
+                    let _ = tx.send(SubsTask::Files(g.files.iter().map(|(p, _, _)| p.clone()).collect()));
                 }
-                e.state.status = status;
-            }
-            drop(s);
-            changed();
-        };
-        let set_release = |title: &str| {
-            let mut s = shared.lock().unwrap();
-            if let Some(e) = s.entries.iter_mut().find(|e| e.job.keys == keys && e.state.status.is_running()) {
-                e.state.release = title.to_string();
-            }
-            drop(s);
-            changed();
-        };
-        // the subtitles wanted: fetched by a thread of their own as each episode plays
-        let subs = subtitle_worker(&job);
-        let seen: std::cell::RefCell<std::collections::HashSet<PathBuf>> = Default::default();
-        let told_files = std::cell::Cell::new(false);
-        // the release, then those to try instead when its sound is not the one wanted
-        let mut set_aside: Vec<PathBuf> = Vec::new();
-        let mut outcome: Option<Result<(String, download::Outcome), String>> = None;
-        // (one failing for a while: the job is tried again later, not failed)
-        let mut transient = false;
-        // (a release whose files were in error, fixed: tried again at once, once)
-        let mut fixed = false;
-        let releases: Vec<_> = std::iter::once(job.release.clone()).chain(job.alternatives.iter().cloned()).collect();
-        let mut at = 0;
-        while let Some(release) = releases.get(at).cloned() {
-            at += 1;
-            set_release(&release.title);
-            episodist::log(&format!("download: {} {}: {} ({} MB)", job.show, what(&keys), release.title, release.size / 1_000_000));
-            let Some(source) = download::Source::of(&release) else {
-                outcome = Some(Err("the release has no link".into()));
-                continue;
-            };
-            let progress = |g: &download::Progress| {
-                if let Some(tx) = &subs {
-                    // (once: the torrent's files known)
-                    if !g.files.is_empty() && !told_files.replace(true) {
-                        let _ = tx.send(SubsTask::Files(g.files.iter().map(|(p, _, _)| p.clone()).collect()));
-                    }
-                    for p in &g.playable {
-                        if seen.borrow_mut().insert(p.clone()) {
-                            let _ = tx.send(SubsTask::Plays(p.clone(), release.title.clone()));
-                        }
+                for p in &g.playable {
+                    if seen.borrow_mut().insert(p.clone()) {
+                        let _ = tx.send(SubsTask::Plays(p.clone(), release.title.clone()));
                     }
                 }
-                set(Status::Going(g.clone()));
-            };
-            let got = download::download(&source, &release.title, &job.show, &job.targets, &job.languages, &job.sound, &progress, &control);
-            match got {
-                Ok(done) => {
-                    outcome = Some(Ok((release.title.clone(), done)));
-                    break;
-                }
-                Err(e) if e.downcast_ref::<download::FilesFixed>().is_some() && !fixed => {
-                    fixed = true;
-                    at -= 1;
+            }
+            set(Status::Going(g.clone()));
+        };
+        let got = download::download(&source, &release.title, &job.show, &job.targets, &job.languages, &job.sound, &progress, &control);
+        match got {
+            Ok(done) => {
+                outcome = Some(Ok((release.title.clone(), done)));
+                break;
+            }
+            Err(e) if e.downcast_ref::<download::FilesFixed>().is_some() && !fixed => {
+                fixed = true;
+                at -= 1;
+                outcome = Some(Err(format!("{e:#}")));
+            }
+            Err(e) => match e.downcast_ref::<download::NoSound>() {
+                Some(n) => {
+                    set_aside.extend(n.kept.iter().cloned());
                     outcome = Some(Err(format!("{e:#}")));
                 }
-                Err(e) => match e.downcast_ref::<download::NoSound>() {
-                    Some(n) => {
-                        set_aside.extend(n.kept.iter().cloned());
-                        outcome = Some(Err(format!("{e:#}")));
-                    }
-                    None => {
-                        transient = download::is_transient(&e);
-                        outcome = Some(Err(format!("{e:#}")));
-                        break;
-                    }
-                },
-            }
+                None => {
+                    transient = download::is_transient(&e);
+                    outcome = Some(Err(format!("{e:#}")));
+                    break;
+                }
+            },
         }
-        download::discard(&set_aside);
-        if control.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            episodist::log(&format!("download: {} {}: cancelled", job.show, what(&keys)));
-            set(Status::Cancelled);
-        } else {
-            match outcome {
-                Some(Ok((title, done))) => {
-                    // what they were released as (the group for the season's next ones, the
-                    // subtitles that fit), as for files renamed
-                    let moves: Vec<(PathBuf, PathBuf)> = done
-                        .files
-                        .iter()
-                        .filter(|f| f.extension().is_some_and(|e| matches!(e.to_string_lossy().to_lowercase().as_str(), "mkv" | "mp4" | "avi" | "m4v" | "ts" | "mov" | "wmv")))
-                        .map(|f| {
-                            let ext = f.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
-                            (f.with_file_name(format!("{title}.{ext}")), f.clone())
-                        })
-                        .collect();
-                    episodist::origins::remember(&moves);
-                    if let Some(tx) = &subs {
-                        let _ = tx.send(SubsTask::Whole(moves.iter().map(|(_, v)| v.clone()).collect(), title.clone()));
-                    }
-                    set(Status::Done);
-                    episodist::log(&format!("download: {} {}: done ({title})", job.show, what(&keys)));
-                    shared.lock().unwrap().finished.push(format!("{} {}", job.show, what(&keys)));
-                }
-                // a short outage: again in 5, then 10 seconds; then failed, saying who did not answer
-                Some(Err(e)) if transient && retry_in(&shared.lock().unwrap(), &keys).is_some() => {
-                    let mut s = shared.lock().unwrap();
-                    if let (Some(secs), Some(entry)) = (retry_in(&s, &keys), s.entries.iter_mut().find(|x| x.job.keys == keys && x.state.status.is_running())) {
-                        entry.tries += 1;
-                        entry.retry_at = Some(Instant::now() + Duration::from_secs(secs));
-                        episodist::log(&format!("download: {} {}: again in {secs} s ({e})", job.show, what(&keys)));
-                        entry.state.status = Status::Retrying { why: e, in_secs: secs };
-                    }
-                }
-                Some(Err(e)) => {
-                    let e = if transient {
-                        // the link goes through Prowlarr (its own address), else to the source
-                        let prowlarr = job.release.download_url.as_deref().is_some_and(|u| u.contains("/download?"));
-                        format!("{}: {e}", if prowlarr { "Prowlarr does not answer" } else { "the source does not answer" })
-                    } else {
-                        e
-                    };
-                    episodist::log(&format!("download: {} {}: failed: {e}", job.show, what(&keys)));
-                    shared.lock().unwrap().failed.push(format!("{} {}: {e}", job.show, what(&keys)));
-                    set(Status::Failed(e));
-                }
-                None => set(Status::Failed("nothing to download".into())),
-            }
-        }
-        shared.lock().unwrap().save();
     }
+    download::discard(&set_aside);
+    if control.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        episodist::log(&format!("download: {} {}: cancelled", job.show, what(&keys)));
+        set(Status::Cancelled);
+    } else {
+        match outcome {
+            Some(Ok((title, done))) => {
+                // what they were released as (the group for the season's next ones, the
+                // subtitles that fit), as for files renamed
+                let moves: Vec<(PathBuf, PathBuf)> = done
+                    .files
+                    .iter()
+                    .filter(|f| f.extension().is_some_and(|e| matches!(e.to_string_lossy().to_lowercase().as_str(), "mkv" | "mp4" | "avi" | "m4v" | "ts" | "mov" | "wmv")))
+                    .map(|f| {
+                        let ext = f.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+                        (f.with_file_name(format!("{title}.{ext}")), f.clone())
+                    })
+                    .collect();
+                episodist::origins::remember(&moves);
+                if let Some(tx) = &subs {
+                    let _ = tx.send(SubsTask::Whole(moves.iter().map(|(_, v)| v.clone()).collect(), title.clone()));
+                }
+                set(Status::Done);
+                episodist::log(&format!("download: {} {}: done ({title})", job.show, what(&keys)));
+                shared.lock().unwrap().finished.push(format!("{} {}", job.show, what(&keys)));
+            }
+            // a short outage: again in 5, then 10 seconds; then failed, saying who did not answer
+            Some(Err(e)) if transient && retry_in(&shared.lock().unwrap(), &keys).is_some() => {
+                let mut s = shared.lock().unwrap();
+                if let (Some(secs), Some(entry)) = (retry_in(&s, &keys), s.entries.iter_mut().find(|x| x.job.keys == keys && x.state.status.is_running())) {
+                    entry.tries += 1;
+                    entry.retry_at = Some(Instant::now() + Duration::from_secs(secs));
+                    episodist::log(&format!("download: {} {}: again in {secs} s ({e})", job.show, what(&keys)));
+                    entry.state.status = Status::Retrying { why: e, in_secs: secs };
+                }
+            }
+            Some(Err(e)) => {
+                let e = if transient {
+                    // the link goes through Prowlarr (its own address), else to the source
+                    let prowlarr = job.release.download_url.as_deref().is_some_and(|u| u.contains("/download?"));
+                    format!("{}: {e}", if prowlarr { "Prowlarr does not answer" } else { "the source does not answer" })
+                } else {
+                    e
+                };
+                episodist::log(&format!("download: {} {}: failed: {e}", job.show, what(&keys)));
+                shared.lock().unwrap().failed.push(format!("{} {}: {e}", job.show, what(&keys)));
+                set(Status::Failed(e));
+            }
+            None => set(Status::Failed("nothing to download".into())),
+        }
+    }
+    shared.lock().unwrap().save();
 }
 
 /// When a job failing for a while is tried again (seconds): 5, then 10; None after that.

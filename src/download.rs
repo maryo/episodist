@@ -98,6 +98,8 @@ pub struct Control {
     pub pause: std::sync::atomic::AtomicBool,
     pub stop: std::sync::atomic::AtomicBool,
     pub cancel: std::sync::atomic::AtomicBool,
+    /// The most it may download (B/s; 0: no limit): another download goes first
+    pub limit: std::sync::atomic::AtomicI64,
 }
 
 impl Control {
@@ -482,6 +484,8 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
     std::fs::create_dir_all(&work)?;
     let mut pack = SettingsPack::new();
     pack.set_bool(settings::bools::ENABLE_DHT, true)?;
+    // (any free port: other downloads run beside it, each its own session)
+    pack.set_str(settings::strings::LISTEN_INTERFACES, "0.0.0.0:0,[::]:0")?;
     let manager = SessionManager::start(&pack)?;
     let source = match source {
         Source::Url(u) => fetch_torrent(u)?,
@@ -598,6 +602,7 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
         true => Vec::new(),
     };
     let mut paused = false;
+    let mut limited = 0i64;
     // the files sharing pieces with those wanted, let in when the last bytes do not come
     let mut neighbours: Vec<usize> = Vec::new();
     loop {
@@ -616,6 +621,11 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
                 }
             }
             bail!("stopped");
+        }
+        let limit = control.limit.load(std::sync::atomic::Ordering::Relaxed);
+        if limit != limited {
+            limited = limit;
+            let _ = handle.set_download_limit(limit.clamp(0, i64::from(i32::MAX)) as i32);
         }
         let pause = Control::get(&control.pause);
         if pause != paused {
