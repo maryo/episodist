@@ -50,34 +50,16 @@ fun SearchScreen(pc: Pc, open: (Show) -> Unit) {
         busy = false
     }
     Column(Modifier.fillMaxSize()) {
-        // the system's search field (as the Play store's, Files'): a pill
-        Surface(
-            shape = SearchBarDefaults.inputFieldShape,
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).fillMaxWidth(),
-        ) {
-            SearchBarDefaults.InputField(
-                query = text,
-                onQueryChange = { text = it },
-                onSearch = { focus.clearFocus() },
-                expanded = false,
-                onExpandedChange = {},
-                placeholder = { Text(stringResource(R.string.search_hint)) },
-                leadingIcon = { Icon(Icons.Filled.Search, null) },
-                trailingIcon = { if (busy) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp) },
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
+        SearchField(text, { text = it }, stringResource(R.string.search_hint), busy)
         val list = found
         if (list != null && list.isEmpty() && !busy) Note(stringResource(R.string.no_shows))
         LazyColumn(contentPadding = PaddingValues(bottom = 16.dp)) {
             if (!list.isNullOrEmpty()) item {
                 Group(null) {
-                    for (s in list) {
+                    for (s in list) row {
                         ListItem(
                             headlineContent = { Text(s.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                             supportingContent = s.label.removePrefix(s.name).trim().removeSurrounding("(", ")").takeIf { it.isNotEmpty() }?.let { { Text(it) } },
-                            leadingContent = { Icon(Icons.Outlined.Tv, null) },
                             colors = rowColors(),
                             modifier = Modifier.clickable { open(s) },
                         )
@@ -87,6 +69,33 @@ fun SearchScreen(pc: Pc, open: (Show) -> Unit) {
         }
     }
 }
+
+/** The system's search field (as the Play store's, Files'): a pill. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SearchField(text: String, change: (String) -> Unit, hint: String, busy: Boolean = false) {
+    val focus = LocalFocusManager.current
+    Surface(
+        shape = SearchBarDefaults.inputFieldShape,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).fillMaxWidth(),
+    ) {
+        SearchBarDefaults.InputField(
+            query = text,
+            onQueryChange = change,
+            onSearch = { focus.clearFocus() },
+            expanded = false,
+            onExpandedChange = {},
+            placeholder = { Text(hint) },
+            leadingIcon = { Icon(Icons.Filled.Search, null) },
+            trailingIcon = { if (busy) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp) },
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}
+
+/** A name without its accents, small: "Pokémon" found by "pokemon". */
+private fun fold(s: String) = java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFD).replace(Regex("\\p{M}"), "").lowercase()
 
 /** A show: its seasons (episodes had, missing), for each checked the release chosen (of those
  * found), the subtitles; Download. As the PC's "Download a show". */
@@ -148,7 +157,7 @@ fun ShowScreen(pc: Pc, show: Show, checkedAtFirst: Set<Int>, snackbar: SnackbarH
             else if (st != null && !st.prowlarr) item { Note(stringResource(R.string.no_prowlarr), error = true) }
             item {
                 Group(stringResource(R.string.seasons)) {
-                    for (s in list) {
+                    for (s in list) row {
                         val aired = s.episodes.count { it.aired }
                         val missing = s.missing.size
                         val enabled = can && missing > 0
@@ -176,7 +185,7 @@ fun ShowScreen(pc: Pc, show: Show, checkedAtFirst: Set<Int>, snackbar: SnackbarH
             st?.takeIf { it.subtitles && it.languages.isNotEmpty() }?.let { sub ->
                 item {
                     Group(stringResource(R.string.subtitles)) {
-                        for (l in sub.languages) {
+                        for (l in sub.languages) row {
                             val on = subtitles[l] == true
                             ListItem(
                                 headlineContent = { Text(language(l)) },
@@ -293,11 +302,9 @@ private fun optionTitle(o: Option): String {
 /** "has all the missing ones · 17 seeders · ~3.5 GB an episode" */
 @Composable
 private fun optionDetail(o: Option, of: Int): String {
-    val parts = mutableListOf(when {
-        o.count >= of && of == 1 -> stringResource(R.string.has_missing_one)
-        o.count >= of -> stringResource(R.string.has_missing_all)
-        else -> stringResource(R.string.has_missing_of, o.count, of)
-    })
+    // (what it has said only when it lacks some)
+    val parts = mutableListOf<String>()
+    if (o.count < of) parts += stringResource(R.string.has_missing_of, o.count, of)
     // (the group the season's episodes came from)
     if (o.same) parts.add(0, stringResource(R.string.same_as_yours))
     o.seeders?.let { n -> parts += pluralStringResource(if (o.several) R.plurals.min_seeders_n else R.plurals.seeders_n, n.toInt(), n.toInt()) }
@@ -350,15 +357,21 @@ fun MissingScreen(pc: Pc, open: (Show, Set<Int>) -> Unit) {
         }
     }
     val res = androidx.compose.ui.platform.LocalResources.current
+    var filter by rememberSaveable { mutableStateOf("") }
     PullToRefreshBox(isRefreshing = looking, onRefresh = { looking = true; refresh++ }, modifier = Modifier.fillMaxSize()) {
         val list = shows
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp)) {
             error?.let { item { Note(it, error = true) } }
             if (looking && list.isNullOrEmpty()) item { Note(stringResource(R.string.looking_library)) }
             if (list != null && list.isEmpty() && !looking) item { Note(stringResource(R.string.nothing_missing)) }
-            if (!list.isNullOrEmpty()) item {
+            // (a big library: its shows filtered by name)
+            if (!list.isNullOrEmpty() && list.size > 5) item {
+                SearchField(filter, { filter = it }, stringResource(R.string.filter_hint))
+            }
+            val shown = list?.filter { filter.isBlank() || fold(it.show.name).contains(fold(filter.trim())) }
+            if (!shown.isNullOrEmpty()) item {
                 Group(null) {
-                    for (m in list) {
+                    for (m in shown) row {
                         ListItem(
                             headlineContent = { Text(m.show.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                             supportingContent = {
@@ -371,7 +384,6 @@ fun MissingScreen(pc: Pc, open: (Show, Set<Int>) -> Unit) {
                                     }
                                 })
                             },
-                            leadingContent = { Icon(Icons.Outlined.Tv, null) },
                             colors = rowColors(),
                             modifier = Modifier.clickable { open(m.show, m.seasons.map { it.first }.toSet()) },
                         )

@@ -46,7 +46,7 @@
     <string name="looking_library">Prochází se knihovna…</string>
     <string name="nothing_missing">Všechny seriály v knihovně mají vyšlé díly.</string>
     <string name="refresh">Projít znovu</string>
-    <string name="per_episode">~%1$s na díl</string>
+    <string name="per_episode">~%1$s/díl</string>
     <string name="watching">Sleduje se stahování</string>
     <string name="channel_downloads">Stahování</string>
     <string name="channel_watching">Sledování</string>
@@ -75,9 +75,10 @@
     <string name="has_missing_all">obsahuje všechny chybějící</string>
     <string name="has_missing_of">obsahuje %1$d z %2$d chybějících</string>
     <string name="same_as_yours">stejné jako vaše díly</string>
-    <string name="picture_poor">kvalita obrazu: slabá</string>
-    <string name="picture_good">kvalita obrazu: dobrá</string>
-    <string name="picture_very_good">kvalita obrazu: velmi dobrá</string>
-    <string name="picture_excellent">kvalita obrazu: výborná</string>
+    <string name="picture_poor">obraz: slabý</string>
+    <string name="picture_good">obraz: dobrý</string>
+    <string name="picture_very_good">obraz: velmi dobrý</string>
+    <string name="picture_excellent">obraz: výborný</string>
     <string name="picture_needlessly_big">zbytečně velký soubor</string>
+    <string name="filter_hint">Hledat v chybějících</string>
 </resources>

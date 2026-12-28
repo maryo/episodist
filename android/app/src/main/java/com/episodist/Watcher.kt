@@ -39,17 +39,22 @@ object Watcher {
             seen = null
             val app = context.applicationContext
             task = scope.launch {
+                // (a connection dropped while the app was away is tried again at once: not
+                // answering said only when that fails too)
+                var fails = 0
                 while (true) {
                     try {
                         Api.events(pc).collect {
+                            fails = 0
                             reachable.value = true
                             state.value = it
                             tell(app, it)
                         }
                     } catch (e: Exception) {
-                        reachable.value = false
+                        fails++
+                        if (fails >= 2) reachable.value = false
                     }
-                    delay(3_000)
+                    delay(if (fails <= 1) 300 else 3_000)
                 }
             }
         }

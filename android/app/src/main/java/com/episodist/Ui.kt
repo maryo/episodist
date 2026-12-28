@@ -10,16 +10,32 @@ import androidx.compose.ui.unit.dp
 
 // The pieces of the screens, as Android's own apps (and Cast Relay's) have them.
 
-/** A section: its heading, its rows on one rounded card. */
+/** A section's rows, each on its own tile (as Android 16's settings have them): the group's
+ * outer corners round, its inner ones small, a thin gap between. */
+class GroupScope {
+    val rows = mutableListOf<@Composable () -> Unit>()
+    fun row(content: @Composable () -> Unit) {
+        rows += content
+    }
+}
+
+/** A section: its heading, its rows as tiles. */
 @Composable
-fun Group(title: String?, content: @Composable ColumnScope.() -> Unit) {
+fun Group(title: String?, build: GroupScope.() -> Unit) {
     title?.let { Section(it) }
-    Surface(
-        shape = RoundedCornerShape(24.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        modifier = Modifier.padding(horizontal = 16.dp).fillMaxWidth(),
-    ) {
-        Column(Modifier.padding(vertical = 8.dp), content = content)
+    val rows = GroupScope().apply(build).rows
+    Column(Modifier.padding(horizontal = 16.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        rows.forEachIndexed { i, row ->
+            val big = 24.dp
+            val small = 4.dp
+            val shape = RoundedCornerShape(
+                topStart = if (i == 0) big else small, topEnd = if (i == 0) big else small,
+                bottomStart = if (i == rows.lastIndex) big else small, bottomEnd = if (i == rows.lastIndex) big else small,
+            )
+            Surface(shape = shape, color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(vertical = 4.dp)) { row() }
+            }
+        }
     }
 }
 
