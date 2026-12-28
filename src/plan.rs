@@ -253,7 +253,49 @@ fn is_sample(p: &Path) -> bool {
     norm(&stem(p)).split(' ').any(|w| w == "sample")
 }
 
+/// Files not on the disk yet: a torrent's, to be downloaded. They are planned as files in a
+/// folder are ("torrent:<hash>\\Show.S05\\Show.S05E01.mkv"), their folders read from here.
+static VIRTUAL: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// The root of a torrent's files ("torrent:<hash>").
+pub fn torrent_root(hash: &str) -> PathBuf {
+    PathBuf::from(format!("torrent:{}", hash.to_lowercase()))
+}
+
+/// Whether a path is a torrent's file or folder (not on the disk).
+pub fn is_virtual(p: &Path) -> bool {
+    p.to_string_lossy().starts_with("torrent:")
+}
+
+/// A torrent's files (their paths in it), under its root; those it had before replaced.
+pub fn set_virtual(root: &Path, files: &[String]) {
+    let mut v = VIRTUAL.lock().unwrap();
+    v.retain(|f| !f.starts_with(root));
+    v.extend(files.iter().map(|f| root.join(f.replace('/', std::path::MAIN_SEPARATOR_STR))));
+}
+
+/// A torrent taken away (its files no longer listed).
+pub fn forget_virtual(root: &Path) {
+    VIRTUAL.lock().unwrap().retain(|f| !f.starts_with(root));
+}
+
+/// A torrent's folder: whether it has files under it.
+fn virtual_dir(p: &Path) -> bool {
+    VIRTUAL.lock().unwrap().iter().any(|f| f != p && f.starts_with(p))
+}
+
 fn list_dir(dir: &Path) -> Result<Vec<PathBuf>> {
+    if is_virtual(dir) {
+        let mut v: Vec<PathBuf> = VIRTUAL
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f.strip_prefix(dir).ok()?.components().next().map(|c| dir.join(c)))
+            .collect();
+        v.sort();
+        v.dedup();
+        return Ok(v);
+    }
     let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
         .with_context(|| format!("cannot read {}", dir.display()))?
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -264,7 +306,7 @@ fn list_dir(dir: &Path) -> Result<Vec<PathBuf>> {
 
 fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<()> {
     for p in list_dir(dir)? {
-        if p.is_dir() {
+        if if is_virtual(&p) { virtual_dir(&p) } else { p.is_dir() } {
             // a folder inside that cannot be read (no access, a system link) is left out;
             // only the folder given has to be readable
             if depth < MAX_DEPTH {
@@ -308,6 +350,13 @@ pub fn collect(paths: &[PathBuf], rules: &Rules) -> Result<(Vec<Group>, Vec<Igno
     let mut files = Vec::new();
     let mut warnings = Vec::new();
     for p in paths {
+        // a torrent's files: from its list
+        if is_virtual(p) {
+            if virtual_dir(p) {
+                walk(p, 0, &mut files)?;
+            }
+            continue;
+        }
         let p = std::path::absolute(p).with_context(|| format!("invalid path {}", p.display()))?;
         if p.is_dir() {
             walk(&p, 0, &mut files)?;
@@ -900,6 +949,9 @@ fn place(
         // (a file there that is itself renamed away in this plan leaves the name free)
         let clash = if !p.exists() || taken.contains(&vacated(&p)) {
             in_way.clone().map_or(Clash::None, Clash::KeptBoth)
+        } else if is_virtual(src) {
+            // (a torrent's: the episode is had already, nothing to download)
+            Clash::Same(p.clone())
         } else if fsops::same_content(src, &p) {
             Clash::Same(p.clone())
         } else if on_conflict == OnConflict::Replace {
@@ -932,7 +984,7 @@ pub fn operations(plans: &[GroupPlan]) -> Vec<Op> {
         _ if from != to => ops.push(Op::Move { from: from.clone(), to: to.clone(), replace: matches!(clash, Clash::Replaces(_)) }),
         _ => {}
     };
-    for item in plans.iter().flat_map(|p| &p.items) {
+    for item in plans.iter().flat_map(|p| &p.items).filter(|i| !is_virtual(&i.src)) {
         let Action::Rename(dst) = &item.action else { continue };
         if item.checked {
             add(&item.src, dst, &item.clash);
@@ -1148,5 +1200,25 @@ mod tests {
             assert!(other_episode_titled(ctx, 1, 3, &norm("03 - The Pavlovich Brothers")).is_none());
             assert!(other_episode_titled(ctx, 1, 3, &norm("03 - Brothers")).is_some());
         });
+    }
+}
+
+#[cfg(test)]
+mod virtual_tests {
+    use super::*;
+
+    #[test]
+    fn a_torrents_files_are_collected_as_a_folders() {
+        let root = torrent_root("ABC1");
+        set_virtual(&root, &["Show.S05.1080p-X/Show.S05E01.1080p-X.mkv".into(), "Show.S05.1080p-X/Show.S05E02.1080p-X.mkv".into(), "Show.S05.1080p-X/Show.S05E01.1080p-X.cs.srt".into(), "Show.S05.1080p-X/readme.txt".into()]);
+        let rules = Rules::new(&[], &[]).unwrap();
+        let (groups, _) = collect(&[root.clone()], &rules).unwrap();
+        assert_eq!(groups.len(), 1);
+        let g = &groups[0];
+        assert_eq!(g.hint.name.to_lowercase(), "show");
+        assert_eq!(g.files.len(), 2, "{:?}", g.files);
+        assert!(list_dir(&root.join("Show.S05.1080p-X")).unwrap().iter().any(|p| p.ends_with("Show.S05E01.1080p-X.cs.srt")));
+        forget_virtual(&root);
+        assert!(!virtual_dir(&root));
     }
 }
