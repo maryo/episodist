@@ -383,9 +383,12 @@ pub fn files_of(source: &Source, wait: Duration, stop: &dyn Fn() -> bool) -> Res
     files_and_hash_of(source, wait, stop).map(|(files, _)| files)
 }
 
+/// A torrent's files (path in it, size) and its own hash (hex), when known.
+pub type FilesAndHash = (Vec<(String, i64)>, Option<String>);
+
 /// As `files_of`, with the torrent's own hash (hex; a .torrent's read from it, a magnet link's
 /// from the link): the same torrent from two sources is one.
-pub fn files_and_hash_of(source: &Source, wait: Duration, stop: &dyn Fn() -> bool) -> Result<(Vec<(String, i64)>, Option<String>)> {
+pub fn files_and_hash_of(source: &Source, wait: Duration, stop: &dyn Fn() -> bool) -> Result<FilesAndHash> {
     let dir = work_dir().context("no folder for downloads")?.join("look");
     std::fs::create_dir_all(&dir)?;
     // (a .torrent fetched for this only: removed after)
