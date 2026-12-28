@@ -612,6 +612,30 @@ fn retry_in(s: &Shared, keys: &[Key]) -> Option<u64> {
 /// The listener for the phones: its port and its stop (the settings changed: started anew).
 static REMOTE: Mutex<Option<(u16, Arc<std::sync::atomic::AtomicBool>)>> = Mutex::new(None);
 
+/// The announcement on the network (mDNS, DNS-SD "_episodist._tcp"): phones find this computer
+/// by it, as printers are found.
+static ANNOUNCED: Mutex<Option<mdns_sd::ServiceDaemon>> = Mutex::new(None);
+
+/// Announces the phones' listener on the local networks (none: the announcement taken back).
+fn announce(port: Option<u16>) {
+    let mut current = ANNOUNCED.lock().unwrap();
+    if let Some(d) = current.take() {
+        let _ = d.shutdown();
+    }
+    let Some(port) = port else { return };
+    let name = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "PC".into());
+    let host: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' }).collect();
+    let made = mdns_sd::ServiceDaemon::new().and_then(|d| {
+        let info = mdns_sd::ServiceInfo::new("_episodist._tcp.local.", &name, &format!("{host}.local."), "", port, [("name", name.as_str())].as_slice())?.enable_addr_auto();
+        d.register(info)?;
+        Ok(d)
+    });
+    match made {
+        Ok(d) => *current = Some(d),
+        Err(e) => episodist::log(&format!("phones: cannot announce on the network: {e}")),
+    }
+}
+
 /// A pairing code shown in a window and until when it holds (a phone sending it is paired).
 static PAIRING: Mutex<Option<(String, Instant)>> = Mutex::new(None);
 
@@ -624,6 +648,7 @@ fn remote_listen(shared: &Arc<Mutex<Shared>>) {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     if !config.remote.enabled {
+        announce(None);
         return;
     }
     let port = config.remote.port;
@@ -643,6 +668,7 @@ fn remote_listen(shared: &Arc<Mutex<Shared>>) {
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     *current = Some((port, stop.clone()));
     episodist::log(&format!("phones: listening on port {port}"));
+    announce(Some(port));
     let shared = shared.clone();
     let allowed_ips = config.remote.allowed_ips.clone();
     std::thread::spawn(move || {
@@ -703,6 +729,11 @@ fn serve(stream: std::net::TcpStream, shared: &Arc<Mutex<Shared>>, remote: bool)
             let _ = write!(out, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
             out.flush()
         };
+        // found by a phone looking through its network: this is Episodist, on this computer
+        if method == "GET" && path == "/hello" {
+            let name = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default();
+            return reply(&mut out, "200 OK", serde_json::json!({ "app": "episodist", "name": name }).to_string());
+        }
         if method == "POST" && path == "/pair" {
             #[derive(serde::Deserialize)]
             struct P {

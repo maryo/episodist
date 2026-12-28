@@ -109,6 +109,50 @@ object Api {
         }
     }
 
+    /** The PCs with Episodist on the phone's network, as they announce themselves (mDNS,
+     * DNS-SD "_episodist._tcp", found by Android itself): name, address, port; the list as
+     * it grows. */
+    fun discover(context: Context): Flow<List<Triple<String, String, Int>>> = callbackFlow {
+        val nsd = context.getSystemService(android.net.nsd.NsdManager::class.java)
+        val found = java.util.concurrent.ConcurrentHashMap<String, Triple<String, String, Int>>()
+        fun told(info: android.net.nsd.NsdServiceInfo) {
+            val host = (if (android.os.Build.VERSION.SDK_INT >= 34) info.hostAddresses.firstOrNull { it is java.net.Inet4Address } ?: info.hostAddresses.firstOrNull() else @Suppress("DEPRECATION") info.host)
+                ?.hostAddress ?: return
+            val name = info.attributes["name"]?.toString(Charsets.UTF_8) ?: info.serviceName
+            found[info.serviceName] = Triple(name, host, info.port)
+            trySend(found.values.sortedBy { it.first.lowercase() })
+        }
+        fun resolve(info: android.net.nsd.NsdServiceInfo) {
+            if (android.os.Build.VERSION.SDK_INT >= 34) {
+                nsd.registerServiceInfoCallback(info, context.mainExecutor, object : android.net.nsd.NsdManager.ServiceInfoCallback {
+                    override fun onServiceInfoCallbackRegistrationFailed(code: Int) {}
+                    override fun onServiceUpdated(updated: android.net.nsd.NsdServiceInfo) = told(updated)
+                    override fun onServiceLost() {}
+                    override fun onServiceInfoCallbackUnregistered() {}
+                })
+            } else {
+                @Suppress("DEPRECATION")
+                nsd.resolveService(info, object : android.net.nsd.NsdManager.ResolveListener {
+                    override fun onResolveFailed(i: android.net.nsd.NsdServiceInfo, code: Int) {}
+                    override fun onServiceResolved(i: android.net.nsd.NsdServiceInfo) = told(i)
+                })
+            }
+        }
+        val listener = object : android.net.nsd.NsdManager.DiscoveryListener {
+            override fun onStartDiscoveryFailed(type: String, code: Int) { close() }
+            override fun onStopDiscoveryFailed(type: String, code: Int) {}
+            override fun onDiscoveryStarted(type: String) { trySend(emptyList()) }
+            override fun onDiscoveryStopped(type: String) {}
+            override fun onServiceFound(info: android.net.nsd.NsdServiceInfo) = resolve(info)
+            override fun onServiceLost(info: android.net.nsd.NsdServiceInfo) {
+                found.remove(info.serviceName)
+                trySend(found.values.sortedBy { it.first.lowercase() })
+            }
+        }
+        nsd.discoverServices("_episodist._tcp", android.net.nsd.NsdManager.PROTOCOL_DNS_SD, listener)
+        awaitClose { runCatching { nsd.stopServiceDiscovery(listener) } }
+    }
+
     /** Pairs with the PC by the code it shows: its key. */
     suspend fun pair(host: String, port: Int, code: String, name: String): String = withContext(Dispatchers.IO) {
         val body = JSONObject().put("code", code.trim()).put("name", name).toString()

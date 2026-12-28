@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
@@ -86,24 +87,30 @@ fun App() {
     }
 }
 
-/** Pairing: the address and code typed, or taken from the QR code's link. */
+/** Pairing: the PCs with Episodist found on the network (one picked, its code typed), or an
+ * address typed by hand; or all of it from the QR code's link. */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun Pairing(link: Uri?, done: (Pc?) -> Unit) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var host by rememberSaveable(link) { mutableStateOf(link?.getQueryParameter("h") ?: "") }
     var port by rememberSaveable(link) { mutableStateOf(link?.getQueryParameter("p") ?: "8471") }
     var code by rememberSaveable(link) { mutableStateOf(link?.getQueryParameter("c") ?: "") }
-    val name = link?.getQueryParameter("n") ?: ""
+    var name by rememberSaveable(link) { mutableStateOf(link?.getQueryParameter("n") ?: "") }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var found by remember { mutableStateOf<List<Triple<String, String, Int>>?>(null) }
+    var byHand by rememberSaveable { mutableStateOf(false) }
     val unreachable = stringResource(R.string.unreachable)
     fun go() {
         busy = true
         error = null
         scope.launch {
             try {
-                val key = Api.pair(host.trim(), port.trim().toIntOrNull() ?: 8471, code, Build.MODEL ?: "Android")
-                done(Pc(host.trim(), port.trim().toIntOrNull() ?: 8471, key, name.ifEmpty { host.trim() }))
+                val p = port.trim().toIntOrNull() ?: 8471
+                val key = Api.pair(host.trim(), p, code, Build.MODEL ?: "Android")
+                done(Pc(host.trim(), p, key, name.ifEmpty { host.trim() }))
             } catch (e: ApiError) {
                 error = e.message
             } catch (e: Exception) {
@@ -114,17 +121,46 @@ fun Pairing(link: Uri?, done: (Pc?) -> Unit) {
     }
     // (a QR code scanned: paired at once)
     LaunchedEffect(link) { if (link != null && host.isNotEmpty() && code.isNotEmpty()) go() }
-    Scaffold(topBar = { @OptIn(ExperimentalMaterial3Api::class) TopAppBar(title = { Text(stringResource(R.string.pair_title)) }) }) { pad ->
+    // the PCs announcing themselves on the network, as they come (the first one picked)
+    LaunchedEffect(Unit) {
+        Api.discover(context).collect { list ->
+            found = list
+            if (host.isEmpty() && !byHand) list.firstOrNull()?.let { (n, h, p) -> host = h; name = n; port = p.toString() }
+        }
+    }
+    Scaffold(topBar = { TopAppBar(title = { Text(stringResource(R.string.pair_title)) }) }) { pad ->
         Column(Modifier.padding(pad).padding(16.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(stringResource(R.string.pair_text), style = MaterialTheme.typography.bodyMedium)
-            OutlinedTextField(host, { host = it }, label = { Text(stringResource(R.string.address)) }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                OutlinedTextField(port, { port = it }, label = { Text(stringResource(R.string.port)) }, singleLine = true, modifier = Modifier.weight(1f),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
-                OutlinedTextField(code, { code = it }, label = { Text(stringResource(R.string.code)) }, singleLine = true, modifier = Modifier.weight(1f),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+            // the PCs found: one picked
+            Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                Text(stringResource(R.string.pcs_found), style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                // (looked for all the time: a PC turned on shows up)
+                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
             }
+            val list = found
+            if (list != null && list.isEmpty()) Text(stringResource(R.string.no_pcs), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Column {
+                for ((n, h, p) in list ?: emptyList()) {
+                    ListItem(
+                        headlineContent = { Text(n) },
+                        supportingContent = { Text(h) },
+                        leadingContent = { RadioButton(host == h && !byHand, { host = h; name = n; port = p.toString(); byHand = false }) },
+                        modifier = Modifier.clickable { host = h; name = n; port = p.toString(); byHand = false },
+                    )
+                }
+            }
+            // an address typed (not found: another network, another port)
+            if (byHand) {
+                OutlinedTextField(host, { host = it; name = "" }, label = { Text(stringResource(R.string.address)) }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
+                OutlinedTextField(port, { port = it }, label = { Text(stringResource(R.string.port)) }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+            } else {
+                TextButton({ byHand = true; host = "" }) { Text(stringResource(R.string.by_hand)) }
+            }
+            OutlinedTextField(code, { code = it.filter(Char::isDigit).take(6) }, label = { Text(stringResource(R.string.code)) }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                supportingText = { Text(stringResource(R.string.code_where)) },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword))
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             Button({ go() }, enabled = !busy && host.isNotBlank() && code.length == 6, modifier = Modifier.align(androidx.compose.ui.Alignment.End)) {
                 Text(stringResource(if (busy) R.string.pairing else R.string.pair))

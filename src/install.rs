@@ -227,7 +227,8 @@ const PHONES_RULE: &str = "Episodist (phones)";
 pub fn phones_allowed(port: u16) -> Option<bool> {
     let script = format!(
         "$r = Get-NetFirewallRule -DisplayName '{PHONES_RULE}' -ErrorAction SilentlyContinue | Where-Object {{ $_.Enabled -eq 'True' }}; \
-         if (-not $r) {{ 'no'; exit }}; $p = $r | Get-NetFirewallPortFilter | Where-Object {{ $_.LocalPort -eq '{port}' }}; if ($p) {{ 'yes' }} else {{ 'no' }}"
+         if (-not $r) {{ 'no'; exit }}; $f = $r | Get-NetFirewallPortFilter; \
+         if (($f | Where-Object {{ $_.Protocol -eq 'TCP' -and $_.LocalPort -eq '{port}' }}) -and ($f | Where-Object {{ $_.Protocol -eq 'UDP' -and $_.LocalPort -eq '5353' }})) {{ 'yes' }} else {{ 'no' }}"
     );
     let mut c = Command::new("powershell.exe");
     c.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
@@ -240,15 +241,16 @@ pub fn phones_allowed(port: u16) -> Option<bool> {
     }
 }
 
-/// Lets the phones in: a rule for this program on its port, on private and public networks
+/// Lets the phones in: rules for this program on its port (and mDNS's, 5353: phones find it by
+/// its announcement), on private and public networks
 /// (Windows 11 makes home networks public); asks for an administrator. Only local networks are
 /// answered anyway (the downloading process sees to that).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn allow_phones(port: u16) -> Result<()> {
     let exe = std::env::current_exe().context("cannot find episodist.exe")?;
     let inner = format!(
-        "Remove-NetFirewallRule -DisplayName '{PHONES_RULE}' -ErrorAction SilentlyContinue; New-NetFirewallRule -DisplayName '{PHONES_RULE}' -Direction Inbound -Action Allow -Protocol TCP -LocalPort {port} -Program '{}' -Profile Private,Public | Out-Null",
-        exe.display().to_string().replace('\'', "''")
+        "Remove-NetFirewallRule -DisplayName '{PHONES_RULE}' -ErrorAction SilentlyContinue; New-NetFirewallRule -DisplayName '{PHONES_RULE}' -Direction Inbound -Action Allow -Protocol TCP -LocalPort {port} -Program '{exe}' -Profile Private,Public | Out-Null; New-NetFirewallRule -DisplayName '{PHONES_RULE}' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 5353 -Program '{exe}' -Profile Private,Public | Out-Null",
+        exe = exe.display().to_string().replace('\'', "''")
     );
     let script = format!("Start-Process powershell.exe -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-Command',\"{}\"", inner.replace('"', "\\\""));
     powershell(&script)
