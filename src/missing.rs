@@ -255,6 +255,7 @@ pub fn usual_runtime(missing: &[MissingEpisode]) -> Option<u32> {
 
 /// Looking for a season's missing episodes (key: the show's TVmaze id and the season).
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum SeasonSearch {
     Searching,
     /// Done: the missing episodes, all releases found, what is chosen of them
