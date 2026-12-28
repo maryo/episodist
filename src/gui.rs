@@ -156,7 +156,15 @@ fn target_dir(plan: &GroupPlan) -> PathBuf {
 #[derive(Clone, Debug)]
 pub enum Given {
     File(PathBuf),
+    /// A magnet link, or an address of a .torrent
     Magnet(String),
+}
+
+/// A torrent's link in a text: a magnet link, or an address of a .torrent ("http…/x.torrent").
+fn torrent_link(text: &str) -> Option<String> {
+    let t = text.trim();
+    let torrent_url = (t.starts_with("https://") || t.starts_with("http://")) && !t.contains(char::is_whitespace) && t.split(['?', '#']).next().is_some_and(|p| p.to_lowercase().ends_with(".torrent"));
+    (t.starts_with("magnet:") || torrent_url).then(|| t.to_string())
 }
 
 /// A torrent given to the window: its release, its name; its files being read (a magnet link's
@@ -192,6 +200,13 @@ fn given_release(given: &Given) -> Result<(String, episodist::prowlarr::Release)
             let kept = episodist::download::keep_torrent(&bytes).map_err(|_| format!("{} {}", file_name(p), tr("není soubor .torrent.", "is not a .torrent file.")))?;
             let id = kept.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             Ok((id, release(name, None, Some(format!("file:{}", kept.display())))))
+        }
+        Given::Magnet(m) if !m.trim().starts_with("magnet:") => {
+            // an address of a .torrent: fetched when its files are read (named by its file)
+            let url = m.trim();
+            let id = format!("{:016x}", url.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)));
+            let name = url.split(['?', '#']).next().unwrap_or(url).rsplit('/').next().unwrap_or(url).trim_end_matches(".torrent").to_string();
+            Ok((id, release(name, None, Some(url.to_string()))))
         }
         Given::Magnet(m) => {
             let m = m.trim();
@@ -3901,7 +3916,7 @@ impl RenameWindow {
         const V: u32 = 0x56;
         match (key, control) {
             (V, true) => {
-                if let Some(t) = clipboard_text().filter(|t| t.trim().starts_with("magnet:")) {
+                if let Some(t) = clipboard_text().and_then(|t| torrent_link(&t)) {
                     self.update(Msg::TorrentGiven(Given::Magnet(t.trim().to_string())), context);
                 }
             }
@@ -5432,7 +5447,7 @@ impl Component for RenameWindow {
                     None => {}
                 }
             }
-            Msg::Dropped(DroppedData::Text(t)) if t.trim().starts_with("magnet:") => self.update(Msg::TorrentGiven(Given::Magnet(t.trim().to_string())), context),
+            Msg::Dropped(DroppedData::Text(t)) if torrent_link(&t).is_some() => self.update(Msg::TorrentGiven(Given::Magnet(t.trim().to_string())), context),
             Msg::Dropped(DroppedData::StorageItems(items)) => {
                 let mut added = false;
                 for item in items {
@@ -6085,9 +6100,9 @@ impl Component for RenameWindow {
                     self.update(Msg::TorrentGiven(Given::File(p)), context);
                 }
             }
-            Msg::TorrentPaste => match clipboard_text().map(|t| t.trim().to_string()).filter(|t| t.starts_with("magnet:")) {
+            Msg::TorrentPaste => match clipboard_text().and_then(|t| torrent_link(&t)) {
                 Some(link) => self.update(Msg::TorrentGiven(Given::Magnet(link)), context),
-                None => self.error = Some(tr("Ve schránce není magnet odkaz: zkopírujte ho a zkuste to znovu.", "There is no magnet link on the clipboard: copy one and try again.").to_string()),
+                None => self.error = Some(tr("Ve schránce není magnet odkaz ani odkaz na soubor .torrent: zkopírujte ho a zkuste to znovu.", "There is no magnet link or link to a .torrent on the clipboard: copy one and try again.").to_string()),
             },
             Msg::DownloadsOpen(show) => {
                 // the season folders its episodes go to
@@ -6730,32 +6745,45 @@ impl Component for RenameWindow {
             // Empty the window, to start again with other folders.
             header_parts.push(tool(5, "\u{E894}", tr("Vyprázdnit", "Empty"), None, !self.loading && !self.moving, || Msg::Clear));
         }
-        // Downloads: a show (when Prowlarr is on), a .torrent, a magnet link; an icon by Settings'
+        // Downloads: a show found (the button; when Prowlarr is on); a torrent (its arrow: a
+        // .torrent, a link); an icon by Settings'
         {
-            let mut items = Vec::new();
-            if self.torrents_on() {
-                items.push(MenuItem::item("show", tr("Stáhnout seriál…", "Download a show…")));
-            }
-            items.push(MenuItem::item("file", tr("Otevřít soubor .torrent…", "Open a .torrent file…")));
-            items.push(MenuItem::item("magnet", tr("Vložit magnet odkaz (Ctrl+V)", "Paste a magnet link (Ctrl+V)")));
-            header_parts.push(
+            let item = |glyph: &str, text: &str, msg: fn() -> Msg| -> View {
                 Button::new()
-                    .content(StackPanel::new().orientation(Orientation::Horizontal).children((FontIcon::new().glyph("\u{E896}").font_size(14.0), TextBlock::new().text(""))))
-                    .is_enabled(!self.moving)
-                    .tip(tr("Stáhnout seriál, nebo torrent (soubor .torrent lze i přetáhnout do okna)", "Download a show, or a torrent (a .torrent can be dropped on the window too)"))
-                    .menu(Menu::new(
-                        items,
-                        context.callback(|k: Key| {
-                            if k == Key::from("show") {
-                                Msg::NewShowOpen
-                            } else if k == Key::from("file") {
-                                Msg::TorrentPick
-                            } else {
-                                Msg::TorrentPaste
-                            }
-                        }),
-                    )),
-            );
+                    .style(ButtonStyle::Subtle)
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .horizontal_content_alignment(HorizontalAlignment::Left)
+                    .padding(Thickness::new(10.0, 6.0, 10.0, 6.0))
+                    .content(StackPanel::new().orientation(Orientation::Horizontal).spacing(10.0).children((FontIcon::new().glyph(glyph).font_size(14.0), TextBlock::new().text(text))))
+                    .on_click(context.callback(move |()| msg()))
+                    .into()
+            };
+            let torrents = Flyout::rich(
+                StackPanel::new().spacing(2.0).children(vec![
+                    item("\u{E8E5}", tr("Otevřít soubor .torrent…", "Open a .torrent file…"), || Msg::TorrentPick),
+                    item("\u{E71B}", tr("Vložit odkaz ze schránky (Ctrl+V)", "Paste a link from the clipboard (Ctrl+V)"), || Msg::TorrentPaste),
+                ] as Vec<View>),
+            )
+            .placement(FlyoutPlacement::Bottom);
+            let icon = || StackPanel::new().orientation(Orientation::Horizontal).children((FontIcon::new().glyph("\u{E896}").font_size(14.0), TextBlock::new().text("")));
+            if self.torrents_on() {
+                header_parts.push(
+                    SplitButton::new()
+                        .content(icon())
+                        .on_click(context.callback(|()| Msg::NewShowOpen))
+                        .is_enabled(!self.moving)
+                        .tip(tr("Stáhnout seriál… (šipka: torrent ze souboru nebo odkazu, lze ho i přetáhnout do okna)", "Download a show… (the arrow: a torrent from a file or a link; it can be dropped on the window too)"))
+                        .flyout_with(torrents),
+                );
+            } else {
+                header_parts.push(
+                    DropDownButton::new()
+                        .content(icon())
+                        .is_enabled(!self.moving)
+                        .tip(tr("Stáhnout torrent ze souboru nebo odkazu (lze ho i přetáhnout do okna)", "Download a torrent from a file or a link (it can be dropped on the window too)"))
+                        .flyout_with(torrents),
+                );
+            }
         }
         // Settings: only an icon (not used often)
         header_parts.push(
@@ -8745,7 +8773,7 @@ impl Component for RenameWindow {
                         || unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) } < 0;
                     let ours = match (k.key.0, control) {
                         (0x0d, true) | (0x4f, true) | (0x53, true) | (0x74, _) => true,
-                        (0x56, true) => !dialog && clipboard_text().is_some_and(|t| t.trim().starts_with("magnet:")),
+                        (0x56, true) => !dialog && clipboard_text().is_some_and(|t| torrent_link(&t).is_some()),
                         (0x0d, false) | (0x1b, _) => own_format || (changing && k.key.0 == 0x1b),
                         _ => false,
                     };
