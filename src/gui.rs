@@ -7530,8 +7530,8 @@ impl Component for RenameWindow {
             // one show: the empty fold column still has its spacing, take it back
             .margin(Thickness::new(if fold_width > 0.0 { 6.0 } else { -2.0 }, 0.0, 6.0, 0.0))
             .children(cells);
-        // (nothing open, yet downloads going: their bars, over an empty table)
-        let downloading = self.downloads.values().any(|d| d.is_running());
+        // (nothing open, yet downloads going or failed: their bars, over an empty table)
+        let downloading = self.downloads.values().any(|d| d.is_running() || matches!(d, Downloading::Failed(_)));
         let body: View = if self.paths.is_empty() && !downloading {
             StackPanel::new()
                 .grid_row(2)
