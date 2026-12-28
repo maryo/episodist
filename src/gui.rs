@@ -1199,8 +1199,10 @@ struct NewShow {
     hunts: HashMap<u32, Hunt>,
     busy: bool,
     error: Option<String>,
-    /// Subtitles not wanted with the episodes (unchecked)
-    no_subtitles: bool,
+    /// Subtitle languages checked or unchecked by hand (else: checked when some are found)
+    subs_set: HashMap<String, bool>,
+    /// Per season, which episodes have subtitles in each language (None: being looked for)
+    subs_found: HashMap<u32, Option<HashMap<String, std::collections::BTreeSet<u32>>>>,
     /// Changes of the text so far: a search waits for a pause in typing (the latest change only)
     typed: u64,
     /// TVmaze being asked for the name typed
@@ -1683,7 +1685,9 @@ enum Msg {
     /// A missing episode (show, season, episode) checked or not
     HuntCheck((u64, u32, u32), bool),
     /// The dialog's "with subtitles" checked or not
-    NewShowSubtitles(bool),
+    NewShowSubtitles(String, bool),
+    /// A season's subtitles found (which episodes have them in each language)
+    NewShowSubsFound(Slot<(u32, HashMap<String, std::collections::BTreeSet<u32>>)>),
     /// A pause in typing after the text's change so many (searched when it is still the latest)
     NewShowPause(u64),
     /// A missing episode's subtitles (in a language) checked or not
@@ -4309,6 +4313,23 @@ impl RenameWindow {
         let present: HashMap<u32, Vec<u32>> = n.have.clone();
         let prowlarr = episodist::prowlarr::find(self.config.torrents.prowlarr_url.as_deref(), self.config.torrents.prowlarr_key.as_deref());
         let prefs = self.config.torrents.prefs.clone();
+        // the seasons' subtitles too (whether there are any, in each language): searched, nothing
+        // downloaded
+        if self.config.subtitles.download
+            && let Some(imdb) = show.externals.imdb.clone()
+        {
+            for s in &seasons {
+                n.subs_found.insert(*s, None);
+            }
+            let (key, languages, seasons, report) = (self.config.subtitles.opensubtitles_key.clone(), self.subtitle_languages(), seasons.clone(), context.completion());
+            std::thread::spawn(move || {
+                let sites = episodist::subtitles::set_up(&key);
+                for s in seasons {
+                    let found = episodist::subtitles::season_coverage(&sites, &imdb, s, &languages);
+                    let _ = report.clone().complete(Msg::NewShowSubsFound(Arc::new(Mutex::new(Some((s, found))))));
+                }
+            });
+        }
         let report = context.completion();
         std::thread::spawn(move || {
             let tell = |season: u32, h: Hunt| {
@@ -4316,6 +4337,37 @@ impl RenameWindow {
             };
             hunt_seasons(&engine, &show, &seasons, &present, &HashMap::new(), prowlarr.as_ref(), &prefs, &tell);
         });
+    }
+
+    /// A subtitle language in the "Download a show" dialog: what was found for the seasons checked
+    /// ("k 18 z 20 dílů", "zatím žádné", "hledání…"; None: no season checked), and whether it is
+    /// checked (by hand, else when some were found or are still looked for).
+    fn new_show_subs(&self, language: &str) -> (Option<String>, bool) {
+        let Some(n) = &self.new_show else { return (None, false) };
+        let chosen: Vec<u32> = n.seasons.iter().map(|(s, _)| *s).filter(|s| n.chosen.contains(s)).collect();
+        let (status, found_any) = if chosen.is_empty() {
+            (None, true)
+        } else if chosen.iter().any(|s| !matches!(n.subs_found.get(s), Some(Some(_)))) {
+            (Some(tr("hledání…", "looking…").to_string()), true)
+        } else {
+            // of the episodes to get (aired, not had), those with subtitles in the language
+            let (mut total, mut with) = (0usize, 0usize);
+            for (s, list) in n.seasons.iter().filter(|(s, _)| chosen.contains(s)) {
+                let have = n.have.get(s).cloned().unwrap_or_default();
+                let found = n.subs_found.get(s).cloned().flatten().and_then(|f| f.get(language).cloned()).unwrap_or_default();
+                for (e, _) in list.iter().filter(|(e, _)| !have.contains(e)) {
+                    total += 1;
+                    if found.contains(e) {
+                        with += 1;
+                    }
+                }
+            }
+            match with {
+                0 => (Some(tr("zatím žádné", "none yet").to_string()), false),
+                w => (Some(format!("{} {w} {} {}", tr("k", "for"), tr("z", "of"), episodes_of(total))), true),
+            }
+        };
+        (status, n.subs_set.get(language).copied().unwrap_or(found_any))
     }
 
     /// TVmaze and the rules: the window's (when folders are open), else made now (an empty
@@ -4381,12 +4433,14 @@ impl RenameWindow {
             return;
         }
         let imdb = show.externals.imdb.clone().unwrap_or_default();
-        let with_subtitles = self.config.subtitles.download && !n.no_subtitles && !imdb.is_empty();
+        let checked: Vec<String> = if self.config.subtitles.download && !imdb.is_empty() {
+            languages.iter().filter(|l| self.new_show_subs(l).1).cloned().collect()
+        } else {
+            Vec::new()
+        };
         for j in &mut jobs {
             j.imdb = imdb.clone();
-            if with_subtitles {
-                j.subtitles = j.keys.iter().flat_map(|k| languages.iter().map(move |l| (k.1, k.2, l.clone()))).collect();
-            }
+            j.subtitles = j.keys.iter().flat_map(|k| checked.iter().map(move |l| (k.1, k.2, l.clone()))).collect();
         }
         self.job_shows.insert(show.id, show.name.clone());
         self.new_show = None;
@@ -4608,17 +4662,57 @@ impl RenameWindow {
                 });
             }
         }
-        // with subtitles (in the languages set): fetched as each episode plays
-        let languages = self.subtitle_languages().join(", ");
-        let with_subtitles: View = if self.config.subtitles.download && n.show.as_ref().is_some_and(|s| s.externals.imdb.is_some()) {
-            CheckBox::new()
-                .is_checked(!n.no_subtitles)
-                .content(format!("{} ({languages})", tr("I titulky", "With subtitles")))
-                .on_is_checked_changed(context.callback(|v: Option<bool>| Msg::NewShowSubtitles(v.unwrap_or(false))))
-                .tip(wrap(tr(
-                    "Stáhnou se, až půjde díl přehrát (verze k vydání, jinak nejbližší). Po dostažení se ověří časování.",
-                    "Downloaded as soon as an episode plays (the version for the release, else the nearest). Their timing is checked once it is whole.",
-                ), 50))
+        // subtitles, a line for each language set: whether to fetch them (as each episode plays),
+        // what there is for the seasons checked
+        let subtitles: View = if self.config.subtitles.download && n.show.as_ref().is_some_and(|s| s.externals.imdb.is_some()) {
+            let languages = self.subtitle_languages();
+            let mut cells: Vec<View> = vec![TextBlock::new()
+                .text(tr("Titulky", "Subtitles"))
+                .font_weight(FontWeight::SEMI_BOLD)
+                .vertical_alignment(VerticalAlignment::Center)
+                .margin(Thickness::new(0.0, 0.0, 16.0, 0.0))
+                .into()];
+            for (i, l) in languages.iter().enumerate() {
+                let (status, on) = self.new_show_subs(l);
+                let name = SUBTITLE_LANGUAGES.iter().find(|(c, _, _)| c == l).map_or(l.clone(), |(_, cs, en)| tr(cs, en).to_string());
+                let lang = l.clone();
+                let none = status.as_deref() == Some(tr("zatím žádné", "none yet"));
+                cells.push(
+                    CheckBox::new()
+                        .grid_row(i as i32)
+                        .grid_column(1)
+                        .is_checked(on)
+                        .content(name)
+                        .opacity(if none { 0.6 } else { 1.0 })
+                        .on_is_checked_changed(context.callback(move |v: Option<bool>| Msg::NewShowSubtitles(lang.clone(), v.unwrap_or(false))))
+                        .tip(wrap(tr(
+                            "Stáhnou se, až půjde díl přehrát (verze k vydání, jinak nejbližší). Po dostažení se ověří časování.",
+                            "Downloaded as soon as an episode plays (the version for the release, else the nearest). Their timing is checked once it is whole.",
+                        ), 50))
+                        .into(),
+                );
+                cells.push(
+                    TextBlock::new()
+                        .grid_row(i as i32)
+                        .grid_column(2)
+                        .text(status.unwrap_or_default())
+                        .opacity(0.6)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .margin(Thickness::new(12.0, 0.0, 0.0, 0.0))
+                        .into(),
+                );
+            }
+            Border::new()
+                .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
+                .border_brush(ThemeBrush::CardStroke)
+                .padding(Thickness::new(0.0, 12.0, 0.0, 0.0))
+                .margin(Thickness::new(0.0, 12.0, 0.0, 0.0))
+                .content(
+                    Grid::new()
+                        .columns([GridLength::Auto, GridLength::Auto, GridLength::STAR])
+                        .rows(languages.iter().map(|_| GridLength::Auto).collect::<Vec<_>>())
+                        .children(cells),
+                )
                 .into()
         } else {
             Border::new().into()
@@ -4643,16 +4737,13 @@ impl RenameWindow {
             // as wide as the window lets it (the releases' lines are long), 460 at least
             .max_width(1000.0)
             .content(
-                Grid::new().width((self.width - 200.0).clamp(460.0, 700.0)).rows([GridLength::Auto, GridLength::Auto]).children((
+                Grid::new().width((self.width - 200.0).clamp(460.0, 700.0)).rows([GridLength::Auto, GridLength::Auto, GridLength::Auto]).children((
                     ScrollViewer::new()
-                        .max_height((self.height - 200.0).max(160.0))
+                        .max_height((self.height - 260.0).max(160.0))
                         // (room on the right for the scroll bar, drawn over the content)
                         .content(StackPanel::new().spacing(10.0).margin(Thickness::new(0.0, 0.0, 16.0, 0.0)).children(parts)),
-                    Grid::new()
-                        .columns([GridLength::STAR, GridLength::Auto])
-                        .margin(Thickness::new(0.0, 16.0, 0.0, 0.0))
-                        .children((Border::new().vertical_alignment(VerticalAlignment::Center).content(with_subtitles), buttons.grid_column(1)))
-                        .grid_row(1),
+                    Border::new().grid_row(1).content(subtitles),
+                    buttons.margin(Thickness::new(0.0, 16.0, 0.0, 0.0)).grid_row(2),
                 )),
             )
             .on_closed(context.callback(|_: ContentDialogResult| Msg::NewShowClose))
@@ -5817,9 +5908,14 @@ impl Component for RenameWindow {
                 }
             }
             Msg::NewShowDownload => self.download_new_show(context),
-            Msg::NewShowSubtitles(on) => {
+            Msg::NewShowSubtitles(language, on) => {
                 if let Some(n) = &mut self.new_show {
-                    n.no_subtitles = !on;
+                    n.subs_set.insert(language, on);
+                }
+            }
+            Msg::NewShowSubsFound(slot) => {
+                if let (Some(n), Some((season, found))) = (&mut self.new_show, take(&slot)) {
+                    n.subs_found.insert(season, Some(found));
                 }
             }
             Msg::TorrentsOn(on) => {

@@ -183,6 +183,53 @@ impl OpenSubtitles {
         parse_search(&body)
     }
 
+    /// Which episodes of a season have subtitles in `languages` (as (language, episode)): searched
+    /// by season, a few pages of answers at most; nothing downloaded (not counted in the day's
+    /// downloads). A kept answer not older than `kept` is used.
+    pub fn season_episodes(&self, imdb: &str, season: u32, languages: &[&str], kept: std::time::Duration) -> Result<Vec<(String, u32)>> {
+        let id: u64 = imdb.trim_start_matches("tt").parse().context("OpenSubtitles: a bad IMDb id")?;
+        let mut langs: Vec<String> = languages.iter().map(|l| l.to_lowercase()).collect();
+        langs.sort();
+        let mut out: Vec<(String, u32)> = Vec::new();
+        for page in 1..=5 {
+            // (in alphabetical order, else the server redirects)
+            let query = format!("ai_translated=exclude&languages={}&page={page}&parent_imdb_id={id}&season_number={season}", langs.join(","));
+            let name = format!("season-{:016x}.json", fnv(&query));
+            let body = match self.kept(&name, kept) {
+                Some(b) => b,
+                None => {
+                    self.wait_turn();
+                    let r = self.agent.get(&format!("{}?{query}", self.url("subtitles"))).set("Api-Key", &self.key).set("Accept", "application/json").call();
+                    let r = match r {
+                        Ok(r) => r,
+                        Err(ureq::Error::Status(429, _)) => bail!("OpenSubtitles: too many requests, try again in a moment"),
+                        Err(ureq::Error::Status(code, _)) => bail!("OpenSubtitles: the search answered {code}"),
+                        Err(e) => return Err(anyhow!(e)).context("OpenSubtitles: cannot connect"),
+                    };
+                    let mut b = Vec::new();
+                    r.into_reader().take(20 << 20).read_to_end(&mut b)?;
+                    self.keep(&name, &b);
+                    b
+                }
+            };
+            let v: serde_json::Value = serde_json::from_slice(&body).context("OpenSubtitles: cannot read the search answer")?;
+            for item in v["data"].as_array().into_iter().flatten() {
+                let a = &item["attributes"];
+                if a["machine_translated"].as_bool() == Some(true) || a["ai_translated"].as_bool() == Some(true) {
+                    continue;
+                }
+                let language = a["language"].as_str().unwrap_or_default().split('-').next().unwrap_or_default().to_lowercase();
+                if let Some(e) = a["feature_details"]["episode_number"].as_u64() {
+                    out.push((language, e as u32));
+                }
+            }
+            if v["total_pages"].as_u64().is_none_or(|t| t <= page) {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     /// The IMDb id ("tt2384811") of the show a video file belongs to, as known from subtitles
     /// uploaded for exactly this file (its hash); None: none were. One search (kept a month),
     /// no download.

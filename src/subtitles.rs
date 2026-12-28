@@ -615,6 +615,38 @@ fn subtitle_files(video: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Which episodes of a season have subtitles in each of `languages`, on the sites set up
+/// (titulky.com for Czech and Slovak, OpenSubtitles): searched, nothing downloaded.
+pub fn season_coverage(sites: &Sites, imdb: &str, season: u32, languages: &[String]) -> std::collections::HashMap<String, std::collections::BTreeSet<u32>> {
+    let kept = std::time::Duration::from_secs(3600);
+    let mut out: std::collections::HashMap<String, std::collections::BTreeSet<u32>> = languages.iter().map(|l| (l.clone(), Default::default())).collect();
+    if let Some(site) = &sites.titulky
+        && languages.iter().any(|l| l == "cs" || l == "sk")
+        && let Ok(entries) = site.season(imdb, season, kept)
+    {
+        for e in entries {
+            let l = match e.language {
+                Language::Czech => "cs",
+                Language::Slovak => "sk",
+            };
+            if let Some(set) = out.get_mut(l) {
+                set.insert(e.episode);
+            }
+        }
+    }
+    if let Some(site) = &sites.opensubtitles {
+        let langs: Vec<&str> = languages.iter().map(String::as_str).collect();
+        if let Ok(found) = site.season_episodes(imdb, season, &langs, kept) {
+            for (l, e) in found {
+                if let Some(set) = out.get_mut(&l) {
+                    set.insert(e);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Saves the picked subtitles next to the video.
 pub fn save(video: &Path, language: &str, t: &Tried) -> Result<PathBuf> {
     let Some(p) = target(video, language, &t.file) else { bail!("subtitles in that language are there already") };
