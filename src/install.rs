@@ -219,6 +219,7 @@ fn hide_window(c: &mut Command) {
 }
 
 /// The firewall rule letting the phones reach the downloading process.
+#[cfg_attr(not(windows), allow(dead_code))]
 const PHONES_RULE: &str = "Episodist (phones)";
 
 /// Whether the firewall lets the phones in (its rule there and on); None: cannot tell.
