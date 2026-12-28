@@ -7635,10 +7635,16 @@ impl Component for RenameWindow {
             shows.dedup();
             for show in shows {
                 let mine: Vec<&((u64, u32, u32), &Downloading)> = hidden.iter().filter(|(k, _)| k.0 == show).collect();
-                let (done, total, playable) = mine.iter().fold((0i64, 0i64, 0usize), |(a, b, p), (_, d)| match d {
-                    Downloading::Going(g) => (a + g.done, b + g.total, p + g.playable.len()),
-                    _ => (a, b, p),
+                let (done, total) = mine.iter().fold((0i64, 0i64), |(a, b), (_, d)| match d {
+                    Downloading::Going(g) => (a + g.done, b + g.total),
+                    _ => (a, b),
                 });
+                // (a torrent's episodes share its progress: each video playable once, its speed once)
+                let mut playable_now: Vec<&PathBuf> = mine.iter().filter_map(|(_, d)| if let Downloading::Going(g) = d { Some(g.playable.iter()) } else { None }).flatten().collect();
+                playable_now.sort();
+                playable_now.dedup();
+                let playable = playable_now.len();
+                let rate = mine.iter().filter_map(|(_, d)| if let Downloading::Going(g) = d { Some(g.rate) } else { None }).max().unwrap_or(0);
                 let keys: Vec<(u64, u32, u32)> = mine.iter().map(|(k, _)| *k).collect();
                 let paused = keys.iter().all(|k| self.download_paused(*k));
                 let mut seasons: Vec<u32> = keys.iter().map(|k| k.1).collect();
@@ -7674,6 +7680,10 @@ impl Component for RenameWindow {
                             .tip(format!("{} {playable}", tr("Lze přehrát:", "Can be played already:")))
                             .into(),
                     );
+                }
+                // how fast (not while paused)
+                if rate > 0 && !paused {
+                    right.push(TextBlock::new().text(episodist::download::rate_text(rate, czech())).opacity(0.7).vertical_alignment(VerticalAlignment::Center).into());
                 }
                 right.push(TextBlock::new().text(far).min_width(36.0).horizontal_alignment(HorizontalAlignment::Right).vertical_alignment(VerticalAlignment::Center).into());
                 // its folders not in the window: an icon to open them there

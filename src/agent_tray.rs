@@ -81,6 +81,8 @@ fn tip(s: &Shared) -> String {
     if total > 0 {
         t += &format!(": {:.0} %", (done as f64 * 100.0 / total as f64).floor());
         if rate > 0 && !paused {
+            // how fast, all together
+            t += &format!("\n{} {}", tr("Rychlost", "Speed"), episodist::download::rate_text(rate, crate::gui::czech()));
             let s = (total - done).max(0) / rate;
             t += &if s >= 3600 { format!("\n{} {} h {} min", tr("Zbývá", "Left:"), s / 3600, s % 3600 / 60) } else { format!("\n{} {} min", tr("Zbývá", "Left:"), s / 60 + 1) };
         }
