@@ -4670,13 +4670,9 @@ impl RenameWindow {
         // what there is for the seasons checked
         let subtitles: View = if self.config.subtitles.download && n.show.as_ref().is_some_and(|s| s.externals.imdb.is_some()) {
             let languages = self.subtitle_languages();
-            let mut cells: Vec<View> = vec![TextBlock::new()
-                .text(tr("Titulky", "Subtitles"))
-                .font_weight(FontWeight::SEMI_BOLD)
-                // (on the line of the checkboxes' text: it sits 5 px from their top)
-                .vertical_alignment(VerticalAlignment::Top)
-                .margin(Thickness::new(0.0, 5.0, 16.0, 0.0))
-                .into()];
+            // the heading on a line of its own, the languages under it (each with its state)
+            let heading: View = TextBlock::new().text(tr("Titulky", "Subtitles")).font_weight(FontWeight::SEMI_BOLD).margin(Thickness::new(0.0, 0.0, 0.0, 4.0)).into();
+            let mut cells: Vec<View> = Vec::new();
             for (i, l) in languages.iter().enumerate() {
                 let (status, on) = self.new_show_subs(l);
                 let name = SUBTITLE_LANGUAGES.iter().find(|(c, _, _)| c == l).map_or(l.clone(), |(_, cs, en)| tr(cs, en).to_string());
@@ -4685,7 +4681,6 @@ impl RenameWindow {
                 cells.push(
                     CheckBox::new()
                         .grid_row(i as i32)
-                        .grid_column(1)
                         // (as wide as its name: the state right after it)
                         .min_width(0.0)
                         .is_checked(on)
@@ -4701,9 +4696,10 @@ impl RenameWindow {
                 cells.push(
                     TextBlock::new()
                         .grid_row(i as i32)
-                        .grid_column(2)
+                        .grid_column(1)
                         .text(status.unwrap_or_default())
                         .opacity(0.6)
+                        // (on the line of the checkbox's text: it sits 5 px from its top)
                         .vertical_alignment(VerticalAlignment::Top)
                         .margin(Thickness::new(13.0, 5.0, 0.0, 0.0))
                         .into(),
@@ -4714,12 +4710,14 @@ impl RenameWindow {
                 .border_brush(ThemeBrush::CardStroke)
                 .padding(Thickness::new(0.0, 12.0, 0.0, 0.0))
                 .margin(Thickness::new(0.0, 12.0, 0.0, 0.0))
-                .content(
+                .content(StackPanel::new().children(vec![
+                    heading,
                     Grid::new()
-                        .columns([GridLength::Auto, GridLength::Auto, GridLength::STAR])
+                        .columns([GridLength::Auto, GridLength::STAR])
                         .rows(languages.iter().map(|_| GridLength::Auto).collect::<Vec<_>>())
-                        .children(cells),
-                )
+                        .children(cells)
+                        .into(),
+                ] as Vec<View>))
                 .into()
         } else {
             Border::new().into()
