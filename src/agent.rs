@@ -52,8 +52,21 @@ impl Shared {
         self.entries.push(Entry { job, state, control: Arc::new(Control::default()), ended: None, retry_at: None, tries: 0 });
     }
 
+    /// The queue kept: those running and those failed (tried again when the process starts).
     fn save(&self) {
-        queue::save(&self.entries.iter().filter(|e| e.state.status.is_running()).map(|e| e.job.clone()).collect::<Vec<_>>());
+        queue::save(&self.entries.iter().filter(|e| e.state.status.is_running() || matches!(e.state.status, Status::Failed(_))).map(|e| e.job.clone()).collect::<Vec<_>>());
+    }
+
+    /// Failed jobs of these episodes tried again.
+    pub(crate) fn retry(&mut self, keys: &[Key]) {
+        for e in self.entries.iter_mut().filter(|e| matches!(e.state.status, Status::Failed(_)) && e.job.keys.iter().any(|k| keys.contains(k))) {
+            e.state.status = Status::Waiting;
+            e.ended = None;
+            e.retry_at = None;
+            e.tries = 0;
+            e.control = Arc::new(Control::default());
+        }
+        self.save();
     }
 
     fn touching<'a>(&'a mut self, keys: &'a [Key]) -> impl Iterator<Item = &'a mut Entry> + 'a {
@@ -71,6 +84,11 @@ impl Shared {
     }
 
     pub(crate) fn cancel(&mut self, keys: &[Key]) {
+        // failed ones: off the queue
+        for e in self.entries.iter_mut().filter(|e| matches!(e.state.status, Status::Failed(_)) && e.job.keys.iter().any(|k| keys.contains(k))) {
+            e.state.status = Status::Cancelled;
+            e.ended = Some(Instant::now());
+        }
         for e in self.touching(keys) {
             Control::set(&e.control.cancel, true);
             // not begun: gone at once (one going ends when its download notices)
@@ -199,7 +217,8 @@ fn work(shared: &Arc<Mutex<Shared>>) {
         // the next one waiting; the ended ones kept ten minutes (for the windows to see)
         let next = {
             let mut s = shared.lock().unwrap();
-            s.entries.retain(|e| e.ended.is_none_or(|t| t.elapsed() < Duration::from_secs(600)));
+            // (failed ones stay: tried again or cancelled by hand)
+            s.entries.retain(|e| matches!(e.state.status, Status::Failed(_)) || e.ended.is_none_or(|t| t.elapsed() < Duration::from_secs(600)));
             let now = Instant::now();
             // (one waiting to be tried again: how long still, said in its state)
             for e in s.entries.iter_mut() {
@@ -248,7 +267,12 @@ fn work(shared: &Arc<Mutex<Shared>>) {
         let mut outcome: Option<Result<(String, download::Outcome), String>> = None;
         // (one failing for a while: the job is tried again later, not failed)
         let mut transient = false;
-        for release in std::iter::once(job.release.clone()).chain(job.alternatives.iter().cloned()) {
+        // (a release whose files were in error, fixed: tried again at once, once)
+        let mut fixed = false;
+        let releases: Vec<_> = std::iter::once(job.release.clone()).chain(job.alternatives.iter().cloned()).collect();
+        let mut at = 0;
+        while let Some(release) = releases.get(at).cloned() {
+            at += 1;
             set_release(&release.title);
             let Some(source) = download::Source::of(&release) else {
                 outcome = Some(Err("the release has no link".into()));
@@ -269,6 +293,11 @@ fn work(shared: &Arc<Mutex<Shared>>) {
                 Ok(done) => {
                     outcome = Some(Ok((release.title.clone(), done)));
                     break;
+                }
+                Err(e) if e.downcast_ref::<download::FilesFixed>().is_some() && !fixed => {
+                    fixed = true;
+                    at -= 1;
+                    outcome = Some(Err(format!("{e:#}")));
                 }
                 Err(e) => match e.downcast_ref::<download::NoSound>() {
                     Some(n) => {
@@ -374,6 +403,15 @@ fn serve(stream: std::net::TcpStream, shared: &Arc<Mutex<Shared>>) -> std::io::R
                     s.add(j);
                 }
                 s.save();
+                Ok("{}".into())
+            }
+            ("POST", "/retry") => {
+                #[derive(serde::Deserialize)]
+                struct R {
+                    keys: Vec<Key>,
+                }
+                let r: R = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+                s.retry(&r.keys);
                 Ok("{}".into())
             }
             ("POST", "/pause") => {

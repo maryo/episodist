@@ -346,7 +346,7 @@ fn progress_text(g: &episodist::download::Progress) -> View {
         Some(s) if s >= 3600 => format!("{} {} h {} min", tr("zbývá", "left"), s / 3600, s % 3600 / 60),
         Some(s) if s >= 60 => format!("{} {} min", tr("zbývá", "left"), s / 60),
         Some(s) => format!("{} {s} s", tr("zbývá", "left")),
-        None => tr("data nepřicházejí", "nothing comes").to_string(),
+        None => format!("{} ∞", tr("zbývá", "left")),
     };
     let playable = if g.playable.is_empty() { String::new() } else { format!("\n{}", tr("Lze přehrát (začátek i konec jsou stažené).", "Can be played already (its start and end are there).")) };
     let tip = format!(
@@ -1723,12 +1723,12 @@ enum Msg {
     DownloadPause(Vec<(u64, u32, u32)>, bool),
     /// Cancel these episodes' downloads (what came of them goes)
     DownloadCancel(Vec<(u64, u32, u32)>),
+    /// Failed downloads of these episodes tried again
+    DownloadRetry(Vec<(u64, u32, u32)>),
     /// What the downloading process says of its jobs (None: it does not run)
     AgentState(Slot<Option<Vec<episodist::queue::JobState>>>),
     /// Sending to the downloading process failed (why)
     AgentFailed(String),
-    /// A failed download's red bar closed (its episodes)
-    FailedClose(Vec<(u64, u32, u32)>),
     /// A show's downloads opened in the window (its id); its show and folders, found
     DownloadsOpen(u64),
     DownloadsOpened(Slot<(episodist::tvmaze::Show, Vec<PathBuf>)>),
@@ -1886,8 +1886,6 @@ struct RenameWindow {
     /// Season folders opened from a downloads' bar, and their show (their section is there
     /// before any episode is)
     download_dirs: HashMap<PathBuf, episodist::tvmaze::Show>,
-    /// Failed downloads whose red bar was closed
-    failed_closed: HashSet<(u64, u32, u32)>,
     /// What each episode being downloaded is: the release taken, where it goes (without the
     /// extension)
     download_info: HashMap<(u64, u32, u32), (String, PathBuf)>,
@@ -2889,6 +2887,12 @@ impl RenameWindow {
     /// The episodes (by season) these sections have of their show.
     fn present_episodes(&self, show: u64) -> HashMap<u32, Vec<u32>> {
         let mut out: HashMap<u32, Vec<u32>> = HashMap::new();
+        // (those on the downloads' queue, going or failed, as had: not sent twice)
+        for (k, d) in &self.downloads {
+            if k.0 == show && (d.is_running() || matches!(d, Downloading::Failed(_))) {
+                out.entry(k.1).or_default().push(k.2);
+            }
+        }
         for p in self.plans.iter().filter(|p| p.show.as_ref().is_some_and(|s| s.id == show)) {
             // (one playing while it still downloads: not had yet)
             for e in p.items.iter().filter(|i| is_video(&i.src) && !episodist::download::playable_kept(&i.src)).filter_map(|i| i.episode.as_ref()) {
@@ -4919,7 +4923,6 @@ impl Component for RenameWindow {
             job_shows: HashMap::new(),
             download_paused: HashSet::new(),
             download_info: HashMap::new(),
-            failed_closed: HashSet::new(),
             download_dirs: HashMap::new(),
             downloading_here: HashSet::new(),
             fetch_stop: Arc::default(),
@@ -5631,8 +5634,18 @@ impl Component for RenameWindow {
                     }
                 });
             }
+            Msg::DownloadRetry(keys) => {
+                for k in &keys {
+                    self.downloads.insert(*k, Downloading::Waiting);
+                }
+                let report = context.completion();
+                std::thread::spawn(move || {
+                    if let Err(e) = episodist::queue::retry(&keys) {
+                        let _ = report.complete(Msg::AgentFailed(format!("{e:#}")));
+                    }
+                });
+            }
             Msg::AgentFailed(why) => self.error = Some(note_text(&why)),
-            Msg::FailedClose(keys) => self.failed_closed.extend(keys),
             Msg::DownloadsOpen(show) => {
                 // the season folders its episodes go to
                 let mut dirs: Vec<PathBuf> = self.download_info.iter().filter(|(k, _)| k.0 == show).filter_map(|(_, (_, t))| t.parent().map(Path::to_path_buf)).collect();
@@ -7728,8 +7741,8 @@ impl Component for RenameWindow {
                             .into(),
                     );
                 }
-                // how fast (not while paused)
-                if rate > 0 && !paused {
+                // how fast (not while paused; 0 when nothing comes)
+                if !paused && mine.iter().any(|(_, d)| matches!(d, Downloading::Going(g) if !g.metadata)) {
                     right.push(TextBlock::new().text(episodist::download::rate_text(rate, czech())).opacity(0.7).vertical_alignment(VerticalAlignment::Center).into());
                 }
                 right.push(TextBlock::new().text(far).min_width(36.0).horizontal_alignment(HorizontalAlignment::Right).vertical_alignment(VerticalAlignment::Center).into());
@@ -7818,9 +7831,6 @@ impl Component for RenameWindow {
             let mut failed: Vec<(u64, Vec<(u64, u32, u32)>, String)> = Vec::new();
             for (k, d) in &self.downloads {
                 let Downloading::Failed(why) = d else { continue };
-                if self.failed_closed.contains(k) {
-                    continue;
-                }
                 match failed.iter_mut().find(|(s, _, w)| *s == k.0 && w == why) {
                     Some((_, keys, _)) => keys.push(*k),
                     None => failed.push((k.0, vec![*k], why.clone())),
@@ -7840,15 +7850,34 @@ impl Component for RenameWindow {
                     tr("stažení se nepodařilo:", "the download failed:"),
                     note_text(&why)
                 );
-                let close = keys.clone();
+                // red, as an error: what failed and why; Try again, and the bin (cancel: off the queue)
+                let (again, gone) = (keys.clone(), keys.clone());
+                // (retry: Try again, else the bin)
+                let button = |content: View, tip: &str, column: i32, retry: bool, keys: Vec<(u64, u32, u32)>| {
+                    Button::new()
+                        .grid_column(column)
+                        .style(ButtonStyle::Subtle)
+                        .padding(Thickness::new(8.0, 6.0, 8.0, 6.0))
+                        .content(content)
+                        .on_click(context.callback(move |()| if retry { Msg::DownloadRetry(keys.clone()) } else { Msg::DownloadCancel(keys.clone()) }))
+                        .tip(tip.to_string())
+                };
                 bars.push(
-                    InfoBar::new()
-                        .severity(InfoBarSeverity::Error)
-                        .message(text)
-                        .is_open(true)
-                        // its own ✕ closes it
-                        .is_closable(true)
-                        .on_closed(context.callback(move |()| Msg::FailedClose(close.clone())))
+                    Border::new()
+                        .background(Color::argb(0x33, 0xC4, 0x2B, 0x1C))
+                        .corner_radius(CornerRadius::uniform(6.0))
+                        .padding(Thickness::new(12.0, 6.0, 6.0, 6.0))
+                        .content(
+                            Grid::new()
+                                .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto, GridLength::Auto])
+                                .column_spacing(8.0)
+                                .children((
+                                    glyph_text("\u{EA39}", 14.0, Color::rgb(0xC4, 0x2B, 0x1C).into()).vertical_alignment(VerticalAlignment::Center),
+                                    TextBlock::new().grid_column(1).text(text).text_wrapping(TextWrapping::Wrap).vertical_alignment(VerticalAlignment::Center),
+                                    button(TextBlock::new().text(tr("Zkusit znovu", "Try again")).into(), tr("Stáhnout znovu (co je staženo, zůstane)", "Download again (what came stays)"), 2, true, again),
+                                    button(glyph_text("\u{E74D}", 14.0, Color::rgb(0xC4, 0x2B, 0x1C).into()).into(), tr("Zrušit stahování (co se stáhlo, se smaže)", "Cancel the download (what came is removed)"), 3, false, gone),
+                                )),
+                        )
                         .into(),
                 );
             }

@@ -132,6 +132,11 @@ pub fn pause(keys: &[Key], on: bool) -> Result<()> {
     post("/pause", serde_json::json!({ "keys": keys, "on": on }))
 }
 
+/// Tries the failed jobs of these episodes again.
+pub fn retry(keys: &[Key]) -> Result<()> {
+    post("/retry", serde_json::json!({ "keys": keys }))
+}
+
 /// Cancels the jobs of these episodes (what came of them goes).
 pub fn cancel(keys: &[Key]) -> Result<()> {
     post("/cancel", serde_json::json!({ "keys": keys }))

@@ -126,6 +126,22 @@ impl std::fmt::Display for NoSound {
 
 impl std::error::Error for NoSound {}
 
+/// The torrent's files were in error (libtorrent: "file too short"…, its part file no longer
+/// matching them): the torrent was taken off and its part file removed; downloading it again
+/// goes on from the files there, checked anew.
+#[derive(Debug)]
+pub struct FilesFixed {
+    pub error: String,
+}
+
+impl std::fmt::Display for FilesFixed {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "libtorrent: {}", self.error)
+    }
+}
+
+impl std::error::Error for FilesFixed {}
+
 /// What was downloaded: the files in place.
 #[derive(Clone, Debug, Default)]
 pub struct Outcome {
@@ -441,8 +457,6 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
     let mut paused = false;
     // the files sharing pieces with those wanted, let in when the last bytes do not come
     let mut neighbours: Vec<usize> = Vec::new();
-    // an error of the torrent's cleared once already
-    let mut recovered = false;
     loop {
         if control.ends() {
             let _ = manager.session().remove_torrent(&handle, RemoveFlags::DELETE_PARTFILE);
@@ -550,17 +564,13 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
         if last.elapsed() >= Duration::from_millis(1000) {
             last = Instant::now();
             let s = handle.status()?;
-            // the torrent failing (a file shorter than its data said, one it cannot write…): once,
-            // the error cleared and what is there checked again (what is missing comes again);
-            // again: said, and the download ends
+            // the torrent failing (a file shorter than its data said…): taken off, its part file
+            // (the pieces of files not wanted) removed; the caller tries it again (once)
             if !s.error.is_empty() {
-                if recovered {
-                    bail!("libtorrent: {}", s.error);
-                }
-                recovered = true;
-                handle.clear_error()?;
-                handle.force_recheck()?;
-                handle.resume()?;
+                // (its part file goes: only pieces of files not wanted, they come again)
+                let _ = manager.session().remove_torrent(&handle, RemoveFlags::DELETE_PARTFILE);
+                std::thread::sleep(Duration::from_millis(500));
+                return Err(FilesFixed { error: s.error.clone() }.into());
             }
             progress(&Progress {
                 state: format!("{:?}", s.state),
