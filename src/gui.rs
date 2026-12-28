@@ -152,6 +152,20 @@ fn target_dir(plan: &GroupPlan) -> PathBuf {
         .unwrap_or_else(|| plan.dir.clone())
 }
 
+/// Videos that play while they still download (under their name already): left as they are,
+/// with their subtitles, until whole (the download names and finishes them itself).
+fn still_downloading(plans: &mut [GroupPlan]) {
+    for i in plans.iter_mut().flat_map(|p| p.items.iter_mut()) {
+        if is_video(&i.src) && episodist::download::playable_kept(&i.src) {
+            i.action = Action::Skip(tr("Ještě se stahuje: zůstane, jak je, dokud nebude celý.", "Still downloading: left as it is until whole.").to_string());
+            i.checked = false;
+            for c in &mut i.companions {
+                c.checked = false;
+            }
+        }
+    }
+}
+
 /// Files of one show that end up in one folder share one section, wherever they come from (a
 /// release folder in Downloads and the season folder in the library both go to "Season 1"). The
 /// files go to the section of that folder itself, or to the first; the other sections are left
@@ -5074,6 +5088,7 @@ impl Component for RenameWindow {
                         }
                         self.unchecked.clear();
                         self.plans = merge_by_target(planned.plans);
+                        still_downloading(&mut self.plans);
                         self.add_download_sections();
                         self.pending = planned.ambiguous;
                         self.read_headers(context);
@@ -7197,7 +7212,23 @@ impl Component for RenameWindow {
                                 _ => mark(notes, false),
                             };
                         } else {
-                            cells.push(warn(row, indent, note.as_deref().map(note_text).unwrap_or_default()));
+                            let why = note.as_deref().map(note_text).unwrap_or_default();
+                            // (still downloading: the green arrow of downloads, not a warning)
+                            if is_video(&item.src) && episodist::download::playable_kept(&item.src) {
+                                cells.push(
+                                    Border::new()
+                                        .grid_row(row)
+                                        .grid_column(1)
+                                        .grid_column_span(2)
+                                        .horizontal_alignment(HorizontalAlignment::Left)
+                                        .margin(Thickness::new(indent + 4.0, 0.0, 0.0, 0.0))
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .content(tip_icon("\u{E896}", 14.0, Color::rgb(0x2E, 0x9E, 0x44).into(), why))
+                                        .into(),
+                                );
+                            } else {
+                                cells.push(warn(row, indent, why));
+                            }
                         }
                         // what cannot be renamed is grey, like what needs no renaming
                         let why = note.as_deref().map(note_text);
