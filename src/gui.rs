@@ -4366,7 +4366,8 @@ impl RenameWindow {
             }
             match with {
                 0 => (Some(tr("zatím žádné", "none yet").to_string()), false),
-                w => (Some(format!("{} {w} {} {}", tr("k", "for"), tr("z", "of"), episodes_of(total))), true),
+                w if w == total => (Some(tr("pro všechny díly", "for every episode").to_string()), true),
+                w => (Some(format!("{} {w} {} {}", tr("pro", "for"), tr("z", "of"), episodes_of(total))), true),
             }
         };
         (status, n.subs_set.get(language).copied().unwrap_or(found_any))
@@ -4684,6 +4685,8 @@ impl RenameWindow {
                     CheckBox::new()
                         .grid_row(i as i32)
                         .grid_column(1)
+                        // (as wide as its name: the state right after it)
+                        .min_width(0.0)
                         .is_checked(on)
                         .content(name)
                         .opacity(if none { 0.6 } else { 1.0 })
@@ -4701,7 +4704,7 @@ impl RenameWindow {
                         .text(status.unwrap_or_default())
                         .opacity(0.6)
                         .vertical_alignment(VerticalAlignment::Center)
-                        .margin(Thickness::new(12.0, 0.0, 0.0, 0.0))
+                        .margin(Thickness::new(8.0, 0.0, 0.0, 0.0))
                         .into(),
                 );
             }
