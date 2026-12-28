@@ -348,19 +348,6 @@ fn progress_text(g: &episodist::download::Progress) -> View {
 
 /// Seasons as said: "1. série", "1. a 2. série", "1., 2. a 3. série"; "season 1", "seasons 1
 /// and 2" ("Season 1" at the start of a line).
-/// What can be had of a season no allowed quality has whole: in the quality with the most of
-/// its episodes, the best release of each (episode, release).
-fn partial_pick(hunt: &Hunt, season: u32, prefs: &episodist::release::Prefs) -> Vec<(u32, episodist::release::Candidate)> {
-    use episodist::release::Choice;
-    let Hunt::Done { found, choice: Choice::Incomplete { have }, show, language, .. } = hunt else { return Vec::new() };
-    let Some((quality, episodes)) = have.iter().max_by_key(|(_, e)| e.len()) else { return Vec::new() };
-    let ranked = episodist::release::ranked(found, show, language.as_deref(), season, episodes, prefs);
-    episodes
-        .iter()
-        .filter_map(|&e| ranked.iter().find(|c| c.info.quality.as_deref() == Some(quality.as_str()) && c.info.episodes.contains(&e)).map(|c| (e, c.clone())))
-        .collect()
-}
-
 /// "3 dílů" after "ze" / "of 3 episodes": how many, in the genitive (2 dílů, 1 dílu).
 fn episodes_of(n: usize) -> String {
     match (czech(), n) {
@@ -436,12 +423,81 @@ fn season_groups(ranked: &[episodist::release::Candidate], episodes: &[u32]) -> 
         if out.iter().any(|(x, ..)| x.eq_ignore_ascii_case(&g)) {
             continue;
         }
-        let n = episodes.iter().filter(|e| ranked.iter().any(|d| d.info.episodes.contains(e) && d.info.group.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(&g)))).count();
+        let n = episodes.iter().filter(|e| ranked.iter().any(|d| (d.info.is_season_pack() || d.info.episodes.contains(e)) && d.info.group.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(&g)))).count();
         let desc = [c.info.quality, c.info.source, c.info.codec].into_iter().flatten().collect::<Vec<_>>().join(" ");
         out.push((g, desc, n));
     }
     out.sort_by_key(|(_, _, n)| std::cmp::Reverse(*n));
     out
+}
+
+/// A release to choose for a season in the "Download a show" dialog: a group in a quality.
+#[derive(Clone, Debug, PartialEq)]
+struct SeasonOption {
+    group: String,
+    quality: String,
+    /// "1080p WEB-DL H.264"
+    desc: String,
+    /// How many of the episodes it has
+    count: usize,
+}
+
+/// The releases of a season to choose from (any quality), best first; and every candidate.
+fn season_options(hunt: &Hunt, season: u32, prefs: &episodist::release::Prefs) -> (Vec<SeasonOption>, Vec<episodist::release::Candidate>) {
+    let Hunt::Done { found, missing, show, language, .. } = hunt else { return (Vec::new(), Vec::new()) };
+    let numbers: Vec<u32> = missing.iter().map(|m| m.episode).collect();
+    let ranked = episodist::release::ranked(found, show, language.as_deref(), season, &numbers, &episodist::release::any_quality(prefs));
+    let mut out: Vec<SeasonOption> = Vec::new();
+    for c in &ranked {
+        let (Some(g), Some(q)) = (c.info.group.clone(), c.info.quality) else { continue };
+        if out.iter().any(|o| o.group.eq_ignore_ascii_case(&g) && o.quality == q) {
+            continue;
+        }
+        let count = numbers.iter().filter(|&&e| option_has(c, e) || ranked.iter().any(|d| same_option(d, &g, q) && option_has(d, e))).count();
+        let shown_quality = if q == "?" { Some(tr("kvalita neuvedená", "quality not said")) } else { Some(q) };
+        let desc = [shown_quality, c.info.source, c.info.codec].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        out.push(SeasonOption { group: g, quality: q.to_string(), desc, count });
+    }
+    // more episodes first, then as ranked (an allowed quality, the preferences)
+    out.sort_by_key(|o| std::cmp::Reverse(o.count));
+    (out, ranked)
+}
+
+fn same_option(c: &episodist::release::Candidate, group: &str, quality: &str) -> bool {
+    c.info.quality == Some(quality) && c.info.group.as_deref().is_some_and(|g| g.eq_ignore_ascii_case(group))
+}
+
+fn option_has(c: &episodist::release::Candidate, episode: u32) -> bool {
+    c.info.is_season_pack() || c.info.episodes.contains(&episode)
+}
+
+/// The option taken for a season: chosen by hand, else what the choice took (its group and
+/// quality), else the first.
+fn season_option(hunt: &Hunt, options: &[SeasonOption], picked: Option<&(String, String)>) -> Option<SeasonOption> {
+    use episodist::release::Choice;
+    if let Some((g, q)) = picked
+        && let Some(o) = options.iter().find(|o| o.group == *g && o.quality == *q)
+    {
+        return Some(o.clone());
+    }
+    if let Hunt::Done { choice: Choice::Picked { pack, episodes, .. }, .. } = hunt {
+        let c = pack.as_ref().or(episodes.first().map(|(_, c)| c));
+        if let Some(c) = c
+            && let Some(o) = options.iter().find(|o| same_option(c, &o.group, &o.quality))
+        {
+            return Some(o.clone());
+        }
+    }
+    options.first().cloned()
+}
+
+/// What an option gives the season's missing episodes: (episode, its release), the best of each.
+fn option_releases(hunt: &Hunt, ranked: &[episodist::release::Candidate], option: &SeasonOption) -> Vec<(u32, episodist::release::Candidate)> {
+    let Hunt::Done { missing, .. } = hunt else { return Vec::new() };
+    missing
+        .iter()
+        .filter_map(|m| ranked.iter().find(|c| same_option(c, &option.group, &option.quality) && option_has(c, m.episode)).map(|c| (m.episode, c.clone())))
+        .collect()
 }
 
 /// A doubt in words.
@@ -453,6 +509,8 @@ fn doubt_text(d: &episodist::release::Doubt) -> String {
         Doubt::Codec { codec, .. } => format!("{} {codec}", tr("kodek", "codec")),
         Doubt::Source { source, .. } => format!("{} {source}", tr("zdroj", "source")),
         Doubt::Sound { .. } => tr("zvuk není v prvním jazyce, který chceš", "the sound is not in the first language you want").to_string(),
+        Doubt::Quality { quality, .. } if quality == "?" => tr("kvalita neuvedená (v názvu není rozlišení)", "quality not said (no resolution in the name)").to_string(),
+        Doubt::Quality { quality, .. } => format!("{} {quality}, {}", tr("jen v", "only in"), tr("mimo povolenou kvalitu", "not an allowed quality")),
     }
 }
 
@@ -687,7 +745,14 @@ fn hunt_seasons(
             };
             match p.find_episode(&w) {
                 Ok(found) => {
-                    let choice = episodist::release::choose(&found, &show.name, show.language.as_deref(), season, &numbers, &prefs, groups.get(&season).map(String::as_str));
+                    let mut choice = episodist::release::choose(&found, &show.name, show.language.as_deref(), season, &numbers, &prefs, groups.get(&season).map(String::as_str));
+                    // nothing whole in an allowed quality: the best there is (said as a doubt)
+                    if matches!(choice, episodist::release::Choice::Incomplete { .. }) {
+                        let any = episodist::release::choose(&found, &show.name, show.language.as_deref(), season, &numbers, &episodist::release::any_quality(prefs), groups.get(&season).map(String::as_str));
+                        if matches!(any, episodist::release::Choice::Picked { .. }) {
+                            choice = any;
+                        }
+                    }
                     tell(season, Hunt::Done { missing, found, choice, show: show.name.clone(), language: show.language.clone() });
                 }
                 Err(e) => tell(season, Hunt::Failed(format!("{e:#}"))),
@@ -981,6 +1046,8 @@ struct NewShow {
     chosen: HashSet<u32>,
     /// The episodes had already (in the window, or in the library's season folders), by season
     have: HashMap<u32, Vec<u32>>,
+    /// The release chosen by hand for a season (group, quality)
+    pick: HashMap<u32, (String, String)>,
     hunts: HashMap<u32, Hunt>,
     busy: bool,
     error: Option<String>,
@@ -1360,9 +1427,10 @@ enum Msg {
     NewShowPick(String),
     NewShowEpisodes(Slot<Result<Vec<episodist::tvmaze::Episode>, String>>),
     NewShowSeason(u32, bool),
+    /// Another release chosen for a season (group, quality)
+    NewShowPickRelease(u32, String, String),
     /// What the dialog's show has already looked up (the window, the library)
     NewShowHave,
-    NewShowFind,
     NewShowHunted(Slot<(u32, Hunt)>),
     NewShowDownload,
     /// Settings: downloads start after logging in, or not
@@ -4021,6 +4089,29 @@ impl RenameWindow {
         !dirs.is_empty() && dirs.iter().all(|d| self.plans.iter().any(|p| p.show.as_ref().is_some_and(|s| s.id == show) && (p.dir == *d || target_dir(p) == *d)))
     }
 
+    /// Looks for the dialog's show's `seasons` (their episodes not had yet) in the background.
+    fn find_new_show(&mut self, seasons: &[u32], context: &ComponentContext<Self>) {
+        let engine = self.any_engine();
+        let (Some(engine), Some(n)) = (engine, &mut self.new_show) else { return };
+        let Some(show) = n.show.clone() else { return };
+        let mut seasons = seasons.to_vec();
+        seasons.sort_unstable();
+        for s in &seasons {
+            n.hunts.insert(*s, Hunt::Searching);
+        }
+        // what is had already (the window, the library's season folders): not again
+        let present: HashMap<u32, Vec<u32>> = n.have.clone();
+        let prowlarr = episodist::prowlarr::find(self.config.torrents.prowlarr_url.as_deref(), self.config.torrents.prowlarr_key.as_deref());
+        let prefs = self.config.torrents.prefs.clone();
+        let report = context.completion();
+        std::thread::spawn(move || {
+            let tell = |season: u32, h: Hunt| {
+                let _ = report.clone().complete(Msg::NewShowHunted(Arc::new(Mutex::new(Some((season, h))))));
+            };
+            hunt_seasons(&engine, &show, &seasons, &present, &HashMap::new(), prowlarr.as_ref(), &prefs, &tell);
+        });
+    }
+
     /// TVmaze and the rules: the window's (when folders are open), else made now (an empty
     /// window, for the "Download a show" dialog).
     fn any_engine(&self) -> Option<Arc<Engine>> {
@@ -4048,7 +4139,6 @@ impl RenameWindow {
     /// Sends what the "Download a show" dialog found to the downloading process: each episode
     /// into its season's folder in the library, named by the format.
     fn download_new_show(&mut self, context: &ComponentContext<Self>) {
-        use episodist::release::Choice;
         let Some(n) = &self.new_show else { return };
         let Some(show) = n.show.clone() else { return };
         let (Some(root), Some(engine)) = (self.config.library.root.clone(), self.any_engine()) else { return };
@@ -4057,22 +4147,15 @@ impl RenameWindow {
         let languages = self.subtitle_languages();
         let mut jobs: Vec<Job> = Vec::new();
         for (&season, hunt) in &n.hunts {
-            // (a season no allowed quality has whole: what there is of it)
-            let part = partial_pick(hunt, season, &self.config.torrents.prefs);
-            let (pack, episodes, missing) = match hunt {
-                Hunt::Done { missing, choice: Choice::Picked { pack, episodes, .. }, .. } => (pack.clone(), episodes.clone(), missing),
-                Hunt::Done { missing, choice: Choice::Incomplete { .. }, .. } if !part.is_empty() => (None, part, missing),
-                _ => continue,
-            };
+            // the release taken for the season (chosen, else what was found best), episode by episode
+            let (options, ranked) = season_options(hunt, season, &self.config.torrents.prefs);
+            let Some(option) = season_option(hunt, &options, n.pick.get(&season)) else { continue };
+            let taken = option_releases(hunt, &ranked, &option);
+            let Hunt::Done { missing, .. } = hunt else { continue };
             let Some(dir) = episodist::plan::library_dir(&library, &show, season, &engine.rules, self.config.naming.windows_compatible) else { continue };
             for m in missing {
-                let release = match &pack {
-                    Some(c) => c.release.clone(),
-                    None => match episodes.iter().find(|(e, _)| *e == m.episode) {
-                        Some((_, c)) => c.release.clone(),
-                        None => continue,
-                    },
-                };
+                let Some((_, c)) = taken.iter().find(|(e, _)| *e == m.episode) else { continue };
+                let release = c.release.clone();
                 let part = episodist::naming::release_part(&release.title, "").to_string();
                 let title = if episodist::naming::is_placeholder(&m.title) { "" } else { m.title.as_str() };
                 let vars = episodist::naming::Vars { show: &show.name, year: show.year(), season, episodes: &[m.episode], title, airdate: None, release: &part };
@@ -4104,7 +4187,6 @@ impl RenameWindow {
 
     /// The "Download a show" dialog: the show by name, its seasons, what is found, Download.
     fn new_show_view(&self, context: &ViewContext<Self>) -> ContentDialog {
-        use episodist::release::Choice;
         let empty = NewShow::default();
         let n = self.new_show.as_ref().unwrap_or(&empty);
         let mut parts: Vec<View> = Vec::new();
@@ -4164,60 +4246,55 @@ impl RenameWindow {
                     .on_is_checked_changed(context.callback(move |v: Option<bool>| Msg::NewShowSeason(season, v.unwrap_or(false))))
                     .into(),
             );
-            let note: Option<(String, bool)> = match n.hunts.get(&season) {
+            // what was found: the release taken (a list to choose another), what it has, why
+            // not sure (a quality not allowed, few seeders…)
+            let note: Option<(String, Level)> = match n.hunts.get(&season) {
                 None => None,
-                Some(Hunt::Searching) => Some((tr("Hledám…", "Looking…").to_string(), false)),
-                Some(Hunt::Complete) => Some((tr("Nic nechybí.", "Nothing is missing.").to_string(), false)),
-                Some(Hunt::Failed(why)) => Some((note_text(why), true)),
-                Some(Hunt::Done { missing, choice, language, .. }) => match choice {
-                    Choice::Picked { pack: Some(c), doubts, .. } => {
-                        episodes_to_get += missing.len();
-                        let info = &c.info;
-                        let desc = [info.quality, info.source, info.codec].into_iter().flatten().collect::<Vec<_>>().join(" ");
-                        let mut t = format!("{} {} ({desc})", tr("Celá řada:", "Whole season:"), c.release.title);
-                        if !doubts.is_empty() {
-                            t += &format!("\n{} {}", tr("Pozor:", "Note:"), doubts.iter().map(doubt_text).collect::<Vec<_>>().join(", "));
-                        }
-                        let _ = language;
-                        Some((t, false))
-                    }
-                    Choice::Picked { episodes, doubts, .. } => {
-                        episodes_to_get += episodes.len();
-                        let mut groups: Vec<String> = episodes.iter().filter_map(|(_, c)| c.info.group.clone()).collect();
-                        groups.sort();
-                        groups.dedup();
-                        let mut t = format!("{} {} {}, {}", episodes.len(), tr("z", "of"), episodes_of(missing.len()), groups.join(", "));
-                        if !doubts.is_empty() {
-                            t += &format!("\n{} {}", tr("Pozor:", "Note:"), doubts.iter().map(doubt_text).collect::<Vec<_>>().join(", "));
-                        }
-                        Some((t, false))
-                    }
-                    Choice::Incomplete { .. } => {
-                        let part = partial_pick(n.hunts.get(&season).unwrap(), season, &self.config.torrents.prefs);
-                        if part.is_empty() {
-                            Some((tr("Nenalezeno v povolené kvalitě.", "Not found in an allowed quality.").to_string(), true))
-                        } else {
-                            episodes_to_get += part.len();
-                            let quality = part[0].1.info.quality.clone().unwrap_or_default();
-                            let lacking: Vec<String> = missing.iter().map(|m| m.episode).filter(|e| !part.iter().any(|(p, _)| p == e)).map(|e| e.to_string()).collect();
-                            Some((format!("{} {} {} ({quality}), {} {}", part.len(), tr("z", "of"), episodes_of(missing.len()), tr("chybí", "missing"), lacking.join(", ")), false))
+                Some(Hunt::Searching) => Some((tr("Hledám…", "Looking…").to_string(), Level::Info)),
+                Some(Hunt::Complete) => Some((tr("Nic nechybí.", "Nothing is missing.").to_string(), Level::Info)),
+                Some(Hunt::Failed(why)) => Some((note_text(why), Level::Warning)),
+                Some(hunt @ Hunt::Done { missing, language, .. }) => {
+                    let (options, ranked) = season_options(hunt, season, &self.config.torrents.prefs);
+                    match season_option(hunt, &options, n.pick.get(&season)) {
+                        None => Some((tr("Nic nenalezeno.", "Nothing found.").to_string(), Level::Warning)),
+                        Some(option) => {
+                            let taken = option_releases(hunt, &ranked, &option);
+                            episodes_to_get += taken.len();
+                            // ▾ the release: the season's others to choose from
+                            let label = |o: &SeasonOption| format!("{} ({}), {} {} {}", o.group, o.desc, o.count, tr("z", "of"), episodes_of(missing.len()));
+                            let items: Vec<MenuItem> = options.iter().enumerate().map(|(i, o)| MenuItem::item(i, if *o == option { format!("✓  {}", label(o)) } else { label(o) })).collect();
+                            let picks: Vec<(String, String)> = options.iter().map(|o| (o.group.clone(), o.quality.clone())).collect();
+                            let menu = Menu::new(items, context.callback(move |key: Key| match (0..picks.len()).find(|i| key == Key::from(*i)) {
+                                Some(i) => Msg::NewShowPickRelease(season, picks[i].0.clone(), picks[i].1.clone()),
+                                None => Msg::Nothing,
+                            }));
+                            parts.push(Border::new().margin(Thickness::new(28.0, -6.0, 0.0, 0.0)).content(chooser(&label(&option), menu)).into());
+                            let lacking: Vec<String> = missing.iter().map(|m| m.episode).filter(|e| !taken.iter().any(|(t, _)| t == e)).map(|e| e.to_string()).collect();
+                            let mut notes: Vec<String> = Vec::new();
+                            if !lacking.is_empty() {
+                                notes.push(format!("{} {}", tr("chybí díly", "missing episodes"), lacking.join(", ")));
+                            }
+                            let doubts = taken.first().map(|(_, c)| episodist::release::doubts_of(c, &self.config.torrents.prefs, language.as_deref())).unwrap_or_default();
+                            notes.extend(doubts.iter().map(doubt_text));
+                            (!notes.is_empty()).then(|| (notes.join(", "), Level::Warning))
                         }
                     }
-                },
+                }
             };
-            if let Some((t, bad)) = note {
-                let tb = TextBlock::new().text(t).text_wrapping(TextWrapping::Wrap).margin(Thickness::new(28.0, -6.0, 0.0, 4.0)).opacity(0.8);
-                parts.push(if bad { tb.foreground(ThemeBrush::SystemCritical).into() } else { tb.into() });
+            if let Some((t, level)) = note {
+                let tb = TextBlock::new().text(t).text_wrapping(TextWrapping::Wrap).margin(Thickness::new(28.0, -4.0, 0.0, 4.0));
+                parts.push(match level {
+                    Level::Warning => tb.foreground(Color::rgb(0xB8, 0x7A, 0x00)).into(),
+                    _ => tb.opacity(0.8).into(),
+                });
             }
         }
-        let can_find = n.show.is_some() && !n.chosen.is_empty() && !n.hunts.values().any(|h| matches!(h, Hunt::Searching));
         let buttons = StackPanel::new()
             .orientation(Orientation::Horizontal)
             .spacing(8.0)
             .horizontal_alignment(HorizontalAlignment::Right)
             .margin(Thickness::new(0.0, 16.0, 0.0, 0.0))
             .children(vec![
-                Button::new().min_width(SETTINGS_BUTTON).content(tr("Najít", "Find")).is_enabled(can_find).on_click(context.callback(|()| Msg::NewShowFind)).into(),
                 Button::new()
                     .min_width(SETTINGS_BUTTON)
                     .style(ButtonStyle::Accent)
@@ -5338,30 +5415,18 @@ impl Component for RenameWindow {
                         n.chosen.insert(season);
                     } else {
                         n.chosen.remove(&season);
+                        n.hunts.remove(&season);
                     }
-                    n.hunts.remove(&season);
+                }
+                // checked: looked for at once (that season)
+                if on {
+                    self.find_new_show(&[season], context);
                 }
             }
-            Msg::NewShowFind => {
-                let engine = self.any_engine();
-                let (Some(engine), Some(n)) = (engine, &mut self.new_show) else { return };
-                let Some(show) = n.show.clone() else { return };
-                let mut seasons: Vec<u32> = n.chosen.iter().copied().collect();
-                seasons.sort_unstable();
-                for s in &seasons {
-                    n.hunts.insert(*s, Hunt::Searching);
+            Msg::NewShowPickRelease(season, group, quality) => {
+                if let Some(n) = &mut self.new_show {
+                    n.pick.insert(season, (group, quality));
                 }
-                // what is had already (the window, the library's season folders): not again
-                let present: HashMap<u32, Vec<u32>> = n.have.clone();
-                let prowlarr = episodist::prowlarr::find(self.config.torrents.prowlarr_url.as_deref(), self.config.torrents.prowlarr_key.as_deref());
-                let prefs = self.config.torrents.prefs.clone();
-                let report = context.completion();
-                std::thread::spawn(move || {
-                    let tell = |season: u32, h: Hunt| {
-                        let _ = report.clone().complete(Msg::NewShowHunted(Arc::new(Mutex::new(Some((season, h))))));
-                    };
-                    hunt_seasons(&engine, &show, &seasons, &present, &HashMap::new(), prowlarr.as_ref(), &prefs, &tell);
-                });
             }
             Msg::NewShowHunted(slot) => {
                 if let (Some(n), Some((season, h))) = (&mut self.new_show, take(&slot)) {

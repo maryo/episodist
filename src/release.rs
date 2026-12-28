@@ -16,7 +16,7 @@ use std::sync::LazyLock;
 /// What a release's name says.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Info {
-    /// "2160p", "1440p", "1080p", "720p", "576p", "480p"
+    /// "2160p", "1440p", "1080p", "720p", "576p", "480p", "?" (no resolution said)
     pub quality: Option<&'static str>,
     /// "WEB-DL", "WEBRip", "WEB", "BluRay", "HDTV", "DVD"
     pub source: Option<&'static str>,
@@ -125,7 +125,8 @@ pub fn read(name: &str) -> Info {
     } else if has("480p") || has("480i") {
         Some("480p")
     } else {
-        None
+        // no resolution said ("DVDRip.XviD", "HDTV.x264"): not known (it may be anything)
+        Some("?")
     };
     let source = if has("webdl") || pair("web", "dl") {
         Some("WEB-DL")
@@ -331,6 +332,8 @@ pub enum Doubt {
     Source { release: String, source: String },
     /// Not in the first language wanted (none had it)
     Sound { release: String },
+    /// In a quality not allowed (nothing in one allowed): which
+    Quality { release: String, quality: String },
 }
 
 /// What doubts a release taken leaves (see `Doubt`).
@@ -351,7 +354,27 @@ pub fn doubts_of(c: &Candidate, prefs: &Prefs, original: Option<&str>) -> Vec<Do
     if c.info.sound_rank(&prefs.sounds, original).is_none_or(|r| r > 0) {
         out.push(Doubt::Sound { release: title() });
     }
+    if let Some(q) = c.info.quality
+        && !prefs.qualities.iter().any(|x| x == q)
+    {
+        out.push(Doubt::Quality { release: title(), quality: q.to_string() });
+    }
     out
+}
+
+/// Every quality, best first; "?": not said (last: it may be anything).
+pub const QUALITIES: &[&str] = &["2160p", "1440p", "1080p", "720p", "576p", "480p", "?"];
+
+/// `prefs` taking any quality: the allowed ones first, then the others, best first (when none
+/// allowed is to be had, the best there is).
+pub fn any_quality(prefs: &Prefs) -> Prefs {
+    let mut p = prefs.clone();
+    for q in QUALITIES {
+        if !p.qualities.iter().any(|x| x == q) {
+            p.qualities.push(q.to_string());
+        }
+    }
+    p
 }
 
 /// What is taken for a season.
