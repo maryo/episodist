@@ -319,13 +319,18 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-/// The video a subtitle belongs to ("X.mkv" for "X.cs.srt"), if it is in the same folder.
+/// The video a subtitle belongs to ("X.mkv" for "X.cs.srt"), if it is in the same folder, or
+/// (the subtitle in a "Subs" folder, as subtitles in pictures are kept) in the folder above.
 pub fn video_for_subtitle(sub: &Path) -> Option<PathBuf> {
     let name = file_name(sub);
     let dir = sub.parent()?;
-    list_dir(dir).ok()?.into_iter().find(|v| {
-        media_kind(v) == Some(MediaKind::Video) && name.starts_with(&format!("{}.", stem(v)))
-    })
+    let find = |d: &Path| list_dir(d).ok()?.into_iter().find(|v| media_kind(v) == Some(MediaKind::Video) && name.starts_with(&format!("{}.", stem(v))));
+    find(dir).or_else(|| if is_subs_dir(dir) { find(dir.parent()?) } else { None })
+}
+
+/// A folder of a video's subtitles beside it ("Subs", as releases have them).
+fn is_subs_dir(dir: &Path) -> bool {
+    file_name(dir).eq_ignore_ascii_case("subs")
 }
 
 /// Turn the selected files and folders into groups (one show in one folder each).
@@ -787,9 +792,14 @@ fn plan_file(src: &Path, kind: MediaKind, ctx: &FileCtx, opts: &Options, taken: 
     let mut companions = Vec::new();
     if kind == MediaKind::Video {
         let prefix = format!("{old_stem}.");
-        let subs: Vec<PathBuf> = list_dir(dir).unwrap_or_default().into_iter().filter(|p| {
-            media_kind(p) == Some(MediaKind::Subtitle) && file_name(p).starts_with(&prefix)
-        }).collect();
+        // (and those in "Subs" beside it)
+        let subs_beside = list_dir(dir).unwrap_or_default().into_iter().find(|d| is_subs_dir(d) && d.is_dir());
+        let subs: Vec<PathBuf> = list_dir(dir)
+            .unwrap_or_default()
+            .into_iter()
+            .chain(subs_beside.map(|d| list_dir(&d).unwrap_or_default()).unwrap_or_default())
+            .filter(|p| media_kind(p) == Some(MediaKind::Subtitle) && file_name(p).starts_with(&prefix))
+            .collect();
         // the most wanted language this episode's text subtitles are in: those go without a code
         let present: Vec<String> = subs.iter().filter(|s| !crate::subtitles::picture_apart(s)).filter_map(|s| crate::subtitles::subtitle_language(s)).collect();
         let best = crate::subtitles::best_language(&present, &opts.languages);
@@ -1220,5 +1230,26 @@ mod virtual_tests {
         assert!(list_dir(&root.join("Show.S05.1080p-X")).unwrap().iter().any(|p| p.ends_with("Show.S05E01.1080p-X.cs.srt")));
         forget_virtual(&root);
         assert!(!virtual_dir(&root));
+    }
+}
+
+#[cfg(test)]
+mod subs_dir_tests {
+    use super::*;
+
+    #[test]
+    fn subtitles_in_subs_belong_to_the_video_above() {
+        let dir = std::env::temp_dir().join(format!("episodist-subs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Show").join("Season 4").join("Subs")).unwrap();
+        let season = dir.join("Show").join("Season 4");
+        std::fs::write(season.join("01 - One.mkv"), "").unwrap();
+        std::fs::write(season.join("Subs").join("01 - One.cs.idx"), "").unwrap();
+        std::fs::write(season.join("Subs").join("01 - One.cs.sub"), "").unwrap();
+        assert_eq!(video_for_subtitle(&season.join("Subs").join("01 - One.cs.idx")), Some(season.join("01 - One.mkv")));
+        let rules = Rules::new(&[], &[]).unwrap();
+        let (groups, _) = collect(std::slice::from_ref(&season), &rules).unwrap();
+        assert_eq!(groups.len(), 1, "{:?}", groups.iter().map(|g| &g.dir).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

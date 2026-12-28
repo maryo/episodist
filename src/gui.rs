@@ -1023,12 +1023,15 @@ impl RenameWindow {
         let (true, Some(show)) = (self.torrents_on(), show) else {
             return Border::new().grid_column(column).into();
         };
+        let mut items = Vec::new();
+        // (every episode aired there already: nothing to find)
+        if !self.nothing_missing(sections) {
+            items.push(MenuItem::item("find", tr("Najít chybějící díly", "Find missing episodes")));
+        }
+        items.push(MenuItem::item("more", tr("Stáhnout další řady…", "Download other seasons…")));
         let sections = sections.to_vec();
         let menu = Menu::new(
-            vec![
-                MenuItem::item("find", tr("Najít chybějící díly", "Find missing episodes")),
-                MenuItem::item("more", tr("Stáhnout další řady…", "Download other seasons…")),
-            ],
+            items,
             context.callback(move |key: Key| if key == Key::from("more") { Msg::NewShowFor(Box::new(show.clone())) } else { Msg::FindMissing(sections.clone()) }),
         );
         Button::new()
@@ -2036,6 +2039,8 @@ enum Msg {
     TorrentFiles(PathBuf, Slot<Result<(Vec<(String, i64)>, Option<String>), String>>),
     /// A given torrent taken away (still being read, or failed)
     TorrentForget(PathBuf),
+    /// A show's episodes aired so far (by season)
+    Aired(u64, Slot<HashMap<u32, Vec<u32>>>),
     /// Files and folders pasted (copied in Explorer): as if dropped
     PasteFiles(Vec<PathBuf>),
     /// ⤓'s menu: a .torrent to pick; the clipboard's magnet link
@@ -2117,6 +2122,8 @@ struct RenameWindow {
     prowlarr_state: Option<String>,
     /// The torrents given (by their root "torrent:<id>"), planned as folders
     torrents: HashMap<PathBuf, TorrentSource>,
+    /// The episodes aired so far by show and season (TVmaze; an empty map: being asked)
+    aired: HashMap<u64, HashMap<u32, Vec<u32>>>,
     /// The "Download a show" dialog (when open)
     new_show: Option<NewShow>,
     /// Settings' boxes of groups preferred and left out, as typed
@@ -2973,7 +2980,7 @@ impl RenameWindow {
         }
         let title = if season { tr("Zdroj časování série", "Timing source of the season") } else { tr("Zdroj časování", "Timing source") };
         let mut menu = vec![MenuItem::item("explorer", tr("Otevřít v Průzkumníku", "Open in Explorer"))];
-        if self.torrents_on() {
+        if self.torrents_on() && !self.nothing_missing(sections) {
             menu.push(MenuItem::item("find", tr("Najít chybějící díly", "Find missing episodes")));
         }
         // the seasons' downloads running or waiting
@@ -3165,6 +3172,42 @@ impl RenameWindow {
     }
 
     /// The episodes (by season) these sections have of their show.
+    /// Whether the sections' seasons have every episode aired so far (TVmaze, once known): no
+    /// missing ones to find. Not known yet: false.
+    fn nothing_missing(&self, sections: &[usize]) -> bool {
+        let Some(show) = sections.iter().find_map(|&g| self.plans.get(g)?.show.as_ref().map(|s| s.id)) else { return false };
+        let Some(aired) = self.aired.get(&show) else { return false };
+        let mut seasons: Vec<u32> = sections.iter().filter_map(|&g| self.plans.get(g)).flat_map(|p| self.plan_seasons(p)).collect();
+        seasons.sort_unstable();
+        seasons.dedup();
+        let present = self.present_episodes(show);
+        !seasons.is_empty() && seasons.iter().all(|s| aired.get(s).is_none_or(|eps| eps.iter().all(|e| present.get(s).is_some_and(|p| p.contains(e)))))
+    }
+
+    /// The episodes aired so far of the shows in the window (TVmaze, kept), for those not known yet.
+    fn look_aired(&mut self, context: &ComponentContext<Self>) {
+        let Some(engine) = self.engine.clone() else { return };
+        let mut shows: Vec<u64> = self.plans.iter().filter_map(|p| p.show.as_ref().map(|s| s.id)).filter(|id| !self.aired.contains_key(id)).collect();
+        shows.sort_unstable();
+        shows.dedup();
+        for id in shows {
+            self.aired.insert(id, HashMap::new());
+            let engine = engine.clone();
+            let report = context.completion();
+            std::thread::spawn(move || {
+                let today = episodist::plan::days_ago(0);
+                let mut aired: HashMap<u32, Vec<u32>> = HashMap::new();
+                let Ok(episodes) = engine.client.episodes(id) else { return };
+                for e in episodes.iter().filter(|e| e.season > 0 && e.airdate.as_deref().is_some_and(|d| !d.is_empty() && d <= today.as_str())) {
+                    if let Some(n) = e.number {
+                        aired.entry(e.season).or_default().push(n);
+                    }
+                }
+                let _ = report.complete(Msg::Aired(id, Arc::new(Mutex::new(Some(aired)))));
+            });
+        }
+    }
+
     fn present_episodes(&self, show: u64) -> HashMap<u32, Vec<u32>> {
         let mut out: HashMap<u32, Vec<u32>> = HashMap::new();
         // (those on the downloads' queue, going or failed, as had: not sent twice)
@@ -5477,6 +5520,7 @@ impl Component for RenameWindow {
             groups_text: (None, None),
             new_show: None,
             torrents: HashMap::new(),
+            aired: HashMap::new(),
             autostart: false,
             prowlarr_here: episodist::prowlarr::find(None, None).is_some(),
             prowlarr_state: None,
@@ -5651,6 +5695,8 @@ impl Component for RenameWindow {
                         }
                         // (torrents chosen to download: theirs sent as soon as they are planned)
                         self.start_auto(context);
+                        // (what has aired: whether missing episodes can be found)
+                        self.look_aired(context);
                         self.add_download_sections();
                         self.pending = planned.ambiguous;
                         self.read_headers(context);
@@ -5668,6 +5714,11 @@ impl Component for RenameWindow {
             }
             Msg::Dropped(DroppedData::Text(t)) if torrent_link(&t).is_some() => self.update(Msg::TorrentGiven(Given::Magnet(t.trim().to_string())), context),
             Msg::PasteFiles(files) => self.add_given_paths(files, context),
+            Msg::Aired(id, slot) => {
+                if let Some(aired) = take(&slot) {
+                    self.aired.insert(id, aired);
+                }
+            }
             Msg::Dropped(DroppedData::StorageItems(items)) => self.add_given_paths(items.into_iter().map(|i| PathBuf::from(i.path)).collect(), context),
             Msg::Dropped(_) => {}
             Msg::Clear if self.moving => {}
