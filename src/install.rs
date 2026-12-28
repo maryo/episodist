@@ -223,6 +223,7 @@ fn hide_window(c: &mut Command) {
 const PHONES_RULE: &str = "Episodist (phones)";
 
 /// Whether the firewall lets the phones in (its rule there and on); None: cannot tell.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn phones_allowed(port: u16) -> Option<bool> {
     let script = format!(
         "$r = Get-NetFirewallRule -DisplayName '{PHONES_RULE}' -ErrorAction SilentlyContinue | Where-Object {{ $_.Enabled -eq 'True' }}; \
@@ -242,6 +243,7 @@ pub fn phones_allowed(port: u16) -> Option<bool> {
 /// Lets the phones in: a rule for this program on its port, on private and public networks
 /// (Windows 11 makes home networks public); asks for an administrator. Only local networks are
 /// answered anyway (the downloading process sees to that).
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn allow_phones(port: u16) -> Result<()> {
     let exe = std::env::current_exe().context("cannot find episodist.exe")?;
     let inner = format!(
