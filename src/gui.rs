@@ -603,6 +603,17 @@ fn doubt_text(d: &episodist::release::Doubt) -> String {
     }
 }
 
+/// A show's folder from its season's ("…\Orphan Black\Season 4" → "…\Orphan Black"); a folder
+/// not named as a season is the show's own.
+fn show_folder(dir: &Path) -> PathBuf {
+    let name = dir.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let seasonal = ["season", "série", "serie", "řada", "rada", "staffel", "saison", "temporada", "s0", "s1", "specials"].iter().any(|w| name.starts_with(w));
+    match dir.parent() {
+        Some(p) if seasonal => p.to_path_buf(),
+        _ => dir.to_path_buf(),
+    }
+}
+
 /// A view with a right button menu (when there is one).
 fn with_menu(menu: Option<Menu>, view: impl Into<View>) -> View {
     let view = view.into();
@@ -1619,6 +1630,8 @@ enum Msg {
     OpenLink(&'static str),
     /// A page a source gave (a release's): opened when it is a web page
     OpenUrl(String),
+    /// A folder opened in Explorer, with a file in it selected
+    OpenFolder(PathBuf, Option<PathBuf>),
     ProwlarrUrl(String),
     ProwlarrKey(String),
     Quality(&'static str, bool),
@@ -2584,16 +2597,18 @@ impl RenameWindow {
     /// The one in use ticked. None: no subtitle files there.
     /// `season`: the menu of one season (else of the whole show). Kept with the show (its TVmaze
     /// id), so subtitles added later count too.
-    fn source_menu(&self, sections: &[usize], season: bool, context: &ViewContext<Self>) -> Option<Menu> {
+    fn source_menu(&self, sections: &[usize], season: bool, folder: PathBuf, context: &ViewContext<Self>) -> Option<Menu> {
         let first = self.plans.get(*sections.first()?)?;
-        let show = first.show.as_ref()?.id;
+        // (no show known: the folder only)
+        let only_folder = |folder: PathBuf| Some(Menu::new(vec![MenuItem::item("explorer", tr("Otevřít v Průzkumníku", "Open in Explorer"))], context.callback(move |_: Key| Msg::OpenFolder(folder.clone(), None))));
+        let Some(show) = first.show.as_ref().map(|s| s.id) else { return only_folder(folder) };
         // the season's, when all its episodes are of one
         let mut seasons: Vec<u32> = sections.iter().flat_map(|&g| &self.plans[g].items).filter_map(|i| i.episode.as_ref().map(|e| e.season)).collect();
         seasons.sort_unstable();
         seasons.dedup();
         let key = match (season, seasons.as_slice()) {
             (true, [s]) => format!("{show}/{s}"),
-            (true, _) => return None,
+            (true, _) => return only_folder(folder),
             (false, _) => show.to_string(),
         };
         // the endings of the subtitle files next to the videos; files marked one by one; those
@@ -2655,7 +2670,7 @@ impl RenameWindow {
             items.push(MenuItem::item(n + 1, tick(label, on)));
         }
         let title = if season { tr("Zdroj časování série", "Timing source of the season") } else { tr("Zdroj časování", "Timing source") };
-        let mut menu = Vec::new();
+        let mut menu = vec![MenuItem::item("explorer", tr("Otevřít v Průzkumníku", "Open in Explorer"))];
         if self.torrents_on() {
             menu.push(MenuItem::item("find", tr("Najít chybějící díly", "Find missing episodes")));
         }
@@ -2677,6 +2692,9 @@ impl RenameWindow {
             menu.push(MenuItem::submenu("source", title, items));
         }
         Some(Menu::new(menu, context.callback(move |k: Key| {
+            if k == Key::from("explorer") {
+                return Msg::OpenFolder(folder.clone(), None);
+            }
             if k == Key::from("check") {
                 return Msg::CheckTiming(to_check.clone(), false);
             }
@@ -6029,6 +6047,16 @@ impl Component for RenameWindow {
             Msg::OpenLink(url) => {
                 let _ = std::process::Command::new("explorer").arg(url).spawn();
             }
+            Msg::OpenFolder(folder, file) => {
+                use std::os::windows::process::CommandExt as _;
+                let mut c = std::process::Command::new("explorer");
+                // (Explorer reads "/select,"path"" itself: not quoted as one argument)
+                match file.filter(|f| f.exists()) {
+                    Some(f) => c.raw_arg(format!("/select,\"{}\"", f.display())),
+                    None => c.arg(&folder),
+                };
+                let _ = c.spawn();
+            }
             // (from a source: only a web page, never a file or a program)
             Msg::OpenUrl(url) => {
                 if url.starts_with("https://") || url.starts_with("http://") {
@@ -6589,14 +6617,17 @@ impl Component for RenameWindow {
                 .flat_map(|i| i.companions.iter().map(|c| (c.from.clone(), i.src.clone())))
                 .collect();
             let one = vec![(sub.to_path_buf(), video.to_path_buf())];
-            let mut items = Vec::new();
+            let (folder, file) = (sub.parent().map(Path::to_path_buf).unwrap_or_default(), sub.to_path_buf());
+            let mut items = vec![MenuItem::item("explorer", tr("Otevřít v Průzkumníku", "Open in Explorer"))];
             // (the source itself: nothing to check)
             if can_check && !is_reference {
                 items.push(MenuItem::item("check", tr("Ověřit časování", "Check the timing")));
             }
             items.push(MenuItem::item("one", label));
             Menu::new(items, context.callback(move |k: Key| {
-                if k == Key::from("check") {
+                if k == Key::from("explorer") {
+                    Msg::OpenFolder(folder.clone(), Some(file.clone()))
+                } else if k == Key::from("check") {
                     Msg::CheckTiming(one.clone(), true)
                 } else if is_reference {
                     Msg::TimingSource(one.clone(), Vec::new())
@@ -6858,7 +6889,7 @@ impl Component for RenameWindow {
                         );
                     } else {
                         cells.push(with_menu(
-                            self.source_menu(&seasons, false, context),
+                            self.source_menu(&seasons, false, show_folder(&self.plans[first].dir), context),
                             Border::new()
                                 .grid_row(row)
                                 .grid_column(2)
@@ -6961,7 +6992,7 @@ impl Component for RenameWindow {
                 let name = plan.show.as_ref().map_or_else(|| plan.hint.name.clone(), |s| s.label());
 
                 cells.push(with_menu(
-                    self.source_menu(&[g], false, context),
+                    self.source_menu(&[g], false, plan.dir.clone(), context),
                     Border::new()
                         .grid_row(row)
                         .grid_column(2)
@@ -7026,7 +7057,7 @@ impl Component for RenameWindow {
                     // a season under its show: just the folder ("Season 2")
                     cells.pop();
                     cells.push(with_menu(
-                        self.source_menu(&[g], true, context),
+                        self.source_menu(&[g], true, plan.dir.clone(), context),
                         Border::new()
                             .grid_row(row)
                             .grid_column(2)
@@ -7170,12 +7201,16 @@ impl Component for RenameWindow {
                         }
                         // what cannot be renamed is grey, like what needs no renaming
                         let why = note.as_deref().map(note_text);
+                        let in_explorer = {
+                            let (folder, file) = (item.src.parent().map(Path::to_path_buf).unwrap_or_default(), item.src.clone());
+                            Menu::new(vec![MenuItem::item("explorer", tr("Otevřít v Průzkumníku", "Open in Explorer"))], context.callback(move |_: Key| Msg::OpenFolder(folder.clone(), Some(file.clone()))))
+                        };
                         cells.push(match (&why, checkable) {
                             (Some(w), _) => noted(old, row, indent, !checkable, w),
                             // its subtitles inside: badges after the name
                             (None, true) => cell(old.clone(), row, 1, false, indent),
                             (None, false) => dim(old, row, indent),
-                        });
+                        }.menu(in_explorer));
                         // its languages (subtitles inside) and its status after it
                         let (codes, tip) = self.inside_badges(item);
                         cells.push(details(row, &codes, tip, None, icon.take()));
