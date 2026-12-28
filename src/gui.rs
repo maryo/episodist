@@ -175,6 +175,8 @@ struct TorrentSource {
     release: episodist::prowlarr::Release,
     reading: bool,
     error: Option<String>,
+    /// Set when it leaves the window: reading its files stops
+    stop: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// A given torrent's name, its release (a .torrent kept in the work folder: the download removes
@@ -277,6 +279,26 @@ fn torrent_rows(plans: &mut [GroupPlan]) {
             }
         }
     }
+}
+
+/// The .torrent files in a folder and its folders (two levels, as videos are looked for).
+fn torrents_in(dir: &Path) -> Vec<PathBuf> {
+    fn look(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                if depth < 2 {
+                    look(&p, depth + 1, out);
+                }
+            } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("torrent")) {
+                out.push(p);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    look(dir, 0, &mut out);
+    out.sort();
+    out
 }
 
 /// The files and folders on the clipboard (copied in Explorer); none: none there.
@@ -4822,12 +4844,18 @@ impl RenameWindow {
                 self.update(Msg::TorrentGiven(Given::File(path)), context);
                 continue;
             }
+            // (a folder's torrents: opened as its folders are)
+            if path.is_dir() {
+                for t in torrents_in(&path) {
+                    self.update(Msg::TorrentGiven(Given::File(t)), context);
+                }
+            }
             if !self.paths.contains(&path) {
                 self.paths.push(path);
                 added = true;
             }
         }
-        if added && !self.loading {
+        if added {
             self.unchecked = self.unchecked_now();
             self.load(context);
         }
@@ -4835,7 +4863,9 @@ impl RenameWindow {
 
     /// A given torrent taken out of the window (its rows, its files' list).
     fn forget_torrent(&mut self, root: &Path, context: &ComponentContext<Self>) {
-        self.torrents.remove(root);
+        if let Some(t) = self.torrents.remove(root) {
+            t.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         episodist::plan::forget_virtual(root);
         if let Some(at) = self.paths.iter().position(|p| p == root) {
             self.paths.remove(at);
@@ -5328,11 +5358,13 @@ impl Component for RenameWindow {
         }
         // torrents handed over (a .torrent, a magnet link: Windows opening them with Episodist):
         // opened as torrents, the rest listed
-        let (given, paths): (Vec<PathBuf>, Vec<PathBuf>) = input
+        let (mut given, paths): (Vec<PathBuf>, Vec<PathBuf>) = input
             .paths
             .iter()
             .cloned()
             .partition(|p| p.to_string_lossy().starts_with("magnet:") || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("torrent")));
+        // (a folder's torrents: opened as its folders are)
+        given.extend(paths.iter().filter(|p| p.is_dir()).flat_map(|p| torrents_in(p)));
         for p in given {
             let report = context.completion();
             let g = if p.to_string_lossy().starts_with("magnet:") { Given::Magnet(p.to_string_lossy().into_owned()) } else { Given::File(p) };
@@ -5537,7 +5569,8 @@ impl Component for RenameWindow {
             Msg::Dropped(_) => {}
             Msg::Clear if self.moving => {}
             Msg::Clear => {
-                for root in self.torrents.keys() {
+                for (root, t) in &self.torrents {
+                    t.stop.store(true, std::sync::atomic::Ordering::Relaxed);
                     episodist::plan::forget_virtual(root);
                 }
                 self.torrents.clear();
@@ -5580,17 +5613,8 @@ impl Component for RenameWindow {
             Msg::Browse => {
                 let start = self.paths.last().and_then(|p| if p.is_dir() { p.parent() } else { p.parent().and_then(Path::parent) });
                 let picked = pick_folders(tr("Složky se seriály", "Folders with shows"), start, true);
-                let mut added = false;
-                for path in picked {
-                    if !self.paths.contains(&path) {
-                        self.paths.push(path);
-                        added = true;
-                    }
-                }
-                if added && !self.loading {
-                    self.unchecked = self.unchecked_now();
-                    self.load(context);
-                }
+                // (as dropped: their torrents too)
+                self.add_given_paths(picked, context);
             }
             Msg::Undo => self.do_undo(context),
             Msg::Progress(done, total, name) => {
@@ -6119,11 +6143,13 @@ impl Component for RenameWindow {
                     return;
                 }
                 let Some(source) = episodist::download::Source::of(&release) else { return };
-                self.torrents.insert(root.clone(), TorrentSource { release, reading: true, error: None });
-                // its files: a .torrent's at once, a magnet link's from others (as long as it takes)
+                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.torrents.insert(root.clone(), TorrentSource { release, reading: true, error: None, stop: stop.clone() });
+                // its files: a .torrent's at once, a magnet link's from others (as long as it takes,
+                // or until it leaves the window)
                 let report = context.completion();
                 std::thread::spawn(move || {
-                    let files = episodist::download::files_of(&source, Duration::from_secs(24 * 3600), &|| false).map_err(|e| format!("{e:#}"));
+                    let files = episodist::download::files_of(&source, Duration::from_secs(24 * 3600), &|| stop.load(std::sync::atomic::Ordering::Relaxed)).map_err(|e| format!("{e:#}"));
                     let _ = report.complete(Msg::TorrentFiles(root, Arc::new(Mutex::new(Some(files)))));
                 });
             }
@@ -8431,9 +8457,9 @@ impl Component for RenameWindow {
                                         .grid_column(2)
                                         .style(ButtonStyle::Subtle)
                                         .padding(Thickness::new(8.0, 6.0, 8.0, 6.0))
-                                        .content(glyph_text("\u{E74D}", 14.0, Color::rgb(0xC4, 0x2B, 0x1C).into()))
+                                        .content(FontIcon::new().glyph("\u{E711}").font_size(12.0))
                                         .on_click(context.callback(move |()| Msg::TorrentForget(root.clone())))
-                                        .tip(tr("Odebrat torrent", "Take the torrent away")),
+                                        .tip(tr("Odebrat torrent z okna (zjišťování jeho obsahu se zastaví)", "Take the torrent out of the window (reading what it has stops)")),
                                 )),
                         )
                         .tip(tr("Seznam souborů magnet odkazu přichází od ostatních (obvykle za pár sekund). Dokud nikdo torrent nesdílí, čeká se.", "A magnet link's file list comes from others (usually in seconds). While nobody shares the torrent, it waits."))

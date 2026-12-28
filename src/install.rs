@@ -114,7 +114,11 @@ pub fn install() -> Result<()> {
     let _ = std::fs::remove_file(&msix);
     let _ = std::fs::remove_file(&cer);
     registered?;
-    println!("Done: right-click videos, subtitles or folders with them: \"Episodist\".");
+    // offered for .torrent files and magnet links too (not made their default)
+    if let Err(e) = offer_for_torrents(&exe) {
+        println!("Could not offer Episodist for torrents: {e:#}");
+    }
+    println!("Done: right-click videos, subtitles, torrents or folders with them: \"Episodist\".");
     println!("The program is {}", exe.display());
     Ok(())
 }
@@ -144,11 +148,82 @@ fn register(dir: &std::path::Path, msix: &std::path::Path, cer: &std::path::Path
     Ok(())
 }
 
+/// Episodist among the programs that open a .torrent ("Open with") and magnet links (the choice
+/// Windows or a browser offers): only offered, never made the default (another torrent program
+/// stays it). This user's, no administrator needed.
+pub fn offer_for_torrents(exe: &std::path::Path) -> Result<()> {
+    let command = format!("\"{}\" \"%1\"", exe.display());
+    let icon = format!("{},0", exe.display());
+    let set = |key: &str, name: Option<&str>, value: &str| -> Result<()> {
+        let mut c = Command::new("reg");
+        c.args(["add", &format!("HKCU\\{key}"), "/f", "/t", "REG_SZ", "/d", value]);
+        match name {
+            Some(n) => c.args(["/v", n]),
+            None => c.arg("/ve"),
+        };
+        hide_window(&mut c);
+        let out = c.output().context("cannot run reg")?;
+        if !out.status.success() {
+            bail!("cannot write {key}: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(())
+    };
+    let classes = "Software\\Classes";
+    // a .torrent: its own kind, offered in "Open with"
+    set(&format!("{classes}\\Episodist.Torrent"), None, "Torrent")?;
+    set(&format!("{classes}\\Episodist.Torrent\\DefaultIcon"), None, &icon)?;
+    set(&format!("{classes}\\Episodist.Torrent\\shell\\open\\command"), None, &command)?;
+    set(&format!("{classes}\\.torrent\\OpenWithProgids"), Some("Episodist.Torrent"), "")?;
+    // a magnet link: a handler Windows can offer (the default one is left as it is)
+    set(&format!("{classes}\\Episodist.Magnet"), None, "URL:Magnet link")?;
+    set(&format!("{classes}\\Episodist.Magnet"), Some("URL Protocol"), "")?;
+    set(&format!("{classes}\\Episodist.Magnet\\DefaultIcon"), None, &icon)?;
+    set(&format!("{classes}\\Episodist.Magnet\\shell\\open\\command"), None, &command)?;
+    // what it can open, for Windows' lists of programs
+    set("Software\\Episodist\\Capabilities", Some("ApplicationName"), "Episodist")?;
+    set("Software\\Episodist\\Capabilities", Some("ApplicationDescription"), "TV episodes: renaming, subtitles, downloads")?;
+    set("Software\\Episodist\\Capabilities\\FileAssociations", Some(".torrent"), "Episodist.Torrent")?;
+    set("Software\\Episodist\\Capabilities\\URLAssociations", Some("magnet"), "Episodist.Magnet")?;
+    set("Software\\RegisteredApplications", Some("Episodist"), "Software\\Episodist\\Capabilities")?;
+    Ok(())
+}
+
+/// Episodist no longer offered for .torrent files and magnet links.
+pub fn stop_offering_for_torrents() {
+    for (key, value) in [
+        ("Software\\Classes\\Episodist.Torrent", None),
+        ("Software\\Classes\\Episodist.Magnet", None),
+        ("Software\\Episodist", None),
+        ("Software\\Classes\\.torrent\\OpenWithProgids", Some("Episodist.Torrent")),
+        ("Software\\RegisteredApplications", Some("Episodist")),
+    ] {
+        let mut c = Command::new("reg");
+        c.args(["delete", &format!("HKCU\\{key}"), "/f"]);
+        if let Some(v) = value {
+            c.args(["/v", v]);
+        }
+        hide_window(&mut c);
+        let _ = c.output();
+    }
+}
+
+/// A command run without a console window flashing up (from the window).
+fn hide_window(c: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    #[cfg(not(windows))]
+    let _ = c;
+}
+
 pub fn uninstall() -> Result<()> {
     if !cfg!(windows) {
         bail!("the context menu is for Windows 11 (Explorer)");
     }
     powershell("Get-AppxPackage -Name Episodist | Remove-AppxPackage").context("removing the package")?;
+    stop_offering_for_torrents();
     println!("The context menu entry is gone.");
     // its files too (the DLL may still be open in Explorer for a while: then it stays)
     if let Ok(dir) = install_dir() {

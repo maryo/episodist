@@ -85,10 +85,25 @@ fn has_ext(p: &Path, list: &[&str]) -> bool {
 }
 
 fn is_media(p: &Path) -> bool {
-    has_ext(p, VIDEO) || has_ext(p, SUBTITLES)
+    has_ext(p, VIDEO) || has_ext(p, SUBTITLES) || torrent_with_videos(p)
 }
 
-/// A folder with videos or subtitles in it, or in its folders (two levels, as the app looks).
+/// A .torrent with videos among its files (read from the file itself: the names in its list,
+/// "….mkv" followed by what a list of them goes on with). A big one (over 4 MB) is not read.
+fn torrent_with_videos(p: &Path) -> bool {
+    if !has_ext(p, &["torrent"]) || std::fs::metadata(p).map_or(true, |m| m.len() > 4 << 20) {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(p) else { return false };
+    let lower: Vec<u8> = bytes.iter().map(u8::to_ascii_lowercase).collect();
+    VIDEO.iter().any(|ext| {
+        let needle = format!(".{ext}");
+        lower.windows(needle.len() + 1).any(|w| &w[..needle.len()] == needle.as_bytes() && matches!(w[needle.len()], b'e' | b'l' | b'd' | b'0'..=b'9'))
+    })
+}
+
+/// A folder with videos or subtitles (or torrents of videos) in it, or in its folders (two
+/// levels, as the app looks).
 /// Gives up after a few hundred entries: Explorer waits for the answer.
 fn folder_has_media(dir: &Path) -> bool {
     let mut budget = 400usize;
