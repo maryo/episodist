@@ -503,7 +503,8 @@ fn season_options(hunt: &Hunt, season: u32, prefs: &episodist::release::Prefs) -
             continue;
         }
         let count = numbers.iter().filter(|&&e| option_has(c, e) || ranked.iter().any(|d| same_option(d, &g, &kind) && option_has(d, e))).count();
-        let shown_quality = if q == "?" { Some(tr("kvalita neuvedená", "quality not said")) } else { Some(q) };
+        // (no quality said: nothing written, its absence says it)
+        let shown_quality = (q != "?").then_some(q);
         let desc = [shown_quality, c.info.source, c.info.codec].into_iter().flatten().collect::<Vec<_>>().join(" ");
         // its releases (the best of each episode): an average size an episode, the fewest seeders
         let mut taken: Vec<&episodist::release::Candidate> = Vec::new();
