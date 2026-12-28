@@ -510,7 +510,8 @@ fn doubt_text(d: &episodist::release::Doubt) -> String {
         Doubt::Source { source, .. } => format!("{} {source}", tr("zdroj", "source")),
         Doubt::Sound { .. } => tr("zvuk není v prvním jazyce, který chceš", "the sound is not in the first language you want").to_string(),
         Doubt::Quality { quality, .. } if quality == "?" => tr("kvalita neuvedená (v názvu není rozlišení)", "quality not said (no resolution in the name)").to_string(),
-        Doubt::Quality { quality, .. } => format!("{} {quality}, {}", tr("jen v", "only in"), tr("mimo povolenou kvalitu", "not an allowed quality")),
+        Doubt::Quality { quality, higher: true, .. } => format!("{quality}, {}", tr("vyšší než povolená kvalita (větší soubory)", "better than the quality allowed (bigger files)")),
+        Doubt::Quality { quality, .. } => format!("{} {quality}, {}", tr("jen", "only"), tr("nižší než povolená kvalita", "lower than the quality allowed")),
     }
 }
 

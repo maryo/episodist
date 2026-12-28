@@ -332,8 +332,9 @@ pub enum Doubt {
     Source { release: String, source: String },
     /// Not in the first language wanted (none had it)
     Sound { release: String },
-    /// In a quality not allowed (nothing in one allowed): which
-    Quality { release: String, quality: String },
+    /// In a quality not allowed (nothing in one allowed): which, and whether it is better than
+    /// the best allowed
+    Quality { release: String, quality: String, higher: bool },
 }
 
 /// What doubts a release taken leaves (see `Doubt`).
@@ -357,7 +358,9 @@ pub fn doubts_of(c: &Candidate, prefs: &Prefs, original: Option<&str>) -> Vec<Do
     if let Some(q) = c.info.quality
         && !prefs.qualities.iter().any(|x| x == q)
     {
-        out.push(Doubt::Quality { release: title(), quality: q.to_string() });
+        let rank = |x: &str| QUALITIES.iter().position(|y| *y == x).unwrap_or(QUALITIES.len());
+        let best_allowed = prefs.qualities.iter().map(|x| rank(x)).min().unwrap_or(QUALITIES.len());
+        out.push(Doubt::Quality { release: title(), quality: q.to_string(), higher: q != "?" && rank(q) < best_allowed });
     }
     out
 }
