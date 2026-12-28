@@ -452,7 +452,18 @@ struct SeasonOption {
 }
 
 /// The releases of a season to choose from (any quality), best first; and every candidate.
+/// The preferences with the season's episode titles (cut out of names before a known group is
+/// looked for in them).
+fn hunt_prefs(prefs: &episodist::release::Prefs, hunt: &Hunt) -> episodist::release::Prefs {
+    let mut p = prefs.clone();
+    if let Hunt::Done { missing, .. } = hunt {
+        p.titles = missing.iter().map(|m| m.title.clone()).filter(|t| !t.trim().is_empty()).collect();
+    }
+    p
+}
+
 fn season_options(hunt: &Hunt, season: u32, prefs: &episodist::release::Prefs) -> (Vec<SeasonOption>, Vec<episodist::release::Candidate>) {
+    let prefs = &hunt_prefs(prefs, hunt);
     let Hunt::Done { found, missing, show, language, .. } = hunt else { return (Vec::new(), Vec::new()) };
     let numbers: Vec<u32> = missing.iter().map(|m| m.episode).collect();
     let ranked = episodist::release::ranked(found, show, language.as_deref(), season, &numbers, &episodist::release::any_quality(prefs));
@@ -769,6 +780,10 @@ fn hunt_seasons(
             };
             match p.find_episode(&w) {
                 Ok(found) => {
+                    // (the season's episode titles: cut out of names before a known group is looked for)
+                    let mut titled = prefs.clone();
+                    titled.titles = missing.iter().map(|m| m.title.clone()).filter(|t| !t.trim().is_empty()).collect();
+                    let prefs = &titled;
                     // in the log: what the sources gave, and why each is left out (any quality)
                     let loose = episodist::release::any_quality(prefs);
                     crate::log(&format!("hunt {} S{season:02}: {} found", show.name, found.len()));
@@ -2614,7 +2629,7 @@ impl RenameWindow {
         let hunt = self.hunts.get(&(show, season))?;
         let Hunt::Done { missing, found, show: show_name, language, .. } = hunt else { return None };
         let numbers: Vec<u32> = missing.iter().map(|m| m.episode).collect();
-        let ranked = episodist::release::ranked(found, show_name, language.as_deref(), season, &numbers, &self.config.torrents.prefs);
+        let ranked = episodist::release::ranked(found, show_name, language.as_deref(), season, &numbers, &hunt_prefs(&self.config.torrents.prefs, hunt));
         let groups = season_groups(&ranked, &numbers);
         let open: Vec<u32> = numbers.iter().copied().filter(|e| !self.downloads.contains_key(&(show, season, *e))).collect();
         if open.len() < 2 || groups.len() < 2 {
@@ -2754,9 +2769,9 @@ impl RenameWindow {
         // episodes, best first
         for j in &mut jobs {
             let (show_id, season, _) = j.keys[0];
-            if let Some(Hunt::Done { found, show, language, .. }) = self.hunts.get(&(show_id, season)) {
+            if let Some(hunt @ Hunt::Done { found, show, language, .. }) = self.hunts.get(&(show_id, season)) {
                 let episodes: Vec<u32> = j.keys.iter().map(|k| k.2).collect();
-                j.alternatives = episodist::release::ranked(found, show, language.as_deref(), season, &episodes, &self.config.torrents.prefs)
+                j.alternatives = episodist::release::ranked(found, show, language.as_deref(), season, &episodes, &hunt_prefs(&self.config.torrents.prefs, hunt))
                     .into_iter()
                     .filter(|c| c.release.title != j.release.title && (c.info.is_season_pack() || episodes.iter().all(|e| c.info.episodes.contains(e))))
                     .map(|c| c.release)
@@ -7076,7 +7091,7 @@ impl Component for RenameWindow {
                         Hunt::Done { missing, found, show: show_name, language, .. } => {
                             let numbers: Vec<u32> = missing.iter().map(|m| m.episode).collect();
                             // the releases to choose from, best first (with what speaks against each)
-                            let ranked = episodist::release::ranked(found, show_name, language.as_deref(), season, &numbers, &self.config.torrents.prefs);
+                            let ranked = episodist::release::ranked(found, show_name, language.as_deref(), season, &numbers, &hunt_prefs(&self.config.torrents.prefs, hunt));
                             for m in missing {
                                 let k = (show, season, m.episode);
                                 row += 1;

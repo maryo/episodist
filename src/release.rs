@@ -122,24 +122,43 @@ fn bracket_group(name: &str) -> Option<String> {
 const SITES: &[&str] = &["eztv", "eztvx", "ettv", "rartv", "rarbg", "vtv", "tgx", "torrentgalaxy", "publichd"];
 
 /// Groups known to release TV shows, as they write their names (to tell them in a name that lost
-/// its dash, wherever they stand in it). None that is a plain word written as such ("Joy"): an
-/// episode's title could have it.
+/// its dash, wherever they stand in it; any case: the episode's title is cut out first).
 const KNOWN_GROUPS: &[&str] = &[
     "NTb", "FLUX", "CAKES", "EDITH", "SMURF", "NOGRP", "KiNGS", "SuccessfulCrab", "MeGusta", "ELiTE", "GalaxyTV", "ION10", "TEPES", "BLOOM",
     "SYNCOPY", "HONE", "KOGi", "PECULATE", "NTG", "CasStudio", "RTN", "SiGMA", "PSA", "QxR", "DEPTH", "ROVERS", "DEMAND", "KILLERS", "FLEET",
     "AVS", "SVA", "LOL", "DIMENSION", "FUM", "TBS", "KOMPOST", "playWEB", "GGEZ", "GGWP", "APEX", "MIXED", "CtrlHD", "EbP", "CRiSC", "TRiPS",
     "CAFFEiNE", "DEFLATE", "TOMMY", "MZABI", "BAE", "STRiFE", "TiMELORDS", "HiQVE", "NAISU", "ViSUM", "DEFiNE", "AMIABLE", "SPARKS",
     "SHORTBREHD", "REWARD", "W4F", "TURBO", "ETHEL", "JFF", "xlf", "RAWR", "NHTFS", "MiNX", "PHOENiX", "BATV", "AFG", "ASAP",
-    "IMMERSE", "FQM", "SKGTV", "SNEAkY", "TLA", "2HD", "FTP", "ORENJI", "EVO", "HDTVO",
+    "IMMERSE", "FQM", "SKGTV", "SNEAkY", "TLA", "2HD", "FTP", "ORENJI", "EVO", "HDTVO", "Joy",
 ];
 
 /// A known group in a name, after its season or episode ("S04E02", "S04"; the show's and
 /// episode's words before it are not taken for one), written as the group writes it.
-fn known_group(name: &str) -> Option<String> {
-    let words: Vec<&str> = name.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+fn known_group(name: &str, titles: &[String]) -> Option<String> {
+    let lower = |w: &str| w.to_lowercase();
+    // words: anything else than letters and digits parts them ("The.Scandal..of - Altruism");
+    // apostrophes left out ("Don't" as "Dont"), "&" as "and"
+    let words_of = |t: &str| -> Vec<String> {
+        t.replace(['\'', '\u{2019}'], "").replace('&', " and ").split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(lower).collect()
+    };
+    let words: Vec<String> = words_of(name);
     static EPISODE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)^s\d{1,2}(e\d{1,3})*$").unwrap());
     let from = words.iter().position(|w| EPISODE.is_match(w))? + 1;
-    words[from..].iter().rev().find(|w| KNOWN_GROUPS.contains(w)).map(|w| w.to_string())
+    let mut rest: Vec<Option<String>> = words[from..].iter().cloned().map(Some).collect();
+    // the episode's title cut out (its words in a row, any case and punctuation)
+    for t in titles {
+        let title: Vec<String> = words_of(t);
+        if title.is_empty() || title.len() > rest.len() {
+            continue;
+        }
+        for i in 0..=rest.len() - title.len() {
+            if rest[i..i + title.len()].iter().zip(&title).all(|(w, t)| w.as_deref() == Some(t.as_str())) {
+                rest[i..i + title.len()].iter_mut().for_each(|w| *w = None);
+            }
+        }
+    }
+    // (any case: the group as it writes itself)
+    rest.iter().rev().flatten().find_map(|w| KNOWN_GROUPS.iter().find(|g| g.to_lowercase() == *w)).map(|g| g.to_string())
 }
 
 /// The group of a name that lost its dash (a source that turned its dots, dash and brackets
@@ -168,6 +187,21 @@ fn group_without_dash(name: &str) -> Option<String> {
 
 /// Reads a release's name.
 pub fn read(name: &str) -> Info {
+    read_titled(name, &[])
+}
+
+/// A group written as the user writes it in the preferred or avoided groups ("ntb" → "NTb").
+fn with_groups_spelling(mut info: Info, prefs: &Prefs) -> Info {
+    if let Some(g) = &info.group
+        && let Some(w) = prefs.groups.iter().chain(&prefs.avoided_groups).find(|w| w.eq_ignore_ascii_case(g))
+    {
+        info.group = Some(w.clone());
+    }
+    info
+}
+
+/// Reads a release's name, the season's episode titles known (see `Prefs::titles`).
+pub fn read_titled(name: &str, titles: &[String]) -> Info {
     let w = words(name);
     let has = |x: &str| w.iter().any(|y| y == x);
     let pair = |a: &str, b: &str| w.windows(2).any(|p| p[0] == a && p[1] == b);
@@ -233,10 +267,12 @@ pub fn read(name: &str) -> Info {
             !NOT_AFTER_DASH.contains(&l.as_str()) && (l == "rarbg" || !SITES.contains(&l.as_str()))
         })
         // (a known group is sure; a bracket at the end may be some site's or uploader's tag)
-        .or_else(|| known_group(&whole))
+        .or_else(|| known_group(&whole, titles))
         .or_else(|| bracket_group(&whole))
         .or_else(|| group_without_dash(&whole))
-        .filter(|g| !g.chars().all(|c| c.is_ascii_digit()));
+        .filter(|g| !g.chars().all(|c| c.is_ascii_digit()))
+        // written as the group writes itself, when known ("ntb", "NTB": "NTb")
+        .map(|g| KNOWN_GROUPS.iter().find(|k| k.eq_ignore_ascii_case(&g)).map_or(g, |k| k.to_string()));
     let cam = ["cam", "camrip", "hdcam", "ts", "hdts", "telesync", "tc", "telecine"].iter().any(|x| has(x));
     let dubbed = has("dub") || has("dubbed") || has("dabing") || has("czdub") || has("dublado") || has("pldub");
     let mut languages: Vec<&'static str> = Vec::new();
@@ -290,6 +326,10 @@ pub struct Prefs {
     pub min_seeders: i64,
     /// Seeders a release needs to be downloaded without asking (with every preference met)
     pub sure_seeders: i64,
+    /// The episodes' titles (TVmaze) of the season looked for: cut out of names before a known
+    /// group is looked for in them (an episode called like a group is no group). Not kept.
+    #[serde(skip)]
+    pub titles: Vec<String>,
 }
 
 impl Default for Prefs {
@@ -307,6 +347,7 @@ impl Default for Prefs {
             sounds: vec!["original".into()],
             min_seeders: 3,
             sure_seeders: 10,
+            titles: Vec::new(),
         }
     }
 }
@@ -346,7 +387,7 @@ pub fn candidates(found: &[Release], show: &str, original: Option<&str>, season:
             None => true,
         })
         .filter_map(|r| {
-            let info = read(&r.title);
+            let info = with_groups_spelling(read_titled(&r.title, &prefs.titles), prefs);
             let quality = info.quality?;
             let same_show = info.show.as_deref().is_some_and(|s| {
                 let s = norm(s);
@@ -373,7 +414,7 @@ pub fn candidates(found: &[Release], show: &str, original: Option<&str>, season:
 /// Why a release found is no candidate (None: it is one): for the log, to see what a source
 /// gives and what is left out.
 pub fn why_not(r: &Release, show: &str, original: Option<&str>, season: u32, wanted: &[u32], prefs: &Prefs) -> Option<String> {
-    let info = read(&r.title);
+    let info = with_groups_spelling(read_titled(&r.title, &prefs.titles), prefs);
     let Some(quality) = info.quality else { return Some("no quality read".into()) };
     let show_n = norm(show);
     if !info.show.as_deref().is_some_and(|s| {
@@ -846,6 +887,16 @@ mod cut_names {
         // a known group anywhere after the episode; not the show's or episode's words
         assert_eq!(read("Show S01E02 NTb 1080p WEB H264 eztv").group.as_deref(), Some("NTb"));
         assert_eq!(read("Edith Finch S01E02 1080p WEB H264").group, None);
+        // any case; the episode's title (known) cut out first
+        assert_eq!(read("show s01e02 1080p web h264 ntb eztv").group.as_deref(), Some("NTb"));
+        // after a dash too: as the group writes itself
+        assert_eq!(read("show.s01e02.1080p.web.h264-ntb").group.as_deref(), Some("NTb"));
+        let titles = vec!["The Bloom".to_string()];
+        assert_eq!(read_titled("Show S01E02 The Bloom 1080p WEB H264", &titles).group, None);
+        assert_eq!(read_titled("Show S01E02 The Bloom 1080p WEB H264 KILLERS", &titles).group.as_deref(), Some("KILLERS"));
+        assert_eq!(read("Show S01E02 The Bloom 1080p WEB H264").group.as_deref(), Some("BLOOM"));
+        let titles = vec!["Don't Bloom & Joy".to_string()];
+        assert_eq!(read_titled("Show.S01E02.Dont.Bloom.and..Joy.1080p.WEB.H264", &titles).group, None);
         assert_eq!(read("Spider-Man S01E02 1080p WEB H264-FLUX").group.as_deref(), Some("FLUX"));
         // what uploaders add after the group; a group in a bracket at the end
         assert_eq!(read("Show.S01E02.1080p.WEB.H264-NTb-Obfuscated").group.as_deref(), Some("NTb"));
