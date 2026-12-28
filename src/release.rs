@@ -226,7 +226,11 @@ pub fn read(name: &str) -> Info {
     let group = GROUP
         .captures(whole.trim())
         .map(|c| c[1].to_string())
-        .filter(|g| !NOT_AFTER_DASH.contains(&g.to_lowercase().as_str()))
+        // (sites' tags neither, but RARBG: it released its own x265 encodes as a group, "x265-RARBG")
+        .filter(|g| {
+            let l = g.to_lowercase();
+            !NOT_AFTER_DASH.contains(&l.as_str()) && (l == "rarbg" || !SITES.contains(&l.as_str()))
+        })
         .or_else(|| bracket_group(&whole))
         .or_else(|| known_group(&whole))
         .or_else(|| group_without_dash(&whole))
@@ -851,6 +855,9 @@ mod cut_names {
         assert_eq!(read("Show.S01E02.1080p.WEB-DL").group, None);
         assert_eq!(read("Show.S01E02.1080p.BluRay.DTS-HD").group, None);
         assert_eq!(read("Show.S01E02.1080p.WEB-DL.x264-NTb").group.as_deref(), Some("NTb"));
+        // a site's tag after a dash: no group (the group before it, when known); RARBG's own encodes
+        assert_eq!(read("Show.S01E02.720p.HDTV.x264-KILLERS-eztv").group.as_deref(), Some("KILLERS"));
+        assert_eq!(read("Orphan Black S04 1080p BluRay x265-RARBG").group.as_deref(), Some("RARBG"));
     }
 
     #[test]
