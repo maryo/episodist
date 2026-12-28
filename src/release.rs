@@ -107,6 +107,31 @@ fn words(name: &str) -> Vec<String> {
     name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
 }
 
+/// The group of a name that lost its dash (a source that turned its dots, dash and brackets
+/// into spaces: "Show S04E02 720p HDTV x264 KILLERS eztv mkv"): the extension and the sites' tags
+/// cut off its end, the word right after the codec.
+fn group_without_dash(name: &str) -> Option<String> {
+    const ENDINGS: &[&str] = &["mkv", "mp4", "avi"];
+    const SITES: &[&str] = &["eztv", "eztvx", "ettv", "rartv", "rarbg", "vtv", "tgx", "torrentgalaxy", "publichd"];
+    const CODECS: &[&str] = &["x264", "x265", "h264", "h265", "hevc", "avc", "av1", "xvid", "divx", "264", "265"];
+    // what follows a codec yet is no group: sound, colour, other marks
+    const NOT_GROUPS: &[&str] = &[
+        "aac", "ac3", "eac3", "dd", "ddp", "dd5", "dts", "truehd", "atmos", "flac", "mp3", "opus", "10bit", "8bit", "hdr", "hdr10", "dv", "sdr", "multi",
+        "dual", "proper", "repack", "internal", "1", "2", "5", "7",
+    ];
+    let mut words: Vec<&str> = name.split([' ', '.', '_']).filter(|w| !w.is_empty()).collect();
+    while words.last().is_some_and(|w| ENDINGS.contains(&w.to_lowercase().as_str()) || SITES.contains(&w.to_lowercase().as_str())) {
+        words.pop();
+    }
+    let (last, before) = (words.last()?, words.get(words.len().checked_sub(2)?)?);
+    let lower = last.to_lowercase();
+    (CODECS.contains(&before.to_lowercase().as_str())
+        && !CODECS.contains(&lower.as_str())
+        && !NOT_GROUPS.contains(&lower.as_str())
+        && last.chars().all(|c| c.is_ascii_alphanumeric()))
+    .then(|| last.to_string())
+}
+
 /// Reads a release's name.
 pub fn read(name: &str) -> Info {
     let w = words(name);
@@ -158,7 +183,11 @@ pub fn read(name: &str) -> Info {
     // (a name cut off inside a bracket at its end: "x264-DEPTH [Season 4 Four Complete")
     static CUT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\s*[\[(][^\])]*$").unwrap());
     let whole = CUT.replace(name.trim(), "");
-    let group = GROUP.captures(whole.trim()).map(|c| c[1].to_string()).filter(|g| !g.chars().all(|c| c.is_ascii_digit()));
+    let group = GROUP
+        .captures(whole.trim())
+        .map(|c| c[1].to_string())
+        .or_else(|| group_without_dash(&whole))
+        .filter(|g| !g.chars().all(|c| c.is_ascii_digit()));
     let cam = ["cam", "camrip", "hdcam", "ts", "hdts", "telesync", "tc", "telecine"].iter().any(|x| has(x));
     let dubbed = has("dub") || has("dubbed") || has("dabing") || has("czdub") || has("dublado") || has("pldub");
     let mut languages: Vec<&'static str> = Vec::new();
@@ -339,6 +368,14 @@ pub fn why_not(r: &Release, show: &str, original: Option<&str>, season: u32, wan
 /// as listed), original sound, seeders.
 type Score = (bool, bool, i64, i64, i64, bool, i64);
 
+/// Where a release's source is in `sources` (higher is better); an entry may name several sharing
+/// one place ("WEB-DL / BluRay": the codec then decides between them).
+fn source_rank(sources: &[String], source: Option<&str>) -> i64 {
+    source
+        .and_then(|v| sources.iter().position(|x| x.split('/').any(|y| y.trim().eq_ignore_ascii_case(v))))
+        .map_or(-(sources.len() as i64) - 1, |p| -(p as i64))
+}
+
 fn score(c: &Candidate, prefs: &Prefs, group: Option<&str>) -> Score {
     let rank = |list: &[String], v: Option<&str>| -> i64 {
         v.and_then(|v| list.iter().position(|x| x.eq_ignore_ascii_case(v))).map_or(-(list.len() as i64) - 1, |p| -(p as i64))
@@ -350,7 +387,7 @@ fn score(c: &Candidate, prefs: &Prefs, group: Option<&str>) -> Score {
         c.release.seeders.is_none() || seeders >= prefs.min_seeders,
         group.is_some_and(|want| g.is_some_and(|g| g.eq_ignore_ascii_case(want))),
         rank(&prefs.groups, g),
-        rank(&prefs.sources, c.info.source),
+        source_rank(&prefs.sources, c.info.source),
         codec_rank(&prefs.codecs, &c.info),
         !c.info.dubbed,
         seeders,
@@ -397,8 +434,7 @@ pub fn doubts_of(c: &Candidate, prefs: &Prefs, original: Option<&str>) -> Vec<Do
     if !prefs.codecs.is_empty() && c.info.codec.is_some() && codec_rank(&prefs.codecs, &c.info) == -(prefs.codecs.len() as i64) - 1 {
         out.push(Doubt::Codec { release: title(), codec: c.info.codec.unwrap_or("?").to_string() + if c.info.ten_bit { " 10bit" } else { "" } });
     }
-    let source_rank = c.info.source.and_then(|s| prefs.sources.iter().position(|x| x.eq_ignore_ascii_case(s)));
-    if !prefs.sources.is_empty() && c.info.source.is_some() && source_rank.is_none() {
+    if !prefs.sources.is_empty() && c.info.source.is_some() && source_rank(&prefs.sources, c.info.source) == -(prefs.sources.len() as i64) - 1 {
         out.push(Doubt::Source { release: title(), source: c.info.source.unwrap_or("?").to_string() });
     }
     if c.info.sound_rank(&prefs.sounds, original).is_none_or(|r| r > 0) {
@@ -519,7 +555,7 @@ pub fn choose(found: &[Release], show: &str, original: Option<&str>, season: u32
 mod tests {
     use super::*;
 
-    fn rel(title: &str, mb: i64, seeds: i64) -> Release {
+    pub(super) fn rel(title: &str, mb: i64, seeds: i64) -> Release {
         Release {
             title: title.into(),
             size: mb * 1_000_000,
@@ -744,11 +780,30 @@ mod probe_season_word {
 #[cfg(test)]
 mod cut_names {
     use super::*;
+    use super::tests::rel;
 
     #[test]
     fn group_before_a_bracket_cut_off() {
         assert_eq!(read("Orphan Black S04 1080p BluRay x264-DEPTH [Season 4 Four Complete").group.as_deref(), Some("DEPTH"));
         assert_eq!(read("Orphan Black S04E01 HDTV x264-KILLERS[ettv]").group.as_deref(), Some("KILLERS"));
         assert_eq!(read("Show S01E01 1080p WEB H264-NTb (Season 1").group.as_deref(), Some("NTb"));
+        // dots, dash and brackets turned into spaces
+        assert_eq!(read("Orphan Black S04E02 720p HDTV x264 KILLERS eztv mkv").group.as_deref(), Some("KILLERS"));
+        assert_eq!(read("Orphan Black S04E08 720p HDTV x264 AVS VTV mkv").group.as_deref(), Some("AVS"));
+        assert_eq!(read("Orphan Black S04E01 HDTV x264 KILLERS rarbg").group.as_deref(), Some("KILLERS"));
+        assert_eq!(read("Orphan Black S04 MULTI 1080p Netflix WebRip x264").group, None);
+        assert_eq!(read("Orphan Black - S04 - Multi Web-DL 1080p HEVC AC3").group, None);
+    }
+
+    #[test]
+    fn sources_sharing_a_place() {
+        let prefs = Prefs { sources: vec!["WEB-DL / BluRay".into(), "WEB".into(), "WEBRip".into()], codecs: vec!["H.264".into(), "H.265".into()], qualities: vec!["1080p".into()], ..Prefs::default() };
+        let found = vec![
+            rel("Show.S01.1080p.WEB-DL.H265-AAA", 9000, 40),
+            rel("Show.S01.1080p.WEBRip.H264-BBB", 9000, 40),
+            rel("Show.S01.1080p.BluRay.x264-DEPTH", 9000, 40),
+        ];
+        let order: Vec<String> = ranked(&found, "Show", Some("English"), 1, &[1, 2], &prefs).into_iter().filter_map(|c| c.info.group).collect();
+        assert_eq!(order, vec!["DEPTH", "AAA", "BBB"]);
     }
 }
