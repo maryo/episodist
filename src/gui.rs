@@ -160,11 +160,19 @@ pub enum Given {
     Magnet(String),
 }
 
-/// A torrent's link in a text: a magnet link, or an address of a .torrent ("http…/x.torrent").
+/// A link in a text to download from: a magnet link, an address of a .torrent
+/// ("http…/x.torrent"), or of a video itself ("http…/Show.S01E02.mkv").
 fn torrent_link(text: &str) -> Option<String> {
     let t = text.trim();
-    let torrent_url = (t.starts_with("https://") || t.starts_with("http://")) && !t.contains(char::is_whitespace) && t.split(['?', '#']).next().is_some_and(|p| p.to_lowercase().ends_with(".torrent"));
-    (t.starts_with("magnet:") || torrent_url).then(|| t.to_string())
+    let web = (t.starts_with("https://") || t.starts_with("http://")) && !t.contains(char::is_whitespace);
+    let path = t.split(['?', '#']).next().unwrap_or(t).to_lowercase();
+    let file = web && (path.ends_with(".torrent") || is_video(Path::new(&path)));
+    (t.starts_with("magnet:") || file).then(|| t.to_string())
+}
+
+/// Whether a link is to a video itself (not to a torrent).
+fn video_link(link: &str) -> bool {
+    !link.starts_with("magnet:") && is_video(Path::new(&link.split(['?', '#']).next().unwrap_or(link).to_lowercase()))
 }
 
 /// A torrent given to the window: its release, its name; its files being read (a magnet link's
@@ -203,6 +211,15 @@ fn given_release(given: &Given) -> Result<(String, episodist::prowlarr::Release)
             // (its info hash: the same torrent as a magnet link of it, whatever its file is called)
             let id = episodist::download::torrent_hash(&bytes).unwrap_or_else(|| kept.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
             Ok((id, release(name, None, Some(format!("file:{}", kept.display())))))
+        }
+        // a video's own address: downloaded as it is (named by its file)
+        Given::Magnet(m) if video_link(m.trim()) => {
+            let url = m.trim();
+            let id = format!("{:016x}", url.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)));
+            let name = episodist::download::percent_decode(url.split(['?', '#']).next().unwrap_or(url).rsplit('/').next().unwrap_or(url));
+            let mut r = release(name, None, Some(url.to_string()));
+            r.protocol = "http".into();
+            Ok((id, r))
         }
         Given::Magnet(m) if !m.trim().starts_with("magnet:") => {
             // an address of a .torrent: fetched when its files are read (named by its file)
@@ -6160,6 +6177,15 @@ impl Component for RenameWindow {
                     return;
                 }
                 let Some(source) = episodist::download::Source::of(&release) else { return };
+                // a video's own address: its one file known at once (its name), nothing to read
+                if let episodist::download::Source::Direct(_) = source {
+                    episodist::plan::set_virtual(&root, std::slice::from_ref(&release.title));
+                    self.torrents.insert(root.clone(), TorrentSource { release, reading: false, error: None, stop: Arc::new(std::sync::atomic::AtomicBool::new(false)) });
+                    self.paths.push(root);
+                    self.unchecked = self.unchecked_now();
+                    self.load(context);
+                    return;
+                }
                 let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 self.torrents.insert(root.clone(), TorrentSource { release, reading: true, error: None, stop: stop.clone() });
                 // its files: a .torrent's at once, a magnet link's from others (as long as it takes,
@@ -6196,7 +6222,7 @@ impl Component for RenameWindow {
             }
             Msg::TorrentPaste => match clipboard_text().and_then(|t| torrent_link(&t)) {
                 Some(link) => self.update(Msg::TorrentGiven(Given::Magnet(link)), context),
-                None => self.error = Some(tr("Ve schránce není magnet odkaz ani odkaz na soubor .torrent: zkopírujte ho a zkuste to znovu.", "There is no magnet link or link to a .torrent on the clipboard: copy one and try again.").to_string()),
+                None => self.error = Some(tr("Ve schránce není magnet odkaz ani odkaz na soubor .torrent či video: zkopírujte ho a zkuste to znovu.", "There is no magnet link or link to a .torrent or a video on the clipboard: copy one and try again.").to_string()),
             },
             Msg::DownloadsOpen(show) => {
                 // the season folders its episodes go to

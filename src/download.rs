@@ -21,11 +21,17 @@ pub enum Source {
     Url(String),
     /// A .torrent on disk
     File(PathBuf),
+    /// A video file itself, downloaded from its address (no torrent)
+    Direct(String),
 }
 
 impl Source {
     /// The best way to a release: its magnet link, else its .torrent.
     pub fn of(r: &crate::prowlarr::Release) -> Option<Source> {
+        // a video's own address (pasted): downloaded as it is
+        if r.protocol == "http" {
+            return r.download_url.clone().filter(|u| u.starts_with("https://") || u.starts_with("http://")).map(Source::Direct);
+        }
         r.magnet_url.clone().filter(|m| m.starts_with("magnet:")).map(Source::Magnet).or_else(|| {
             let u = r.download_url.clone()?;
             // a .torrent given to the window (dropped), kept in the work folder: only from there
@@ -377,7 +383,7 @@ pub fn files_of(source: &Source, wait: Duration, stop: &dyn Fn() -> bool) -> Res
     let mut params = match &source {
         Source::Magnet(m) => AddTorrentParams::from_magnet(m)?,
         Source::File(file) => AddTorrentParams::from_file(file)?,
-        Source::Url(u) => bail!("not a torrent: {u}"),
+        Source::Url(u) | Source::Direct(u) => bail!("not a torrent: {u}"),
     };
     params.set_flags(params.flags() | TorrentFlags::DEFAULT_DONT_DOWNLOAD);
     let handle = manager.download(&params, &dir)?;
@@ -453,6 +459,100 @@ pub fn torrent_hash(bytes: &[u8]) -> Option<String> {
     hash.v1().map(|h| h.iter().map(|b| format!("{b:02x}")).collect()).or_else(|| Some(hash.to_hex().to_lowercase()))
 }
 
+/// A video downloaded from its address to its place (the first `wanted`), as ".part" until
+/// whole; one stopped goes on where it was (when the server can). Told as torrents are.
+fn download_direct(url: &str, wanted: &[Wanted], progress: &dyn Fn(&Progress), control: &Control) -> Result<Outcome> {
+    use std::io::Write as _;
+    let w = wanted.first().context("nothing to download")?;
+    let name = url.split(['?', '#']).next().unwrap_or(url);
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_lowercase()).filter(|e| VIDEO.contains(&e.as_str())).unwrap_or_else(|| "mkv".into());
+    let to = PathBuf::from(format!("{}.{ext}", w.stem.display()));
+    if let Some(dir) = to.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let part = part_of(&to);
+    let mut have = std::fs::metadata(&part).map_or(0, |m| m.len());
+    let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(30)).timeout_read(Duration::from_secs(120)).build();
+    let mut request = agent.get(url);
+    if have > 0 {
+        request = request.set("Range", &format!("bytes={have}-"));
+    }
+    let answer = request.call().with_context(|| format!("cannot download {name}"))?;
+    // (the server cannot go on where it was: from the start)
+    let resumed = answer.status() == 206;
+    if !resumed {
+        have = 0;
+    }
+    let total = answer.header("Content-Length").and_then(|l| l.parse::<i64>().ok()).map_or(0, |l| l + have as i64);
+    let mut file = std::fs::OpenOptions::new().create(true).write(true).append(resumed).truncate(!resumed).open(&part)?;
+    let mut reader = answer.into_reader();
+    let mut buffer = vec![0u8; 1 << 16];
+    let (mut done, mut last, mut since) = (have as i64, have as i64, Instant::now());
+    let mut rate = 0i64;
+    let tell = |done: i64, rate: i64, paused: bool| {
+        progress(&Progress { done, total, rate, paused, files: vec![(to.clone(), done, total)], state: if paused { "Paused".into() } else { "Downloading".into() }, ..Default::default() });
+    };
+    loop {
+        if control.ends() {
+            drop(file);
+            if Control::get(&control.cancel) {
+                let _ = std::fs::remove_file(&part);
+            }
+            bail!("stopped");
+        }
+        if Control::get(&control.pause) {
+            tell(done, 0, true);
+            std::thread::sleep(Duration::from_millis(300));
+            continue;
+        }
+        let n = reader.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buffer[..n])?;
+        done += n as i64;
+        // another download goes first: no faster than it leaves
+        let limit = control.limit.load(std::sync::atomic::Ordering::Relaxed);
+        let elapsed = since.elapsed();
+        if limit > 0 && (done - last) as f64 > limit as f64 * elapsed.as_secs_f64() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if elapsed >= Duration::from_secs(1) {
+            rate = ((done - last) as f64 / elapsed.as_secs_f64()) as i64;
+            (last, since) = (done, Instant::now());
+            tell(done, rate, false);
+        }
+    }
+    file.flush()?;
+    drop(file);
+    if total > 0 && done < total {
+        bail!("the download ended early ({done} of {total} bytes): it goes on from there next time");
+    }
+    tell(done, rate, false);
+    let to = if to.exists() { crate::fsops::free_name(&to) } else { to };
+    std::fs::rename(&part, &to).with_context(|| format!("cannot name {}", to.display()))?;
+    Ok(Outcome { files: vec![to] })
+}
+
+/// "%20" and the like decoded ("+" stays).
+pub fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len()
+            && let Ok(b) = u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("x"), 16)
+        {
+            out.push(b);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// A magnet link's name ("dn"), decoded.
 pub fn magnet_name(link: &str) -> Option<String> {
     let query = link.split_once('?')?.1;
@@ -510,6 +610,10 @@ use std::io::Read as _;
 pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], languages: &[String], sound: &[String], progress: &dyn Fn(&Progress), control: &Control) -> Result<Outcome> {
     let work = work_dir().context("no folder for downloads")?;
     std::fs::create_dir_all(&work)?;
+    // a video's own address: no torrent at all
+    if let Source::Direct(url) = source {
+        return download_direct(url, wanted, progress, control);
+    }
     let manager = session()?;
     let source = match source {
         Source::Url(u) => fetch_torrent(u)?,
@@ -518,7 +622,7 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
     let mut params = match &source {
         Source::Magnet(m) => AddTorrentParams::from_magnet(m)?,
         Source::File(file) => AddTorrentParams::from_file(file)?,
-        Source::Url(u) => bail!("not a torrent: {u}"),
+        Source::Url(u) | Source::Direct(u) => bail!("not a torrent: {u}"),
     };
     // nothing downloaded until the wanted files are chosen; in the session's queue
     params.set_flags(params.flags() | TorrentFlags::DEFAULT_DONT_DOWNLOAD | TorrentFlags::AUTO_MANAGED);
