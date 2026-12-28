@@ -175,24 +175,34 @@ impl Prowlarr {
         Ok(list)
     }
 
-    /// An episode (or a whole season): by name with IDs and numbers first; when that finds
-    /// nothing, by text ("Show S01E03"), for indexers that ignore the numbers; then the whole
-    /// season ("Show S01") and of it the releases that are the episode, as Episodist reads
-    /// names (sites write "S01 E03", "1x03", "Season 1 Episode 3"…).
+    /// An episode (or a whole season): by name with IDs and numbers, and by text as well
+    /// ("Show S01E03", "Show S01"), both always (an indexer that half ignores the numbers finds
+    /// one release by them and many by text); for an episode also the whole season's text search,
+    /// of which the releases that are the episode, as Episodist reads names (sites write
+    /// "S01 E03", "1x03", "Season 1 Episode 3"…). Each release once.
     pub fn find_episode(&self, w: &Wanted) -> Result<Vec<Release>> {
-        let found = self.search(&query(w), "tvsearch")?;
-        if !found.is_empty() {
-            return Ok(found);
-        }
-        let Some(episode) = w.episode else {
-            return self.search(&format!("{} S{:02}", w.show, w.season), "search");
+        let mut found = self.search(&query(w), "tvsearch")?;
+        let add = |list: Vec<Release>, found: &mut Vec<Release>| {
+            for r in list {
+                let same = |x: &Release| match (&x.info_hash, &r.info_hash) {
+                    (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => a.eq_ignore_ascii_case(b),
+                    _ => x.title == r.title,
+                };
+                if !found.iter().any(same) {
+                    found.push(r);
+                }
+            }
         };
-        let found = self.search(&format!("{} S{:02}E{episode:02}", w.show, w.season), "search")?;
-        if !found.is_empty() {
-            return Ok(found);
+        match w.episode {
+            None => add(self.search(&format!("{} S{:02}", w.show, w.season), "search")?, &mut found),
+            Some(episode) => {
+                add(self.search(&format!("{} S{:02}E{episode:02}", w.show, w.season), "search")?, &mut found);
+                let season = self.search(&format!("{} S{:02}", w.show, w.season), "search")?;
+                add(of_episode(season, w.show, w.season, episode), &mut found);
+            }
         }
-        let season = self.search(&format!("{} S{:02}", w.show, w.season), "search")?;
-        Ok(of_episode(season, w.show, w.season, episode))
+        found.sort_by_key(|x| std::cmp::Reverse(x.seeders.unwrap_or(-1)));
+        Ok(found)
     }
 }
 

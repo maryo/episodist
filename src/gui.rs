@@ -1055,6 +1055,8 @@ struct NewShow {
     no_subtitles: bool,
     /// Changes of the text so far: a search waits for a pause in typing (the latest change only)
     typed: u64,
+    /// TVmaze being asked for the name typed
+    looking: bool,
 }
 
 /// Looking for a season's missing episodes (key: the show's TVmaze id and the season).
@@ -4231,12 +4233,23 @@ impl RenameWindow {
                 .on_got_focus(context.callback(|f: FocusEventInfo| if f.state == ElementFocusState::Programmatic { Msg::Nothing } else { Msg::NewShowFocus(true) }))
                 .on_lost_focus(context.callback(|_| Msg::NewShowFocus(false)))
                 .content(
-                    AutoSuggestBox::new()
-                        .placeholder_text(tr("Název seriálu", "The show's name"))
-                        .text(n.text.clone())
-                        .items_source(suggestions)
-                        .on_text_changed(context.callback(|t: std::rc::Rc<str>| Msg::NewShowText(t.to_string())))
-                        .on_suggestion_chosen(context.callback(|t: std::rc::Rc<str>| Msg::NewShowPick(t.to_string()))),
+                    // the box; ◌ by it while TVmaze is asked (its place kept, so the box keeps its width)
+                    Grid::new().columns([GridLength::STAR, GridLength::Pixel(28.0)]).children((
+                        AutoSuggestBox::new()
+                            .placeholder_text(tr("Název seriálu", "The show's name"))
+                            .text(n.text.clone())
+                            .items_source(suggestions)
+                            .on_text_changed(context.callback(|t: std::rc::Rc<str>| Msg::NewShowText(t.to_string())))
+                            .on_suggestion_chosen(context.callback(|t: std::rc::Rc<str>| Msg::NewShowPick(t.to_string()))),
+                        ProgressRing::new()
+                            .is_active(n.looking)
+                            .opacity(if n.looking { 1.0 } else { 0.0 })
+                            .width(18.0)
+                            .height(18.0)
+                            .horizontal_alignment(HorizontalAlignment::Right)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .grid_column(1),
+                    )),
                 )
                 .into(),
         );
@@ -4284,7 +4297,21 @@ impl RenameWindow {
             // not sure (a quality not allowed, few seeders…)
             let note: Option<(String, Level)> = match n.hunts.get(&season) {
                 None => None,
-                Some(Hunt::Searching) => Some((tr("Hledání…", "Looking…").to_string(), Level::Info)),
+                // ◌ and the text
+                Some(Hunt::Searching) => {
+                    parts.push(
+                        StackPanel::new()
+                            .orientation(Orientation::Horizontal)
+                            .spacing(8.0)
+                            .margin(Thickness::new(28.0, -4.0, 0.0, 4.0))
+                            .children(vec![
+                                ProgressRing::new().is_active(true).width(14.0).height(14.0).vertical_alignment(VerticalAlignment::Center).into(),
+                                TextBlock::new().text(tr("Hledání…", "Looking…")).opacity(0.8).vertical_alignment(VerticalAlignment::Center).into(),
+                            ] as Vec<View>)
+                            .into(),
+                    );
+                    None
+                }
                 Some(Hunt::Complete) => Some((tr("Nic nechybí.", "Nothing is missing.").to_string(), Level::Info)),
                 Some(Hunt::Failed(why)) => Some((note_text(why), Level::Warning)),
                 Some(hunt @ Hunt::Done { missing, language, .. }) => {
@@ -5437,6 +5464,9 @@ impl Component for RenameWindow {
                 if t.trim().chars().count() >= 2
                     && let Some(engine) = self.any_engine()
                 {
+                    if let Some(n) = &mut self.new_show {
+                        n.looking = true;
+                    }
                     let report = context.completion();
                     std::thread::spawn(move || {
                         let typed = t.trim();
@@ -5463,6 +5493,7 @@ impl Component for RenameWindow {
             Msg::NewShowFound(slot) => {
                 if let (Some(n), Some(found)) = (&mut self.new_show, take(&slot)) {
                     n.found = found;
+                    n.looking = false;
                 }
             }
             Msg::NewShowPick(label) => {
