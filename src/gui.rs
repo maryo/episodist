@@ -1581,13 +1581,14 @@ enum Msg {
     NewShowFocus(bool),
     NewShowFound(Slot<Vec<episodist::tvmaze::Show>>),
     NewShowPick(String),
-    NewShowEpisodes(Slot<Result<Vec<episodist::tvmaze::Episode>, String>>),
+    /// A show's episodes (its TVmaze id: a late answer for a show picked before is dropped)
+    NewShowEpisodes(u64, Slot<Result<Vec<episodist::tvmaze::Episode>, String>>),
     NewShowSeason(u32, bool),
     /// Another release chosen for a season (group, quality)
     NewShowPickRelease(u32, String, String),
     /// What the dialog's show has already looked up (the window, the library)
     NewShowHave,
-    NewShowHunted(Slot<(u32, Hunt)>),
+    NewShowHunted(u64, Slot<(u32, Hunt)>),
     NewShowDownload,
     /// Settings: downloads start after logging in, or not
     Autostart(bool),
@@ -1687,7 +1688,7 @@ enum Msg {
     /// The dialog's "with subtitles" checked or not
     NewShowSubtitles(String, bool),
     /// A season's subtitles found (which episodes have them in each language)
-    NewShowSubsFound(Slot<(u32, HashMap<String, std::collections::BTreeSet<u32>>)>),
+    NewShowSubsFound(u64, Slot<(u32, HashMap<String, std::collections::BTreeSet<u32>>)>),
     /// A pause in typing after the text's change so many (searched when it is still the latest)
     NewShowPause(u64),
     /// A missing episode's subtitles (in a language) checked or not
@@ -4306,6 +4307,7 @@ impl RenameWindow {
         let Some(show) = n.show.clone() else { return };
         let mut seasons = seasons.to_vec();
         seasons.sort_unstable();
+        let show_id = show.id;
         for s in &seasons {
             n.hunts.insert(*s, Hunt::Searching);
         }
@@ -4326,14 +4328,14 @@ impl RenameWindow {
                 let sites = episodist::subtitles::set_up(&key);
                 for s in seasons {
                     let found = episodist::subtitles::season_coverage(&sites, &imdb, s, &languages);
-                    let _ = report.clone().complete(Msg::NewShowSubsFound(Arc::new(Mutex::new(Some((s, found))))));
+                    let _ = report.clone().complete(Msg::NewShowSubsFound(show_id, Arc::new(Mutex::new(Some((s, found))))));
                 }
             });
         }
         let report = context.completion();
         std::thread::spawn(move || {
             let tell = |season: u32, h: Hunt| {
-                let _ = report.clone().complete(Msg::NewShowHunted(Arc::new(Mutex::new(Some((season, h))))));
+                let _ = report.clone().complete(Msg::NewShowHunted(show_id, Arc::new(Mutex::new(Some((season, h))))));
             };
             hunt_seasons(&engine, &show, &seasons, &present, &HashMap::new(), prowlarr.as_ref(), &prefs, &tell);
         });
@@ -4404,7 +4406,8 @@ impl RenameWindow {
         let sound = self.sound_for(&show);
         let languages = self.subtitle_languages();
         let mut jobs: Vec<Job> = Vec::new();
-        for (&season, hunt) in &n.hunts {
+        // (the seasons checked only)
+        for (&season, hunt) in n.hunts.iter().filter(|(s, _)| n.chosen.contains(s)) {
             // the release taken for the season (chosen, else what was found best), episode by episode
             let (options, ranked) = season_options(hunt, season, &self.config.torrents.prefs);
             let Some(option) = season_option(hunt, &options, n.pick.get(&season)) else { continue };
@@ -5834,24 +5837,36 @@ impl Component for RenameWindow {
                 let Some(n) = &mut self.new_show else { return };
                 let Some(show) = n.found.iter().find(|s| s.label() == label).cloned() else { return };
                 n.text = show.label();
+                // the same show again: what is chosen stays
+                if n.show.as_ref().is_some_and(|s| s.id == show.id) {
+                    n.found.clear();
+                    return;
+                }
                 n.show = Some(show.clone());
                 // picked: the list of names closes (it opens again when typed in)
                 n.found.clear();
                 n.seasons.clear();
                 n.chosen.clear();
                 n.hunts.clear();
+                n.pick.clear();
+                n.subs_found.clear();
+                n.subs_set.clear();
                 n.error = None;
                 n.busy = true;
                 if let Some(engine) = self.any_engine() {
                     let report = context.completion();
                     std::thread::spawn(move || {
                         let e = engine.client.episodes(show.id).map_err(|e| format!("TVmaze: {e:#}"));
-                        let _ = report.complete(Msg::NewShowEpisodes(Arc::new(Mutex::new(Some(e)))));
+                        let _ = report.complete(Msg::NewShowEpisodes(show.id, Arc::new(Mutex::new(Some(e)))));
                     });
                 }
             }
-            Msg::NewShowEpisodes(slot) => {
+            Msg::NewShowEpisodes(id, slot) => {
                 let Some(n) = &mut self.new_show else { return };
+                // (an answer for a show picked before: dropped)
+                if n.show.as_ref().is_none_or(|s| s.id != id) {
+                    return;
+                }
                 n.busy = false;
                 match take(&slot) {
                     Some(Ok(episodes)) => {
@@ -5902,8 +5917,13 @@ impl Component for RenameWindow {
                     n.pick.insert(season, (group, quality));
                 }
             }
-            Msg::NewShowHunted(slot) => {
-                if let (Some(n), Some((season, h))) = (&mut self.new_show, take(&slot)) {
+            Msg::NewShowHunted(id, slot) => {
+                // (for a show picked before: dropped)
+                // (unchecked meanwhile: dropped too)
+                if let (Some(n), Some((season, h))) = (&mut self.new_show, take(&slot))
+                    && n.show.as_ref().is_some_and(|s| s.id == id)
+                    && n.chosen.contains(&season)
+                {
                     n.hunts.insert(season, h);
                 }
             }
@@ -5913,8 +5933,10 @@ impl Component for RenameWindow {
                     n.subs_set.insert(language, on);
                 }
             }
-            Msg::NewShowSubsFound(slot) => {
-                if let (Some(n), Some((season, found))) = (&mut self.new_show, take(&slot)) {
+            Msg::NewShowSubsFound(id, slot) => {
+                if let (Some(n), Some((season, found))) = (&mut self.new_show, take(&slot))
+                    && n.show.as_ref().is_some_and(|s| s.id == id)
+                {
                     n.subs_found.insert(season, Some(found));
                 }
             }
