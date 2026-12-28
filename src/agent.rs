@@ -151,6 +151,8 @@ enum SubsTask {
     /// The torrent's files: those of subtitles in pictures (their episodes' subtitles wait for
     /// them, to be fetched in the version that fits)
     Files(Vec<PathBuf>),
+    /// Episodes that waited for their subtitles in pictures in vain (a minute)
+    Late(Vec<PathBuf>, String),
 }
 
 /// A thread that fetches a job's subtitles (when it wants any): those of an episode as soon as
@@ -194,15 +196,32 @@ fn subtitle_worker(job: &Job) -> Option<std::sync::mpsc::Sender<SubsTask>> {
         // episodes whose torrent brings subtitles in pictures (by stem), and their videos waiting
         // for them (fetched then, in the version that fits)
         let mut expected: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-        let mut waiting: Vec<(PathBuf, String)> = Vec::new();
+        let mut waiting: Vec<(PathBuf, String, Instant)> = Vec::new();
         let stem_of_file = |p: &PathBuf| -> Option<PathBuf> {
             let name = p.file_name()?.to_string_lossy().into_owned();
             job.targets.iter().find(|t| t.stem.file_name().is_some_and(|s| name.starts_with(&format!("{}.", s.to_string_lossy())))).map(|t| t.stem.clone())
         };
-        for task in rx {
+        // a minute at most: those not come by then (nobody has them) do without
+        const WAIT: Duration = Duration::from_secs(60);
+        loop {
+            let task = match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(t) => t,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let (late, stay): (Vec<_>, Vec<_>) = waiting.drain(..).partition(|(_, _, since)| since.elapsed() >= WAIT);
+                    waiting = stay;
+                    let Some(release) = late.first().map(|(_, r, _)| r.clone()) else { continue };
+                    // (no longer waited for: fetched now, checked should those come later)
+                    for (v, _, _) in &late {
+                        expected.remove(&v.with_file_name(v.file_stem().unwrap_or_default()));
+                    }
+                    SubsTask::Late(late.into_iter().map(|(v, _, _)| v).collect(), release)
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            };
             let (videos, release, whole) = match task {
                 SubsTask::Plays(v, r) => (vec![v], r, false),
                 SubsTask::Whole(v, r) => (v, r, true),
+                SubsTask::Late(v, r) => (v, r, false),
                 SubsTask::Files(files) => {
                     for f in files {
                         let ext = f.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -221,9 +240,9 @@ fn subtitle_worker(job: &Job) -> Option<std::sync::mpsc::Sender<SubsTask>> {
                 if episodist::plan::is_picture_subtitle(&video)
                     && let Some(stem) = stem_of_file(&video)
                 {
-                    let (go, stay): (Vec<_>, Vec<_>) = waiting.drain(..).partition(|(v, _)| v.with_file_name(v.file_stem().unwrap_or_default()) == stem);
+                    let (go, stay): (Vec<_>, Vec<_>) = waiting.drain(..).partition(|(v, _, _)| v.with_file_name(v.file_stem().unwrap_or_default()) == stem);
                     waiting = stay;
-                    videos.extend(go.into_iter().map(|(v, _)| v));
+                    videos.extend(go.into_iter().map(|(v, _, _)| v));
                 }
             }
             for video in videos {
@@ -262,7 +281,7 @@ fn subtitle_worker(job: &Job) -> Option<std::sync::mpsc::Sender<SubsTask>> {
                     videos_seen.insert(stem.clone(), video.clone());
                     // its subtitles in pictures still coming (a few seconds): fetched once they are
                     if expected.contains(&stem) && !pictures.contains_key(&stem) {
-                        waiting.push((video.clone(), release.clone()));
+                        waiting.push((video.clone(), release.clone(), Instant::now()));
                         continue;
                     }
                     // the torrent's subtitles in pictures there already: the times to check against
