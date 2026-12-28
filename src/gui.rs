@@ -3068,6 +3068,7 @@ impl RenameWindow {
         }
         // (release, its episodes and where they go)
         let languages = self.subtitle_languages();
+        let torrent_keys = self.torrent_keys();
         let mut jobs: Vec<Job> = Vec::new();
         for (k, release) in wanted {
             let (show_id, season, episode) = k;
@@ -3081,6 +3082,8 @@ impl RenameWindow {
             let t = if episodist::naming::is_placeholder(&title) { "" } else { title.as_str() };
             let vars = episodist::naming::Vars { show: &show.name, year: show.year(), season, episodes: &[episode], title: t, airdate: None, release: &part };
             let Ok(stem) = episodist::naming::render(&self.template, &vars, self.config.naming.windows_compatible) else { continue };
+            // (the same episode from a torrent in the window too: both, this one numbered)
+            let stem = if torrent_keys.contains(&k) { format!("{stem} (2)") } else { stem };
             let target = episodist::download::Wanted { season, episode, stem: target_dir(plan).join(stem) };
             // the sound's languages a video may have (checked by its header); "any": none
             let original = show.language.as_deref().and_then(episodist::sync::language_code).map(str::to_string);
@@ -4874,6 +4877,16 @@ impl RenameWindow {
         }
     }
 
+    /// The episodes of the torrents in the window (their rows checked).
+    fn torrent_keys(&self) -> HashSet<(u64, u32, u32)> {
+        self.plans
+            .iter()
+            .filter_map(|p| Some((p.show.as_ref()?.id, p)))
+            .flat_map(|(show, p)| p.items.iter().filter(|i| i.checked && is_video(&i.src) && episodist::plan::is_virtual(&i.src)).filter_map(move |i| i.episode.as_ref().map(|e| (show, e))))
+            .flat_map(|(show, e)| e.episodes.iter().map(move |n| (show, e.season, *n)))
+            .collect()
+    }
+
     /// The torrents' episodes checked: a job for each torrent (its episodes to their places by
     /// the format).
     fn torrent_jobs(&self) -> Vec<(PathBuf, Job, episodist::tvmaze::Show)> {
@@ -5548,6 +5561,10 @@ impl Component for RenameWindow {
                         self.plans = merge_by_target(planned.plans);
                         still_downloading(&mut self.plans);
                         torrent_rows(&mut self.plans);
+                        // (the same episode found missing: not checked, the torrent's is)
+                        for k in self.torrent_keys() {
+                            self.hunt_on.remove(&k);
+                        }
                         self.add_download_sections();
                         self.pending = planned.ambiguous;
                         self.read_headers(context);
@@ -6051,7 +6068,7 @@ impl Component for RenameWindow {
                         for m in missing {
                             let k = (show, season, m.episode);
                             self.hunt_pick.remove(&k);
-                            if self.hunt_taken(&hunt, k).is_some_and(|(_, doubts)| doubts.is_empty()) {
+                            if self.hunt_taken(&hunt, k).is_some_and(|(_, doubts)| doubts.is_empty()) && !self.torrent_keys().contains(&k) {
                                 self.hunt_on.insert(k);
                             } else {
                                 self.hunt_on.remove(&k);
