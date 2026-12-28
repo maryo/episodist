@@ -2890,7 +2890,8 @@ impl RenameWindow {
     fn present_episodes(&self, show: u64) -> HashMap<u32, Vec<u32>> {
         let mut out: HashMap<u32, Vec<u32>> = HashMap::new();
         for p in self.plans.iter().filter(|p| p.show.as_ref().is_some_and(|s| s.id == show)) {
-            for e in p.items.iter().filter(|i| is_video(&i.src)).filter_map(|i| i.episode.as_ref()) {
+            // (one playing while it still downloads: not had yet)
+            for e in p.items.iter().filter(|i| is_video(&i.src) && !episodist::download::playable_kept(&i.src)).filter_map(|i| i.episode.as_ref()) {
                 out.entry(e.season).or_default().extend(e.episodes.iter().copied());
             }
         }
@@ -4282,7 +4283,8 @@ impl RenameWindow {
             let list = have.entry(season).or_default();
             for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
                 let p = e.path();
-                if !is_video(&p) {
+                // (one playing while it still downloads, under its name already: not had yet)
+                if !is_video(&p) || episodist::download::playable_kept(&p) {
                     continue;
                 }
                 let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
