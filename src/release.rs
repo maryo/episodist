@@ -155,7 +155,10 @@ pub fn read(name: &str) -> Info {
         None
     };
     static GROUP: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"-([A-Za-z0-9]+)\s*(?:\[[^\]]*\]|\([^)]*\))?\s*(?:\.(?:mkv|mp4|avi))?\s*$").unwrap());
-    let group = GROUP.captures(name.trim()).map(|c| c[1].to_string()).filter(|g| !g.chars().all(|c| c.is_ascii_digit()));
+    // (a name cut off inside a bracket at its end: "x264-DEPTH [Season 4 Four Complete")
+    static CUT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\s*[\[(][^\])]*$").unwrap());
+    let whole = CUT.replace(name.trim(), "");
+    let group = GROUP.captures(whole.trim()).map(|c| c[1].to_string()).filter(|g| !g.chars().all(|c| c.is_ascii_digit()));
     let cam = ["cam", "camrip", "hdcam", "ts", "hdts", "telesync", "tc", "telecine"].iter().any(|x| has(x));
     let dubbed = has("dub") || has("dubbed") || has("dabing") || has("czdub") || has("dublado") || has("pldub");
     let mut languages: Vec<&'static str> = Vec::new();
@@ -371,9 +374,9 @@ fn codec_rank(codecs: &[String], info: &Info) -> i64 {
 pub enum Doubt {
     /// Fewer seeders than `sure_seeders` (unknown: -1)
     FewSeeders { release: String, seeders: i64 },
-    /// Not the first codec wanted
+    /// A codec not among those listed
     Codec { release: String, codec: String },
-    /// Not one of the two best sources
+    /// A source not among those listed
     Source { release: String, source: String },
     /// Not in the first language wanted (none had it)
     Sound { release: String },
@@ -390,11 +393,12 @@ pub fn doubts_of(c: &Candidate, prefs: &Prefs, original: Option<&str>) -> Vec<Do
     if seeders < prefs.sure_seeders {
         out.push(Doubt::FewSeeders { release: title(), seeders });
     }
-    if !prefs.codecs.is_empty() && codec_rank(&prefs.codecs, &c.info) != 0 {
+    // (the order of those listed says which come first; a warning only for one not listed)
+    if !prefs.codecs.is_empty() && c.info.codec.is_some() && codec_rank(&prefs.codecs, &c.info) == -(prefs.codecs.len() as i64) - 1 {
         out.push(Doubt::Codec { release: title(), codec: c.info.codec.unwrap_or("?").to_string() + if c.info.ten_bit { " 10bit" } else { "" } });
     }
     let source_rank = c.info.source.and_then(|s| prefs.sources.iter().position(|x| x.eq_ignore_ascii_case(s)));
-    if !prefs.sources.is_empty() && source_rank.is_none_or(|p| p > 1) {
+    if !prefs.sources.is_empty() && c.info.source.is_some() && source_rank.is_none() {
         out.push(Doubt::Source { release: title(), source: c.info.source.unwrap_or("?").to_string() });
     }
     if c.info.sound_rank(&prefs.sounds, original).is_none_or(|r| r > 0) {
@@ -672,10 +676,15 @@ mod tests {
         assert!(matches!(choose(&sure, "Show", Some("English"), 1, &[2], &prefs, None), Choice::Picked { doubts, .. } if doubts.is_empty()));
         let few = vec![rel("Show.S01E02.1080p.WEB-DL.H265-A", 1500, 4)];
         assert!(matches!(choose(&few, "Show", Some("English"), 1, &[2], &prefs, None), Choice::Picked { doubts, .. } if matches!(doubts[0], Doubt::FewSeeders { seeders: 4, .. })));
+        // a codec or source listed, though not first: no warning; one not listed: a warning
+        let listed = Prefs { codecs: vec!["H.265".into(), "H.264".into()], sources: vec!["WEB-DL".into(), "WEB".into(), "WEBRip".into()], ..Prefs::default() };
+        let second = vec![rel("Show.S01E02.1080p.WEBRip.H264-A", 1500, 40)];
+        assert!(matches!(choose(&second, "Show", Some("English"), 1, &[2], &listed, None), Choice::Picked { doubts, .. } if doubts.is_empty()));
+        let only = Prefs { codecs: vec!["H.265".into()], sources: vec!["WEB-DL".into()], ..Prefs::default() };
         let codec = vec![rel("Show.S01E02.1080p.WEB-DL.H264-A", 1500, 40)];
-        assert!(matches!(choose(&codec, "Show", Some("English"), 1, &[2], &prefs, None), Choice::Picked { doubts, .. } if matches!(doubts[0], Doubt::Codec { .. })));
+        assert!(matches!(choose(&codec, "Show", Some("English"), 1, &[2], &only, None), Choice::Picked { doubts, .. } if matches!(doubts[0], Doubt::Codec { .. })));
         let hdtv = vec![rel("Show.S01E02.1080p.HDTV.H265-A", 1500, 40)];
-        assert!(matches!(choose(&hdtv, "Show", Some("English"), 1, &[2], &prefs, None), Choice::Picked { doubts, .. } if matches!(doubts[0], Doubt::Source { .. })));
+        assert!(matches!(choose(&hdtv, "Show", Some("English"), 1, &[2], &only, None), Choice::Picked { doubts, .. } if matches!(doubts[0], Doubt::Source { .. })));
     }
 
     #[test]
@@ -729,5 +738,17 @@ mod probe_season_word {
             let i = super::read(t);
             println!("{t}\n  show={:?} season={:?} eps={:?} pack={} q={:?} src={:?} codec={:?} group={:?}", i.show, i.season, i.episodes, i.is_season_pack(), i.quality, i.source, i.codec, i.group);
         }
+    }
+}
+
+#[cfg(test)]
+mod cut_names {
+    use super::*;
+
+    #[test]
+    fn group_before_a_bracket_cut_off() {
+        assert_eq!(read("Orphan Black S04 1080p BluRay x264-DEPTH [Season 4 Four Complete").group.as_deref(), Some("DEPTH"));
+        assert_eq!(read("Orphan Black S04E01 HDTV x264-KILLERS[ettv]").group.as_deref(), Some("KILLERS"));
+        assert_eq!(read("Show S01E01 1080p WEB H264-NTb (Season 1").group.as_deref(), Some("NTb"));
     }
 }
