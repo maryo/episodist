@@ -5420,7 +5420,23 @@ impl Component for RenameWindow {
                 {
                     let report = context.completion();
                     std::thread::spawn(move || {
-                        let found = engine.client.search(t.trim()).unwrap_or_default();
+                        let typed = t.trim();
+                        let mut found = engine.client.search(typed).unwrap_or_default();
+                        // TVmaze matches whole words: the last one still being typed ("Orphan Bla")
+                        // finds nothing; so also the words before it, keeping the names that go on
+                        // as typed
+                        if let Some((before, _)) = typed.rsplit_once(char::is_whitespace)
+                            && !before.trim().is_empty()
+                        {
+                            let want = norm(typed);
+                            for s in engine.client.search(before.trim()).unwrap_or_default() {
+                                if norm(&s.name).contains(&want) && !found.iter().any(|f| f.id == s.id) {
+                                    found.push(s);
+                                }
+                            }
+                            // those that go on as typed first
+                            found.sort_by_key(|s| !norm(&s.name).contains(&want));
+                        }
                         let _ = report.complete(Msg::NewShowFound(Arc::new(Mutex::new(Some(found)))));
                     });
                 }
