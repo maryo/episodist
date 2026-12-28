@@ -238,30 +238,37 @@ fn pick_torrent() -> Option<PathBuf> {
     }
 }
 
-/// A torrent's rows after planning: an episode had already (its name in the library), not
-/// checked; the same episode in several torrents: one of them checked (the others named the
-/// same, to check instead).
+/// After planning: a torrent's episode had already (its name in the library) not checked; the
+/// same episode from several files (folders, torrents): the first keeps the name (a file on the
+/// disk before a torrent's), the others get theirs numbered ("(2)"), said in a note; a torrent's
+/// such one not checked (it can be: both downloaded, to compare).
 fn torrent_rows(plans: &mut [GroupPlan]) {
-    let mut first: HashMap<PathBuf, PathBuf> = HashMap::new();
-    for i in plans.iter_mut().flat_map(|p| p.items.iter_mut()).filter(|i| episodist::plan::is_virtual(&i.src)) {
-        match &i.clash {
-            Clash::Same(_) => {
-                i.checked = false;
-                i.note = Some(tr("Tento díl už máte.", "You have this episode already.").to_string());
+    let mut seen: HashSet<(u64, u32, Vec<u32>)> = HashSet::new();
+    // (files on the disk first: they keep the name)
+    let mut order: Vec<(usize, usize)> = plans.iter().enumerate().flat_map(|(g, p)| (0..p.items.len()).map(move |i| (g, i))).collect();
+    order.sort_by_key(|&(g, i)| episodist::plan::is_virtual(&plans[g].items[i].src));
+    for (g, i) in order {
+        let show = plans[g].show.as_ref().map(|s| s.id);
+        let item = &mut plans[g].items[i];
+        let virtual_ = episodist::plan::is_virtual(&item.src);
+        if virtual_ && matches!(item.clash, Clash::Same(_)) {
+            item.checked = false;
+            item.note = Some(tr("Tento díl už máte.", "You have this episode already.").to_string());
+        } else if let (Some(show), Some(e), Action::Rename(_), true) = (show, &item.episode, &item.action, is_video(&item.src)) {
+            if !seen.insert((show, e.season, e.episodes.clone())) {
+                item.note = Some(if virtual_ {
+                    tr("Stejný díl je i v jiném torrentu nebo složce: tento dostane číslo v názvu. Zaškrtněte ho, chcete-li oba.", "The same episode is in another torrent or folder too: this one gets a number in its name. Check it to have both.")
+                } else {
+                    tr("Stejný díl je i v jiné složce: tento dostane číslo v názvu.", "The same episode is in another folder too: this one gets a number in its name.")
+                }
+                .to_string());
+                if virtual_ {
+                    item.checked = false;
+                }
             }
-            Clash::KeptBoth(in_way) if first.contains_key(in_way) => {
-                i.action = Action::Rename(in_way.clone());
-                i.clash = Clash::None;
-                i.checked = false;
-                i.note = Some(tr("Stejný díl je i v jiném torrentu: zaškrtněte ten, který chcete stáhnout.", "The same episode is in another torrent too: check the one to download.").to_string());
-            }
-            _ => {}
         }
-        if let Action::Rename(dst) = &i.action {
-            first.entry(dst.clone()).or_insert_with(|| i.src.clone());
-        }
-        if !i.checked {
-            for c in &mut i.companions {
+        if !item.checked {
+            for c in &mut item.companions {
                 c.checked = false;
             }
         }
@@ -5661,22 +5668,6 @@ impl Component for RenameWindow {
                 }
             }
             Msg::Check(g, i, on) => {
-                // a torrent's episode checked: the same one of another torrent not (one is downloaded)
-                if on
-                    && let Some(item) = self.plans.get(g).and_then(|p| p.items.get(i))
-                    && episodist::plan::is_virtual(&item.src)
-                    && let Action::Rename(dst) = &item.action
-                {
-                    let (dst, src) = (dst.clone(), item.src.clone());
-                    for other in self.plans.iter_mut().flat_map(|p| p.items.iter_mut()) {
-                        if other.src != src && episodist::plan::is_virtual(&other.src) && matches!(&other.action, Action::Rename(d) if *d == dst) {
-                            other.checked = false;
-                            for c in &mut other.companions {
-                                c.checked = false;
-                            }
-                        }
-                    }
-                }
                 let Some(plan) = self.plans.get_mut(g) else { return };
                 let Some(item) = plan.items.get_mut(i) else { return };
                 item.checked = on;
@@ -6769,6 +6760,8 @@ impl Component for RenameWindow {
             if self.torrents_on() {
                 header_parts.push(
                     SplitButton::new()
+                        // (its arrow narrower than WinUI's 32 px)
+                        .resource_overrides(ResourceOverrides::new().set("SplitButtonSecondaryButtonSize", ResourceValue::Number(24.0)))
                         .content(icon())
                         .on_click(context.callback(|()| Msg::NewShowOpen))
                         .is_enabled(!self.moving)

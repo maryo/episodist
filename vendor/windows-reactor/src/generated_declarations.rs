@@ -6331,6 +6331,11 @@ impl SplitButton {
         );
         self
     }
+    /// EPISODIST: theme resources overridden for it ("SplitButtonSecondaryButtonSize")
+    pub fn resource_overrides(mut self, resource_overrides: ResourceOverrides) -> Self {
+        self.0 = self.0.property(PropertyId::Resources, PropertyValue::ResourceOverrides(resource_overrides));
+        self
+    }
     pub fn on_click(mut self, callback: impl IntoUnitCallback) -> Self {
         self.0 = self.0.event(
             EventId::Click,
