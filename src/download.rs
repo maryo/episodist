@@ -26,7 +26,20 @@ pub enum Source {
 impl Source {
     /// The best way to a release: its magnet link, else its .torrent.
     pub fn of(r: &crate::prowlarr::Release) -> Option<Source> {
-        r.magnet_url.clone().filter(|m| m.starts_with("magnet:")).map(Source::Magnet).or_else(|| r.download_url.clone().map(Source::Url))
+        r.magnet_url.clone().filter(|m| m.starts_with("magnet:")).map(Source::Magnet).or_else(|| {
+            let u = r.download_url.clone()?;
+            // a .torrent given to the window (dropped), kept in the work folder: only from there
+            Some(match u.strip_prefix("file:").map(PathBuf::from) {
+                Some(p) => {
+                    let ours = work_dir().is_some_and(|w| p.parent() == Some(w.as_path()));
+                    if !ours {
+                        return None;
+                    }
+                    Source::File(p)
+                }
+                None => Source::Url(u),
+            })
+        })
     }
 }
 
@@ -314,6 +327,51 @@ fn fetch_torrent(url: &str) -> Result<Source> {
         return Ok(Source::File(save_temp(&bytes)?));
     }
     bail!("too many redirects for the .torrent")
+}
+
+/// A .torrent's name (its info's "name"), read without the rest of it.
+pub fn torrent_name(bytes: &[u8]) -> Option<String> {
+    let find = |hay: &[u8], what: &[u8]| hay.windows(what.len()).position(|w| w == what);
+    let rest = &bytes[find(bytes, b"4:info")? + 6..];
+    let rest = &rest[find(rest, b"4:name")? + 6..];
+    let colon = rest.iter().take(12).position(|&b| b == b':')?;
+    let len: usize = std::str::from_utf8(&rest[..colon]).ok()?.parse().ok()?;
+    Some(String::from_utf8_lossy(rest.get(colon + 1..colon + 1 + len)?).into_owned())
+}
+
+/// A magnet link's name ("dn"), decoded.
+pub fn magnet_name(link: &str) -> Option<String> {
+    let query = link.split_once('?')?.1;
+    let raw = query.split('&').find_map(|p| p.strip_prefix("dn="))?;
+    let bytes = raw.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < bytes.len() => {
+                match u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("x"), 16) {
+                    Ok(b) => {
+                        out.push(b);
+                        i += 2;
+                    }
+                    Err(_) => out.push(b'%'),
+                }
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    Some(String::from_utf8_lossy(&out).into_owned()).filter(|n| !n.trim().is_empty())
+}
+
+/// A .torrent given to the window kept in the work folder (the download removes it at its end,
+/// never the user's own); its path.
+pub fn keep_torrent(bytes: &[u8]) -> Result<PathBuf> {
+    if !bytes.starts_with(b"d") {
+        bail!("not a .torrent");
+    }
+    save_temp(bytes)
 }
 
 /// Keeps a downloaded .torrent in the work folder; its path.
@@ -774,5 +832,19 @@ mod tests {
         let wanted = vec![Wanted { season: 1, episode: 2, stem: PathBuf::from("/lib/02 - Getting Settled") }];
         let got = pick_files(&files, "The Beverly Hillbillies", &wanted, &[], Some((1, 2)), false, false);
         assert_eq!(got, vec![(0, PathBuf::from("/lib/02 - Getting Settled.mkv"))]);
+    }
+}
+
+#[cfg(test)]
+mod given_tests {
+    use super::*;
+
+    #[test]
+    fn names_of_given_torrents() {
+        assert_eq!(magnet_name("magnet:?xt=urn:btih:abc&dn=Orphan.Black.S04.1080p+WEB%2DDL-NTb&tr=x").as_deref(), Some("Orphan.Black.S04.1080p WEB-DL-NTb"));
+        assert_eq!(magnet_name("magnet:?xt=urn:btih:abc"), None);
+        assert_eq!(magnet_name("magnet:?dn=a%2"), Some("a%2".into()));
+        let t = b"d8:announce3:abc4:infod5:filesld6:lengthi1e4:pathl5:a.mkveee4:name17:Show.S01.1080p-XY12:piece lengthi1eee";
+        assert_eq!(torrent_name(t).as_deref(), Some("Show.S01.1080p-XY"));
     }
 }
