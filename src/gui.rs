@@ -219,8 +219,8 @@ fn given_release(given: &Given) -> Result<(String, episodist::prowlarr::Release)
 }
 
 /// A magnet, 16 px, drawn for it (after Phosphor Icons' "magnet-straight", MIT): its straight
-/// lines 1 px on whole pixels (sharp), only the arcs smoothed.
-const MAGNET_ICON: &str = "M3,2 H7 V9 A1,1,0,0,0,9,9 V2 H13 V9 A5,5,0,0,1,3,9 Z M4,3 V9 A4,4,0,0,0,12,9 V3 H10 V9 A2,2,0,0,1,6,9 V3 Z M4,5 H6 V6 H4 Z M10,5 H12 V6 H10 Z";
+/// lines 1 px on whole pixels (sharp), only the arcs smoothed; 14 px high, as the font icons at 14.
+const MAGNET_ICON: &str = "M3,1 H7 V10 A1,1,0,0,0,9,10 V1 H13 V10 A5,5,0,0,1,3,10 Z M4,2 V10 A4,4,0,0,0,12,10 V2 H10 V10 A2,2,0,0,1,6,10 V2 Z M4,4 H6 V5 H4 Z M10,4 H12 V5 H10 Z";
 
 /// The system's dialog to pick a .torrent; None when cancelled.
 fn pick_torrent() -> Option<PathBuf> {
