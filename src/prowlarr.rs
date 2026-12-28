@@ -198,15 +198,20 @@ impl Prowlarr {
         };
         match w.episode {
             None => {
-                let text = self.search(&format!("{} S{:02}", w.show, w.season), "search")?;
-                // as many as a source gives at most: what is left out is asked for more closely,
-                // by quality ("Show S04 1080p", "Show Season 4 1080p")
-                let full = text.len() >= 50;
-                add(text, &mut found);
-                if full {
-                    for q in w.qualities.iter().filter(|q| q.as_str() != "?") {
-                        add(self.search(&format!("{} S{:02} {q}", w.show, w.season), "search")?, &mut found);
-                        add(self.search(&format!("{} Season {} {q}", w.show, w.season), "search")?, &mut found);
+                // both ways sites write a season ("Show S04", "Show Season 4"): a source may answer
+                // only one of them
+                let short = format!("{} S{:02}", w.show, w.season);
+                let long = format!("{} Season {}", w.show, w.season);
+                for name in [&short, &long] {
+                    let text = self.search(name, "search")?;
+                    // as many as a source gives at most: what is left out is asked for more
+                    // closely, by quality ("Show S04 1080p")
+                    let full = text.len() >= 50;
+                    add(text, &mut found);
+                    if full {
+                        for q in w.qualities.iter().filter(|q| q.as_str() != "?") {
+                            add(self.search(&format!("{name} {q}"), "search")?, &mut found);
+                        }
                     }
                 }
             }
