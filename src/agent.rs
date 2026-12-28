@@ -760,7 +760,7 @@ fn serve_request(stream: std::net::TcpStream, shared: &Arc<Mutex<Shared>>, metho
         match (method.as_str(), path.as_str()) {
             ("GET", "/state") => Ok(serde_json::to_string(&s.states()).unwrap_or_default()),
             ("POST", "/add") => {
-                let jobs: Vec<Job> = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+                let jobs: Vec<Job> = serde_json::from_slice(body).map_err(|e| e.to_string())?;
                 for j in jobs {
                     s.add(j);
                 }
@@ -772,7 +772,7 @@ fn serve_request(stream: std::net::TcpStream, shared: &Arc<Mutex<Shared>>, metho
                 struct R {
                     keys: Vec<Key>,
                 }
-                let r: R = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+                let r: R = serde_json::from_slice(body).map_err(|e| e.to_string())?;
                 episodist::log(&format!("download: {}: tried again (asked)", what(&r.keys)));
                 s.retry(&r.keys);
                 Ok("{}".into())
@@ -783,7 +783,7 @@ fn serve_request(stream: std::net::TcpStream, shared: &Arc<Mutex<Shared>>, metho
                     keys: Vec<Key>,
                     on: bool,
                 }
-                let p: P = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+                let p: P = serde_json::from_slice(body).map_err(|e| e.to_string())?;
                 episodist::log(&format!("download: {}: {}", what(&p.keys), if p.on { "paused" } else { "goes on" }));
                 s.pause(&p.keys, p.on);
                 Ok("{}".into())
@@ -793,7 +793,7 @@ fn serve_request(stream: std::net::TcpStream, shared: &Arc<Mutex<Shared>>, metho
                 struct C {
                     keys: Vec<Key>,
                 }
-                let c: C = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+                let c: C = serde_json::from_slice(body).map_err(|e| e.to_string())?;
                 episodist::log(&format!("download: {}: cancel asked", what(&c.keys)));
                 s.cancel(&c.keys);
                 Ok("{}".into())
