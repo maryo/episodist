@@ -19,6 +19,8 @@ pub struct Offer {
     pub hash_match: bool,
     pub hearing_impaired: bool,
     pub downloads: u64,
+    /// When they were uploaded, as a number that grows with time (20160415; 0: not said)
+    pub uploaded: i64,
 }
 
 pub struct OpenSubtitles {
@@ -341,6 +343,8 @@ fn parse_search(body: &[u8]) -> Result<Vec<Offer>> {
             hash_match: a["moviehash_match"].as_bool().unwrap_or(false),
             hearing_impaired: a["hearing_impaired"].as_bool().unwrap_or(false),
             downloads: a["download_count"].as_u64().unwrap_or(0),
+            // "2016-04-15T12:34:56Z" → 20160415
+            uploaded: a["upload_date"].as_str().unwrap_or_default().chars().take(10).filter(char::is_ascii_digit).collect::<String>().parse().unwrap_or(0),
         });
     }
     Ok(out)

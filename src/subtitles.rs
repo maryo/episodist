@@ -20,8 +20,8 @@ pub fn release_score(release: &str, video: &str) -> i32 {
     if r.is_empty() {
         return 0;
     }
-    // the group: the last word after "-" ("…h264-CAKES")
-    let group = |name: &str| name.rsplit_once('-').map(|(_, g)| g.split('.').next().unwrap_or(g).to_lowercase());
+    // the group, read as releases' names are ("…h264-CAKES", a known one, "x264 KILLERS eztv mkv")
+    let group = |name: &str| crate::release::read(name).group.map(|g| g.to_lowercase());
     let mut score = 0;
     if let (Some(a), Some(b)) = (group(release), group(video))
         && a == b
@@ -88,6 +88,9 @@ pub struct Candidate {
     pub hash_match: bool,
     /// Downloaded by others (OpenSubtitles)
     pub downloads: u64,
+    /// How new they are, as a number that grows with time (titulky.com: their number;
+    /// OpenSubtitles: their upload date): newer ones often fix what older got wrong
+    pub newer: i64,
 }
 
 /// titulky.com's subtitles of the episode in `language`.
@@ -95,7 +98,7 @@ pub fn from_titulky(entries: &[Entry], episode: u32, language: Language) -> Vec<
     entries
         .iter()
         .filter(|e| e.episode == episode && e.language == language)
-        .map(|e| Candidate { source: Source::Titulky(e.id.clone()), release: e.release.clone(), approved: e.approved, hash_match: false, downloads: 0 })
+        .map(|e| Candidate { source: Source::Titulky(e.id.clone()), release: e.release.clone(), approved: e.approved, hash_match: false, downloads: 0, newer: e.id.parse().unwrap_or(0) })
         .collect()
 }
 
@@ -110,14 +113,15 @@ pub fn from_opensubtitles(offers: &[crate::opensubtitles::Offer], language: &str
             approved: !o.hearing_impaired,
             hash_match: o.hash_match,
             downloads: o.downloads,
+            newer: o.uploaded,
         })
         .collect()
 }
 
 /// Best first: made for exactly this file, then the release most like the video's, then
-/// approved, then downloaded most.
+/// approved, then newer (fixing older ones), then downloaded most.
 pub fn rank(list: &mut [Candidate], video_name: &str) {
-    list.sort_by_key(|c| std::cmp::Reverse((c.hash_match, release_score(&c.release, video_name), c.approved, c.downloads)));
+    list.sort_by_key(|c| std::cmp::Reverse((c.hash_match, release_score(&c.release, video_name), c.approved, c.newer, c.downloads)));
 }
 
 /// The episode's titulky.com subtitles in `language`, best first (kept for the command line).
@@ -695,7 +699,7 @@ mod tests {
         assert_eq!(list[0].source, Source::Titulky("2".into()));
         // made for exactly this file wins over a release name
         let mut both = list.clone();
-        both.push(Candidate { source: Source::OpenSubtitles(9), release: String::new(), approved: true, hash_match: true, downloads: 0 });
+        both.push(Candidate { source: Source::OpenSubtitles(9), release: String::new(), approved: true, hash_match: true, downloads: 0, newer: 0 });
         rank(&mut both, v);
         assert_eq!(both[0].source, Source::OpenSubtitles(9));
     }
