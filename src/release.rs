@@ -107,6 +107,26 @@ fn words(name: &str) -> Vec<String> {
     name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
 }
 
+/// Groups known to release TV shows, as they write their names (to tell them in a name that lost
+/// its dash, wherever they stand in it).
+const KNOWN_GROUPS: &[&str] = &[
+    "NTb", "FLUX", "CAKES", "EDITH", "SMURF", "NOGRP", "KiNGS", "SuccessfulCrab", "MeGusta", "ELiTE", "GalaxyTV", "ION10", "TEPES", "BLOOM",
+    "SYNCOPY", "HONE", "KOGi", "PECULATE", "NTG", "CasStudio", "RTN", "SiGMA", "PSA", "QxR", "DEPTH", "ROVERS", "DEMAND", "KILLERS", "FLEET",
+    "AVS", "SVA", "LOL", "DIMENSION", "FUM", "TBS", "KOMPOST", "playWEB", "GGEZ", "GGWP", "APEX", "MIXED", "CtrlHD", "EbP", "CRiSC", "TRiPS",
+    "CAFFEiNE", "DEFLATE", "TOMMY", "MZABI", "BAE", "STRiFE", "TiMELORDS", "HiQVE", "NAISU", "ViSUM", "DEFiNE", "AMIABLE", "SPARKS",
+    "SHORTBREHD", "REWARD", "W4F", "TURBO", "ETHEL", "JFF", "xlf", "RAWR", "NHTFS", "MiNX", "PHOENiX", "BATV", "AFG", "ASAP",
+    "IMMERSE", "FQM", "SKGTV", "SNEAkY", "TLA", "2HD", "FTP", "ORENJI", "Joy", "EVO", "HDTVO",
+];
+
+/// A known group in a name, after its season or episode ("S04E02", "S04"; the show's and
+/// episode's words before it are not taken for one), written as the group writes it.
+fn known_group(name: &str) -> Option<String> {
+    let words: Vec<&str> = name.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    static EPISODE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)^s\d{1,2}(e\d{1,3})*$").unwrap());
+    let from = words.iter().position(|w| EPISODE.is_match(w))? + 1;
+    words[from..].iter().rev().find(|w| KNOWN_GROUPS.contains(w)).map(|w| w.to_string())
+}
+
 /// The group of a name that lost its dash (a source that turned its dots, dash and brackets
 /// into spaces: "Show S04E02 720p HDTV x264 KILLERS eztv mkv"): the extension and the sites' tags
 /// cut off its end, the word right after the codec.
@@ -186,6 +206,7 @@ pub fn read(name: &str) -> Info {
     let group = GROUP
         .captures(whole.trim())
         .map(|c| c[1].to_string())
+        .or_else(|| known_group(&whole))
         .or_else(|| group_without_dash(&whole))
         .filter(|g| !g.chars().all(|c| c.is_ascii_digit()));
     let cam = ["cam", "camrip", "hdcam", "ts", "hdts", "telesync", "tc", "telecine"].iter().any(|x| has(x));
@@ -794,6 +815,10 @@ mod cut_names {
         assert_eq!(read("Orphan Black S04E01 HDTV x264 KILLERS rarbg").group.as_deref(), Some("KILLERS"));
         assert_eq!(read("Orphan Black S04 MULTI 1080p Netflix WebRip x264").group, None);
         assert_eq!(read("Orphan Black - S04 - Multi Web-DL 1080p HEVC AC3").group, None);
+        // a known group anywhere after the episode; not the show's or episode's words
+        assert_eq!(read("Show S01E02 NTb 1080p WEB H264 eztv").group.as_deref(), Some("NTb"));
+        assert_eq!(read("Edith Finch S01E02 1080p WEB H264").group, None);
+        assert_eq!(read("Spider-Man S01E02 1080p WEB H264-FLUX").group.as_deref(), Some("FLUX"));
     }
 
     #[test]
