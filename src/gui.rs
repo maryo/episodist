@@ -449,6 +449,29 @@ struct SeasonOption {
     desc: String,
     /// How many of the episodes it has
     count: usize,
+    /// Its average size an episode (bytes; None: not known)
+    per_episode: Option<i64>,
+    /// The fewest seeders of its releases (None: not known), and whether it is several releases
+    seeders: Option<i64>,
+    several: bool,
+}
+
+/// "3,5 GB", "850 MB".
+fn size_text(bytes: i64) -> String {
+    let s = if bytes >= 1_000_000_000 { format!("{:.1} GB", bytes as f64 / 1e9) } else { format!("{} MB", bytes / 1_000_000) };
+    if czech() { s.replace('.', ",") } else { s }
+}
+
+/// "17 seedů", "min. 4 seedy" (the fewest of several releases).
+fn seeders_text(n: i64, several: bool) -> String {
+    let word = match (czech(), n) {
+        (true, 1) => "seed",
+        (true, 2..=4) => "seedy",
+        (true, _) => "seedů",
+        (false, 1) => "seeder",
+        (false, _) => "seeders",
+    };
+    if several { format!("min. {n} {word}") } else { format!("{n} {word}") }
 }
 
 /// The releases of a season to choose from (any quality), best first; and every candidate.
@@ -481,7 +504,19 @@ fn season_options(hunt: &Hunt, season: u32, prefs: &episodist::release::Prefs) -
         let count = numbers.iter().filter(|&&e| option_has(c, e) || ranked.iter().any(|d| same_option(d, &g, &kind) && option_has(d, e))).count();
         let shown_quality = if q == "?" { Some(tr("kvalita neuvedená", "quality not said")) } else { Some(q) };
         let desc = [shown_quality, c.info.source, c.info.codec].into_iter().flatten().collect::<Vec<_>>().join(" ");
-        out.push(SeasonOption { group: g, quality: kind, desc, count });
+        // its releases (the best of each episode): an average size an episode, the fewest seeders
+        let mut taken: Vec<&episodist::release::Candidate> = Vec::new();
+        for &e in &numbers {
+            if let Some(d) = ranked.iter().find(|d| same_option(d, &g, &kind) && option_has(d, e))
+                && !taken.iter().any(|t| std::ptr::eq(*t, d))
+            {
+                taken.push(d);
+            }
+        }
+        let sizes_known = !taken.is_empty() && taken.iter().all(|t| t.release.size > 0);
+        let per_episode = (sizes_known && count > 0).then(|| taken.iter().map(|t| t.release.size).sum::<i64>() / count as i64);
+        let seeders = taken.iter().filter_map(|t| t.release.seeders).min();
+        out.push(SeasonOption { group: g, quality: kind, desc, count, per_episode, seeders, several: taken.len() > 1 });
     }
     // more episodes first, then as ranked (an allowed quality, the preferences)
     out.sort_by_key(|o| std::cmp::Reverse(o.count));
@@ -4453,14 +4488,22 @@ impl RenameWindow {
                             episodes_to_get += taken.len();
                             // the release: the season's others to choose from
                             let label = |o: &SeasonOption| {
+                                // after it: its seeders (what counts most), then about how big an episode is
+                                let mut more = String::new();
+                                if let Some(n) = o.seeders {
+                                    more.push_str(&format!(", {}", seeders_text(n, o.several)));
+                                }
+                                if let Some(b) = o.per_episode {
+                                    more.push_str(&format!(", ~{} {}", size_text(b), tr("na díl", "an episode")));
+                                }
                                 match o.group.strip_prefix('=') {
                                     // without a group: no group said, only what it is
                                     // (two such looking the same: told apart by their names)
                                     Some(title) if options.iter().filter(|x| x.group.starts_with('=') && x.desc == o.desc).count() > 1 => {
-                                        format!("{} – {title}, {} {} {}", o.desc, o.count, tr("z", "of"), episodes_of(missing.len()))
+                                        format!("{} – {title}, {} {} {}{more}", o.desc, o.count, tr("z", "of"), episodes_of(missing.len()))
                                     }
-                                    Some(_) => format!("{}, {} {} {}", o.desc, o.count, tr("z", "of"), episodes_of(missing.len())),
-                                    None => format!("{} ({}), {} {} {}", o.group, o.desc, o.count, tr("z", "of"), episodes_of(missing.len())),
+                                    Some(_) => format!("{}, {} {} {}{more}", o.desc, o.count, tr("z", "of"), episodes_of(missing.len())),
+                                    None => format!("{} ({}), {} {} {}{more}", o.group, o.desc, o.count, tr("z", "of"), episodes_of(missing.len())),
                                 }
                             };
                             // (a usual drop-down: in a dialog it need not blend in)
