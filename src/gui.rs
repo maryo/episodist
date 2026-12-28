@@ -161,6 +161,11 @@ fn merge_by_target(mut plans: Vec<GroupPlan>) -> Vec<GroupPlan> {
     for (g, p) in plans.iter().enumerate() {
         let (Some(show), None) = (&p.show, &p.error) else { continue };
         let target = target_dir(p);
+        // ("Season 4\Subs", where subtitles in pictures go: with its season)
+        let target = match target.file_name() {
+            Some(n) if n.to_string_lossy().eq_ignore_ascii_case("subs") => target.parent().map_or(target.clone(), Path::to_path_buf),
+            _ => target,
+        };
         match by_target.iter_mut().find(|(id, t, _)| *id == show.id && *t == target) {
             Some((_, _, gs)) => gs.push(g),
             None => by_target.push((show.id, target, vec![g])),
