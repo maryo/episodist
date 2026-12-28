@@ -4261,15 +4261,24 @@ impl RenameWindow {
                         Some(option) => {
                             let taken = option_releases(hunt, &ranked, &option);
                             episodes_to_get += taken.len();
-                            // ▾ the release: the season's others to choose from
+                            // the release: the season's others to choose from
                             let label = |o: &SeasonOption| format!("{} ({}), {} {} {}", o.group, o.desc, o.count, tr("z", "of"), episodes_of(missing.len()));
-                            let items: Vec<MenuItem> = options.iter().enumerate().map(|(i, o)| MenuItem::item(i, if *o == option { format!("✓  {}", label(o)) } else { label(o) })).collect();
+                            // (a usual drop-down: in a dialog it need not blend in)
+                            let labels: Vec<String> = options.iter().map(label).collect();
+                            let at = options.iter().position(|o| *o == option);
                             let picks: Vec<(String, String)> = options.iter().map(|o| (o.group.clone(), o.quality.clone())).collect();
-                            let menu = Menu::new(items, context.callback(move |key: Key| match (0..picks.len()).find(|i| key == Key::from(*i)) {
-                                Some(i) => Msg::NewShowPickRelease(season, picks[i].0.clone(), picks[i].1.clone()),
-                                None => Msg::Nothing,
-                            }));
-                            parts.push(Border::new().margin(Thickness::new(28.0, -6.0, 0.0, 0.0)).content(chooser(&label(&option), menu)).into());
+                            parts.push(
+                                ComboBox::new()
+                                    .margin(Thickness::new(28.0, -4.0, 0.0, 0.0))
+                                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                                    .items_source(labels)
+                                    .selected_index(at)
+                                    .on_selection_changed(context.callback(move |i: Option<usize>| match i.and_then(|i| picks.get(i)) {
+                                        Some((g, q)) => Msg::NewShowPickRelease(season, g.clone(), q.clone()),
+                                        None => Msg::Nothing,
+                                    }))
+                                    .into(),
+                            );
                             let lacking: Vec<String> = missing.iter().map(|m| m.episode).filter(|e| !taken.iter().any(|(t, _)| t == e)).map(|e| e.to_string()).collect();
                             let mut notes: Vec<String> = Vec::new();
                             if !lacking.is_empty() {
