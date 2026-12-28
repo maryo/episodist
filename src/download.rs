@@ -151,7 +151,7 @@ pub fn work_dir() -> Option<PathBuf> {
 }
 
 const VIDEO: &[&str] = &["mkv", "mp4", "avi", "m4v", "ts", "mov", "wmv"];
-const SUBTITLES: &[&str] = &["srt", "ass", "ssa", "sub", "vtt"];
+const SUBTITLES: &[&str] = &["srt", "ass", "ssa", "sub", "vtt", "idx", "sup"];
 
 /// The torrent's files that are wanted: (file index, its final path). Videos of the episodes
 /// wanted (not samples); subtitles of them whose name says one of `languages` (or says none,
@@ -204,6 +204,21 @@ fn pick_files(files: &[(String, i64)], show: &str, wanted: &[Wanted], languages:
             out.push((i as i32, w.stem.with_file_name(name)));
         }
     }
+    // subtitles in pictures (VobSub: .idx with its .sub; PGS: .sup) only where there are no text
+    // ones in that language (they stand in for them, and the timing can come from them); a
+    // VobSub's two files both
+    let picture = |i: i32| {
+        let path = &files[i as usize].0;
+        let (stem, ext) = path.rsplit_once('.').unwrap_or((path, ""));
+        match ext.to_lowercase().as_str() {
+            "idx" | "sup" => true,
+            "sub" => files.iter().any(|(p, _)| p.eq_ignore_ascii_case(&format!("{stem}.idx"))),
+            _ => false,
+        }
+    };
+    let key = |p: &PathBuf| p.with_extension("");
+    let text: Vec<PathBuf> = out.iter().filter(|(i, p)| !picture(*i) && !p.extension().is_some_and(|e| VIDEO.contains(&e.to_string_lossy().to_lowercase().as_str()))).map(|(_, p)| key(p)).collect();
+    out.retain(|(i, p)| !picture(*i) || !text.contains(&key(p)));
     out
 }
 
@@ -632,6 +647,20 @@ mod tests {
         let wanted = vec![Wanted { season: 1, episode: 2, stem: PathBuf::from("/lib/Show/Season 1/02 - Two") }];
         let got = pick_files(&files, "Show", &wanted, &["cs".to_string()], None);
         assert_eq!(got, vec![(1, PathBuf::from("/lib/Show/Season 1/02 - Two.mkv")), (3, PathBuf::from("/lib/Show/Season 1/02 - Two.cs.srt"))]);
+    }
+
+    #[test]
+    fn picture_subtitles_only_without_text_ones() {
+        let f = |v: &[(&str, i64)]| -> Vec<(String, i64)> { v.iter().map(|(p, s)| (p.to_string(), *s)).collect() };
+        let wanted = vec![Wanted { season: 4, episode: 1, stem: PathBuf::from("/lib/01 - One") }];
+        // VobSub alone: its .idx and .sub both
+        let vobsub = f(&[("P/Show.S04E01.1080p.BluRay.x264-DEPTH.mkv", 3_500_000_000), ("P/Subs/Show.S04E01.cze.idx", 90_000), ("P/Subs/Show.S04E01.cze.sub", 2_700_000)]);
+        let got = pick_files(&vobsub, "Show", &wanted, &["cs".to_string()], None);
+        assert_eq!(got, vec![(0, PathBuf::from("/lib/01 - One.mkv")), (1, PathBuf::from("/lib/01 - One.cs.idx")), (2, PathBuf::from("/lib/01 - One.cs.sub"))]);
+        // text ones there too: those only
+        let both = f(&[("P/Show.S04E01.1080p.BluRay.x264-DEPTH.mkv", 3_500_000_000), ("P/Subs/Show.S04E01.cze.idx", 90_000), ("P/Subs/Show.S04E01.cze.sub", 2_700_000), ("P/Subs/Show.S04E01.cze.srt", 40_000)]);
+        let got = pick_files(&both, "Show", &wanted, &["cs".to_string()], None);
+        assert_eq!(got, vec![(0, PathBuf::from("/lib/01 - One.mkv")), (3, PathBuf::from("/lib/01 - One.cs.srt"))]);
     }
 
     #[test]
