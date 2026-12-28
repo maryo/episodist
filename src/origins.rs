@@ -28,9 +28,23 @@ fn with<T>(f: impl FnOnce(&mut HashMap<String, String>) -> T) -> T {
     f(map)
 }
 
-/// The name `path` had first (before any renaming by Episodist), if it was renamed.
+/// The name `path` had first (before any renaming by Episodist), if it was renamed: kept, or
+/// else told by the renamings in the history (back through each, to the first).
 pub fn original(path: &Path) -> Option<String> {
-    with(|m| m.get(&key(path)).cloned())
+    with(|m| m.get(&key(path)).cloned()).or_else(|| from_history(path))
+}
+
+fn from_history(path: &Path) -> Option<String> {
+    let batches = crate::history::load(&crate::history::default_path()?);
+    let mut at = key(path);
+    let mut first: Option<PathBuf> = None;
+    for b in batches.iter().rev() {
+        if let Some((from, _)) = b.renames.iter().find(|(_, to)| key(to) == at) {
+            at = key(from);
+            first = Some(from.clone());
+        }
+    }
+    first.and_then(|f| f.file_name().map(|n| n.to_string_lossy().into_owned()))
 }
 
 /// Keeps the first names of files renamed (from, to); a file renamed again keeps its first name.

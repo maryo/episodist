@@ -23,6 +23,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
@@ -101,7 +102,7 @@ fun ShowScreen(pc: Pc, show: Show, checkedAtFirst: Set<Int>, snackbar: SnackbarH
     val subtitles = remember { mutableStateMapOf<String, Boolean>() }
     var sending by remember { mutableStateOf(false) }
     val unreachable = stringResource(R.string.unreachable)
-    val sentText = stringResource(R.string.sent)
+    val res = androidx.compose.ui.platform.LocalResources.current
     fun look(season: Int) {
         options[season] = null
         scope.launch {
@@ -154,7 +155,8 @@ fun ShowScreen(pc: Pc, show: Show, checkedAtFirst: Set<Int>, snackbar: SnackbarH
                         val state = when {
                             aired == 0 -> stringResource(R.string.not_aired)
                             missing == 0 -> stringResource(R.string.all_had)
-                            else -> stringResource(R.string.had_of, aired - missing, aired) + " · " + stringResource(R.string.missing_of, missing)
+                            missing == aired -> pluralStringResource(R.plurals.whole_missing, missing, missing)
+                            else -> pluralStringResource(R.plurals.missing_n, missing, missing) + " · " + stringResource(R.string.had_of, aired - missing, aired)
                         }
                         val on = checked[s.number] == true
                         // (greyed when there is nothing to download, as a setting that changes nothing)
@@ -202,7 +204,7 @@ fun ShowScreen(pc: Pc, show: Show, checkedAtFirst: Set<Int>, snackbar: SnackbarH
                         try {
                             val n = Api.download(pc, show.id, wanted, subtitles.filterValues { it }.keys.toList())
                             // (said by the screen it goes back to: this one leaves)
-                            done(sentText.format(n))
+                            done(res.getQuantityString(R.plurals.sent, n, n))
                         } catch (e: Exception) {
                             snackbar.showSnackbar(e.message ?: unreachable)
                         }
@@ -288,11 +290,17 @@ private fun optionTitle(o: Option): String {
     return if (o.desc.isEmpty()) group else "$group · ${o.desc}"
 }
 
-/** "10 of 10 episodes · 17 seeders · ~3.5 GB an episode" */
+/** "has all the missing ones · 17 seeders · ~3.5 GB an episode" */
 @Composable
 private fun optionDetail(o: Option, of: Int): String {
-    val parts = mutableListOf(stringResource(R.string.episodes_of, o.count, of))
-    o.seeders?.let { parts += stringResource(if (o.several) R.string.min_seeders_n else R.string.seeders_n, it.toInt()) }
+    val parts = mutableListOf(when {
+        o.count >= of && of == 1 -> stringResource(R.string.has_missing_one)
+        o.count >= of -> stringResource(R.string.has_missing_all)
+        else -> stringResource(R.string.has_missing_of, o.count, of)
+    })
+    // (the group the season's episodes came from)
+    if (o.same) parts.add(0, stringResource(R.string.same_as_yours))
+    o.seeders?.let { n -> parts += pluralStringResource(if (o.several) R.plurals.min_seeders_n else R.plurals.seeders_n, n.toInt(), n.toInt()) }
     o.perEpisode?.let { parts += stringResource(R.string.per_episode, size(it)) }
     return parts.joinToString(" · ")
 }
@@ -332,8 +340,7 @@ fun MissingScreen(pc: Pc, open: (Show, Set<Int>) -> Unit) {
             delay(2_000)
         }
     }
-    val season = stringResource(R.string.season_n)
-    val new = stringResource(R.string.new_season)
+    val res = androidx.compose.ui.platform.LocalResources.current
     PullToRefreshBox(isRefreshing = looking, onRefresh = { looking = true; refresh++ }, modifier = Modifier.fillMaxSize()) {
         val list = shows
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp)) {
@@ -346,8 +353,13 @@ fun MissingScreen(pc: Pc, open: (Show, Set<Int>) -> Unit) {
                         ListItem(
                             headlineContent = { Text(m.show.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                             supportingContent = {
-                                Text(m.seasons.joinToString("\n") { (s, eps, isNew) ->
-                                    season.format(s) + (if (isNew) " ($new)" else "") + ": " + episodes(eps)
+                                // "Season 7 · episode 6 missing", "Season 2 · all missing (13 episodes)"
+                                Text(m.seasons.joinToString("\n") { (s, eps, whole) ->
+                                    res.getString(R.string.season_n, s) + " · " + when {
+                                        whole -> res.getQuantityString(R.plurals.whole_missing, eps.size, eps.size)
+                                        eps.size == 1 -> res.getString(R.string.missing_episode, eps[0].toString())
+                                        else -> res.getString(R.string.missing_episodes, episodes(eps))
+                                    }
                                 })
                             },
                             leadingContent = { Icon(Icons.Outlined.Tv, null) },

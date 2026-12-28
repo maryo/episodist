@@ -269,6 +269,25 @@ pub enum SeasonSearch {
 
 
 
+/// The release group the season's episodes in the library came from (their first names, as
+/// released): the one most of them have. None: not known.
+pub fn library_group(library: &crate::plan::Library, show: &crate::tvmaze::Show, season: u32, rules: &crate::parse::Rules, windows_compatible: bool) -> Option<String> {
+    let dir = crate::plan::library_dir(library, show, season, rules, windows_compatible)?;
+    let mut count: HashMap<String, usize> = HashMap::new();
+    for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        let video = p.extension().is_some_and(|x| ["mkv", "mp4", "avi", "m4v", "ts", "mov", "wmv", "webm", "mpg"].contains(&x.to_string_lossy().to_lowercase().as_str()));
+        if !video {
+            continue;
+        }
+        let name = crate::origins::original(&p).unwrap_or_else(|| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+        if let Some(g) = crate::release::read(&name).group {
+            *count.entry(g.to_lowercase()).or_default() += 1;
+        }
+    }
+    count.into_iter().max_by_key(|(_, n)| *n).map(|(g, _)| g)
+}
+
 /// The episodes of a season had in the library (its season folder's videos, by their names;
 /// one still downloading, played already, not).
 pub fn library_had(library: &crate::plan::Library, show: &crate::tvmaze::Show, season: u32, rules: &crate::parse::Rules, windows_compatible: bool) -> Vec<u32> {

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <plurals name="n_episodes">
+        <item quantity="one">%1$d episode</item>
+        <item quantity="other">%1$d episodes</item>
+    </plurals>
+    <plurals name="missing_n">
+        <item quantity="one">%1$d episode missing</item>
+        <item quantity="other">%1$d episodes missing</item>
+    </plurals>
+    <plurals name="whole_missing">
+        <item quantity="one">all missing (%1$d episode)</item>
+        <item quantity="other">all missing (%1$d episodes)</item>
+    </plurals>
+    <plurals name="seeders_n">
+        <item quantity="one">%1$d seeder</item>
+        <item quantity="other">%1$d seeders</item>
+    </plurals>
+    <plurals name="min_seeders_n">
+        <item quantity="one">at least %1$d seeder</item>
+        <item quantity="other">at least %1$d seeders</item>
+    </plurals>
+    <plurals name="sent">
+        <item quantity="one">Downloading %1$d episode</item>
+        <item quantity="other">Downloading %1$d episodes</item>
+    </plurals>
+</resources>

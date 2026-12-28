@@ -121,7 +121,13 @@ pub fn answer(method: &str, path: &str, body: &[u8], queued: &[(u64, u32, u32)])
             let present = had(&c, &show, &[season], queued);
             let prowlarr = episodist::prowlarr::find(c.torrents.prowlarr_url.as_deref(), c.torrents.prowlarr_key.as_deref());
             let found: Mutex<Option<SeasonSearch>> = Mutex::new(None);
-            search_seasons(&client, &show, &[season], &present, &HashMap::new(), prowlarr.as_ref(), &c.torrents.prefs, &|_, s| *found.lock().unwrap() = Some(s));
+            // the group the season's episodes came from: taken for the others too, when it has them
+            let group = match (library(&c), rules(&c)) {
+                (Some(lib), Ok(r)) => episodist::missing::library_group(&lib, &show, season, &r, c.naming.windows_compatible),
+                _ => None,
+            };
+            let groups: HashMap<u32, String> = group.iter().map(|g| (season, g.clone())).collect();
+            search_seasons(&client, &show, &[season], &present, &groups, prowlarr.as_ref(), &c.torrents.prefs, &|_, s| *found.lock().unwrap() = Some(s));
             let search = found.into_inner().unwrap().ok_or("nothing searched")?;
             let reply = match &search {
                 SeasonSearch::Done { missing, .. } => {
@@ -130,7 +136,12 @@ pub fn answer(method: &str, path: &str, body: &[u8], queued: &[(u64, u32, u32)])
                     serde_json::json!({
                         "state": "done",
                         "missing": missing.iter().map(|m| serde_json::json!({ "episode": m.episode, "title": m.title })).collect::<Vec<_>>(),
-                        "options": options.iter().map(|o| option_json(o, chosen.as_ref() == Some(o))).collect::<Vec<_>>(),
+                        "options": options.iter().map(|o| {
+                            let mut j = option_json(o, chosen.as_ref() == Some(o));
+                            // (the group the season's episodes had: the same release)
+                            j["same"] = serde_json::json!(group.as_deref().is_some_and(|g| o.group.eq_ignore_ascii_case(g)));
+                            j
+                        }).collect::<Vec<_>>(),
                     })
                 }
                 SeasonSearch::Complete => serde_json::json!({ "state": "complete" }),

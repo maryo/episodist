@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <plurals name="n_episodes">
+        <item quantity="one">%1$d díl</item>
+        <item quantity="few">%1$d díly</item>
+        <item quantity="many">%1$d dílu</item>
+        <item quantity="other">%1$d dílů</item>
+    </plurals>
+    <plurals name="missing_n">
+        <item quantity="one">chybí %1$d díl</item>
+        <item quantity="few">chybí %1$d díly</item>
+        <item quantity="many">chybí %1$d dílu</item>
+        <item quantity="other">chybí %1$d dílů</item>
+    </plurals>
+    <plurals name="whole_missing">
+        <item quantity="one">chybí celá (%1$d díl)</item>
+        <item quantity="few">chybí celá (%1$d díly)</item>
+        <item quantity="many">chybí celá (%1$d dílu)</item>
+        <item quantity="other">chybí celá (%1$d dílů)</item>
+    </plurals>
+    <plurals name="seeders_n">
+        <item quantity="one">%1$d seed</item>
+        <item quantity="few">%1$d seedy</item>
+        <item quantity="many">%1$d seedu</item>
+        <item quantity="other">%1$d seedů</item>
+    </plurals>
+    <plurals name="min_seeders_n">
+        <item quantity="one">nejméně %1$d seed</item>
+        <item quantity="few">nejméně %1$d seedy</item>
+        <item quantity="many">nejméně %1$d seedu</item>
+        <item quantity="other">nejméně %1$d seedů</item>
+    </plurals>
+    <plurals name="sent">
+        <item quantity="one">Stahuje se %1$d díl</item>
+        <item quantity="few">Stahují se %1$d díly</item>
+        <item quantity="many">Stahuje se %1$d dílu</item>
+        <item quantity="other">Stahuje se %1$d dílů</item>
+    </plurals>
+</resources>

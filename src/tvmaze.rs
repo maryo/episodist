@@ -303,7 +303,10 @@ impl DiskCache {
                 .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
                 .and_then(|e| e["expires"].as_u64())
                 .is_none_or(|e| e <= now);
-            if expired && path.extension().is_some_and(|x| x == "json") {
+            // (only its own answers, named by their hash: not what else is kept beside them,
+            // as the files' first names)
+            let own = path.file_stem().and_then(|n| n.to_str()).is_some_and(|n| n.len() == 16 && n.bytes().all(|b| b.is_ascii_hexdigit()));
+            if expired && own && path.extension().is_some_and(|x| x == "json") {
                 let _ = std::fs::remove_file(path);
             }
         }
