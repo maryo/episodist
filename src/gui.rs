@@ -185,6 +185,24 @@ struct TorrentSource {
     error: Option<String>,
     /// Set when it leaves the window: reading its files stops
     stop: Arc<std::sync::atomic::AtomicBool>,
+    /// Its show, when known (found for it): planned as that one
+    show: Option<u64>,
+    /// Chosen to download (in "Download a show", or found missing): its episodes checked and
+    /// sent as soon as its files are planned
+    auto: Option<AutoDownload>,
+    /// What to know about it (its episodes wait for a decision)
+    notice: Option<String>,
+    /// Its own hash, once its files are read (the same torrent twice: once)
+    hash: Option<String>,
+}
+
+/// What a release chosen to download takes: its episodes, the subtitles wanted for them, the
+/// releases to try instead (its sound not the one wanted).
+#[derive(Clone, Debug)]
+struct AutoDownload {
+    keys: Vec<(u64, u32, u32)>,
+    subtitles: Vec<(u32, u32, String)>,
+    alternatives: Vec<episodist::prowlarr::Release>,
 }
 
 /// A given torrent's name, its release (a .torrent kept in the work folder: the download removes
@@ -1535,6 +1553,8 @@ struct Settings {
     on_conflict: OnConflict,
     /// OpenSubtitles' key as set (see `opensubtitles::app_key`)
     opensubtitles_key: String,
+    /// Torrents found for a show (their root): planned as that show
+    torrent_shows: Vec<(PathBuf, u64)>,
 }
 
 struct Ambiguous {
@@ -1582,6 +1602,8 @@ fn plan_all(engine: &Engine, s: &Settings, progress: &dyn Fn(usize, usize, &str)
     let total = engine.groups.len();
     for (i, g) in engine.groups.iter().enumerate() {
         progress(i, total, &g.hint.name);
+        // (a torrent found for a show: that show, not looked for by its name)
+        opts.show_id = s.torrent_shows.iter().find(|(r, _)| g.dir.starts_with(r)).map(|(_, id)| *id);
         // A failure (TVmaze down, still too many requests after waiting) stays with its folder;
         // the other shows are planned all the same.
         let plan = plan_group(&engine.client, g, &mut opts).unwrap_or_else(|e| GroupPlan {
@@ -2011,7 +2033,7 @@ enum Msg {
     /// A .torrent dropped, a magnet link dropped or pasted: downloaded into the library
     TorrentGiven(Given),
     /// A given torrent's files (by its id), or why they cannot be read
-    TorrentFiles(PathBuf, Slot<Result<Vec<(String, i64)>, String>>),
+    TorrentFiles(PathBuf, Slot<Result<(Vec<(String, i64)>, Option<String>), String>>),
     /// A given torrent taken away (still being read, or failed)
     TorrentForget(PathBuf),
     /// Files and folders pasted (copied in Explorer): as if dropped
@@ -2279,6 +2301,7 @@ impl RenameWindow {
             }),
             on_conflict: self.config.naming.on_conflict,
             opensubtitles_key: self.config.subtitles.opensubtitles_key.clone(),
+            torrent_shows: self.torrents.iter().filter_map(|(r, t)| Some((r.clone(), t.show?))).collect(),
         }
     }
 
@@ -3083,90 +3106,47 @@ impl RenameWindow {
         if wanted.is_empty() {
             return;
         }
-        // (release, its episodes and where they go)
+        // by show: each release with its episodes (the same way as a torrent dropped: its files
+        // planned, then its chosen episodes downloaded)
         let languages = self.subtitle_languages();
-        let torrent_keys = self.torrent_keys();
-        let mut jobs: Vec<Job> = Vec::new();
+        let mut by_show: Vec<(Show, Vec<(episodist::prowlarr::Release, AutoDownload)>)> = Vec::new();
         for (k, release) in wanted {
-            let (show_id, season, episode) = k;
-            let Some(plan) = self.plans.iter().find(|p| p.show.as_ref().is_some_and(|s| s.id == show_id) && p.items.iter().any(|i| i.episode.as_ref().is_some_and(|e| e.season == season))) else { continue };
-            let Some(show) = plan.show.clone() else { continue };
-            let title = match self.hunts.get(&(show_id, season)) {
-                Some(Hunt::Done { missing, .. }) => missing.iter().find(|m| m.episode == episode).map(|m| m.title.clone()).unwrap_or_default(),
-                _ => String::new(),
-            };
-            let part = episodist::naming::release_part(&release.title, "").to_string();
-            let t = if episodist::naming::is_placeholder(&title) { "" } else { title.as_str() };
-            let vars = episodist::naming::Vars { show: &show.name, year: show.year(), season, episodes: &[episode], title: t, airdate: None, release: &part };
-            let Ok(stem) = episodist::naming::render(&self.template, &vars, self.config.naming.windows_compatible) else { continue };
-            // (the same episode from a torrent in the window too: both, this one numbered)
-            let stem = if torrent_keys.contains(&k) { format!("{stem} (2)") } else { stem };
-            let target = episodist::download::Wanted { season, episode, stem: target_dir(plan).join(stem) };
-            // the sound's languages a video may have (checked by its header); "any": none
-            let original = show.language.as_deref().and_then(episodist::sync::language_code).map(str::to_string);
-            let sounds = &self.config.torrents.prefs.sounds;
-            let sound: Vec<String> = if sounds.iter().any(|x| x.eq_ignore_ascii_case("any")) {
-                Vec::new()
+            let Some(show) = self.plans.iter().filter_map(|p| p.show.as_ref()).find(|s| s.id == k.0).cloned() else { continue };
+            let subtitles: Vec<(u32, u32, String)> = if self.config.subtitles.download && show.externals.imdb.is_some() {
+                languages.iter().filter(|l| !self.hunt_subs_off.contains(&(k, (*l).clone()))).map(|l| (k.1, k.2, l.clone())).collect()
             } else {
-                sounds
-                    .iter()
-                    .filter_map(|x| if x.eq_ignore_ascii_case("original") { original.clone() } else { episodist::sync::language_code(x).map(str::to_string) })
-                    .chain(original.clone())
-                    .collect()
+                Vec::new()
             };
-            match jobs.iter_mut().find(|j| j.release.title == release.title) {
-                Some(j) => {
-                    j.keys.push(k);
-                    j.targets.push(target);
-                }
-                None => jobs.push(Job { release, alternatives: Vec::new(), show: show.name.clone(), keys: vec![k], targets: vec![target], sound, languages: languages.clone(), imdb: String::new(), subtitles: Vec::new() }),
-            }
-        }
-        // the subtitles checked under each episode (when subtitles are downloaded at all)
-        for j in &mut jobs {
-            let Some(show) = self.plans.iter().filter_map(|p| p.show.as_ref()).find(|s| s.id == j.keys[0].0) else { continue };
-            j.imdb = show.externals.imdb.clone().unwrap_or_default();
-            if self.config.subtitles.download && !j.imdb.is_empty() {
-                for &k in &j.keys {
-                    for l in self.subtitle_languages() {
-                        if !self.hunt_subs_off.contains(&(k, l.clone())) {
-                            j.subtitles.push((k.1, k.2, l));
-                        }
-                    }
-                }
-            }
-        }
-        // the releases to try instead (sound not the one wanted): the others with all its
-        // episodes, best first
-        for j in &mut jobs {
-            let (show_id, season, _) = j.keys[0];
-            if let Some(hunt @ Hunt::Done { found, show, language, .. }) = self.hunts.get(&(show_id, season)) {
-                let episodes: Vec<u32> = j.keys.iter().map(|k| k.2).collect();
-                j.alternatives = episodist::release::ranked(found, show, language.as_deref(), season, &episodes, &hunt_prefs(&self.config.torrents.prefs, hunt))
+            // the releases to try instead (sound not the one wanted): the others with its episode
+            let alternatives: Vec<episodist::prowlarr::Release> = match self.hunts.get(&(k.0, k.1)) {
+                Some(hunt @ Hunt::Done { found, show: name, language, .. }) => episodist::release::ranked(found, name, language.as_deref(), k.1, &[k.2], &hunt_prefs(&self.config.torrents.prefs, hunt))
                     .into_iter()
-                    .filter(|c| c.release.title != j.release.title && (c.info.is_season_pack() || episodes.iter().all(|e| c.info.episodes.contains(e))))
+                    .filter(|c| c.release.title != release.title && (c.info.is_season_pack() || c.info.episodes.contains(&k.2)))
                     .map(|c| c.release)
                     .take(5)
-                    .collect();
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let entry = match by_show.iter_mut().find(|(s, _)| s.id == show.id) {
+                Some(e) => e,
+                None => {
+                    by_show.push((show, Vec::new()));
+                    by_show.last_mut().unwrap()
+                }
+            };
+            match entry.1.iter_mut().find(|(r, _)| r.title == release.title) {
+                Some((_, a)) => {
+                    a.keys.push(k);
+                    a.subtitles.extend(subtitles);
+                }
+                None => entry.1.push((release, AutoDownload { keys: vec![k], subtitles, alternatives })),
             }
+            // (sent: not again)
+            self.hunt_on.remove(&k);
         }
-        for j in &jobs {
-            self.job_shows.insert(j.keys[0].0, j.show.clone());
+        for (show, chosen) in by_show {
+            self.download_releases(&show, chosen, context);
         }
-        // to the downloading process (started when it does not run); shown waiting at once
-        for j in &jobs {
-            for k in &j.keys {
-                self.downloads.insert(*k, Downloading::Waiting);
-                self.downloading_here.insert(*k);
-            }
-        }
-        let report = context.completion();
-        std::thread::spawn(move || {
-            let sent = if ensure_agent() { episodist::queue::add(&jobs) } else { Err(anyhow::anyhow!("the downloading process cannot be started")) };
-            if let Err(e) = sent {
-                let _ = report.complete(Msg::AgentFailed(format!("{e:#}")));
-            }
-        });
     }
 
     /// The release group a season's videos here are of (most of them), by the names they were
@@ -4757,66 +4737,44 @@ impl RenameWindow {
     fn download_new_show(&mut self, context: &ComponentContext<Self>) {
         let Some(n) = &self.new_show else { return };
         let Some(show) = n.show.clone() else { return };
-        let (Some(root), Some(engine)) = (self.config.library.root.clone(), self.any_engine()) else { return };
-        let library = episodist::plan::Library { root, structure: self.config.library.structure.clone(), move_files: true };
-        let sound = self.sound_for(&show);
-        let languages = self.subtitle_languages();
-        let mut jobs: Vec<Job> = Vec::new();
-        // (the seasons checked only)
-        for (&season, hunt) in n.hunts.iter().filter(|(s, _)| n.chosen.contains(s)) {
+        if self.config.library.root.is_none() {
+            return;
+        }
+        let imdb = show.externals.imdb.clone().unwrap_or_default();
+        let languages: Vec<String> = if self.config.subtitles.download && !imdb.is_empty() {
+            self.subtitle_languages().into_iter().filter(|l| self.new_show_subs(l).1).collect()
+        } else {
+            Vec::new()
+        };
+        let mut chosen: Vec<(episodist::prowlarr::Release, AutoDownload)> = Vec::new();
+        // (the seasons checked only; lowest season and episode first)
+        let mut seasons: Vec<(&u32, &Hunt)> = n.hunts.iter().filter(|(s, _)| n.chosen.contains(s)).collect();
+        seasons.sort_by_key(|(s, _)| **s);
+        for (&season, hunt) in seasons {
             // the release taken for the season (chosen, else what was found best), episode by episode
             let (options, ranked) = season_options(hunt, season, &self.config.torrents.prefs);
             let Some(option) = season_option(hunt, &options, n.pick.get(&season)) else { continue };
             let taken = option_releases(hunt, &ranked, &option);
             let Hunt::Done { missing, .. } = hunt else { continue };
-            let Some(dir) = episodist::plan::library_dir(&library, &show, season, &engine.rules, self.config.naming.windows_compatible) else { continue };
             for m in missing {
                 let Some((_, c)) = taken.iter().find(|(e, _)| *e == m.episode) else { continue };
-                let release = c.release.clone();
-                let part = episodist::naming::release_part(&release.title, "").to_string();
-                let title = if episodist::naming::is_placeholder(&m.title) { "" } else { m.title.as_str() };
-                let vars = episodist::naming::Vars { show: &show.name, year: show.year(), season, episodes: &[m.episode], title, airdate: None, release: &part };
-                let Ok(stem) = episodist::naming::render(&self.template, &vars, self.config.naming.windows_compatible) else { continue };
                 let k = (show.id, season, m.episode);
-                let target = episodist::download::Wanted { season, episode: m.episode, stem: dir.join(stem) };
-                match jobs.iter_mut().find(|j| j.release.title == release.title) {
-                    Some(j) => {
-                        j.keys.push(k);
-                        j.targets.push(target);
+                let subtitles: Vec<(u32, u32, String)> = languages.iter().map(|l| (season, m.episode, l.clone())).collect();
+                match chosen.iter_mut().find(|(r, _)| r.title == c.release.title) {
+                    Some((_, a)) => {
+                        a.keys.push(k);
+                        a.subtitles.extend(subtitles);
                     }
-                    None => jobs.push(Job { release, alternatives: Vec::new(), show: show.name.clone(), keys: vec![k], targets: vec![target], sound: sound.clone(), languages: languages.clone(), imdb: String::new(), subtitles: Vec::new() }),
+                    None => chosen.push((c.release.clone(), AutoDownload { keys: vec![k], subtitles, alternatives: Vec::new() })),
                 }
             }
         }
-        if jobs.is_empty() {
+        if chosen.is_empty() {
             return;
         }
-        // lowest season and episode first (the order they are downloaded in)
-        jobs.sort_by_key(|j| j.keys.iter().map(|k| (k.1, k.2)).min());
-        let imdb = show.externals.imdb.clone().unwrap_or_default();
-        let checked: Vec<String> = if self.config.subtitles.download && !imdb.is_empty() {
-            languages.iter().filter(|l| self.new_show_subs(l).1).cloned().collect()
-        } else {
-            Vec::new()
-        };
-        for j in &mut jobs {
-            j.imdb = imdb.clone();
-            j.subtitles = j.keys.iter().flat_map(|k| checked.iter().map(move |l| (k.1, k.2, l.clone()))).collect();
-        }
-        self.job_shows.insert(show.id, show.name.clone());
         self.new_show = None;
-        // its seasons shown in the window at once (their episodes as they come)
-        let mut dirs: Vec<PathBuf> = jobs.iter().flat_map(|j| j.targets.iter().filter_map(|t| t.stem.parent().map(Path::to_path_buf))).collect();
-        dirs.sort();
-        dirs.dedup();
-        self.update(Msg::DownloadsOpened(Arc::new(Mutex::new(Some((show.clone(), dirs))))), context);
-        let report = context.completion();
-        std::thread::spawn(move || {
-            let sent = if ensure_agent() { episodist::queue::add(&jobs) } else { Err(anyhow::anyhow!("the downloading process cannot be started")) };
-            if let Err(e) = sent {
-                let _ = report.complete(Msg::AgentFailed(format!("{e:#}")));
-            }
-        });
+        // (as torrents dropped: their files read, planned, their chosen episodes downloaded)
+        self.download_releases(&show, chosen, context);
     }
 
     /// The release taken for a season checked in the "Download a show" dialog (one of them, when
@@ -4852,6 +4810,107 @@ impl RenameWindow {
                 };
                 let _ = report.complete(Msg::NewShowBrought(release.title.clone(), Arc::new(Mutex::new(Some(b)))));
             });
+        }
+    }
+
+    /// A torrent (or a video's address) in the window as a folder is: its files read (a .torrent's
+    /// at once, a magnet link's from others, many at once), then planned (as `show` when known);
+    /// `auto`: its chosen episodes checked and downloaded as soon as they are planned.
+    fn add_source(&mut self, id: &str, release: episodist::prowlarr::Release, show: Option<u64>, auto: Option<AutoDownload>, context: &ComponentContext<Self>) {
+        let root = episodist::plan::torrent_root(id);
+        if self.torrents.contains_key(&root) {
+            return;
+        }
+        let Some(source) = episodist::download::Source::of(&release) else {
+            self.error = Some(format!("{} „{}“", tr("Vydání nemá odkaz ke stažení:", "The release has no link to download:"), release.title));
+            return;
+        };
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // a video's own address: its one file known at once (its name), nothing to read
+        if let episodist::download::Source::Direct(_) = source {
+            episodist::plan::set_virtual(&root, std::slice::from_ref(&release.title));
+            self.torrents.insert(root.clone(), TorrentSource { release, reading: false, error: None, stop, show, auto, notice: None, hash: None });
+            self.paths.push(root);
+            self.unchecked = self.unchecked_now();
+            self.load(context);
+            return;
+        }
+        self.torrents.insert(root.clone(), TorrentSource { release, reading: true, error: None, stop: stop.clone(), show, auto, notice: None, hash: None });
+        // its files (as long as it takes, or until it leaves the window)
+        let report = context.completion();
+        std::thread::spawn(move || {
+            let files = episodist::download::files_and_hash_of(&source, Duration::from_secs(24 * 3600), &|| stop.load(std::sync::atomic::Ordering::Relaxed)).map_err(|e| format!("{e:#}"));
+            let _ = report.complete(Msg::TorrentFiles(root, Arc::new(Mutex::new(Some(files)))));
+        });
+    }
+
+    /// Releases chosen to download (in "Download a show", or found missing): each in the window
+    /// as a torrent, its chosen episodes downloaded as soon as its files are planned.
+    fn download_releases(&mut self, show: &Show, chosen: Vec<(episodist::prowlarr::Release, AutoDownload)>, context: &ComponentContext<Self>) {
+        self.job_shows.insert(show.id, show.name.clone());
+        for (release, auto) in chosen {
+            // (a source giving one hash, or none, for all its releases: told apart by the rest)
+            let id = match release.info_hash.as_deref().filter(|h| !h.trim().is_empty() && h.trim().chars().any(|c| c != '0')) {
+                Some(h) => h.to_lowercase(),
+                None => format!("{:016x}", format!("{}|{:?}|{:?}", release.title, release.magnet_url, release.download_url).bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))),
+            };
+            self.add_source(&id, release, Some(show.id), Some(auto), context);
+        }
+    }
+
+    /// The torrents chosen to download whose files are planned: their chosen episodes checked
+    /// (the rest not) and sent; one without any of them: said in its bar.
+    fn start_auto(&mut self, context: &ComponentContext<Self>) {
+        let ready: Vec<PathBuf> = self
+            .torrents
+            .iter()
+            .filter(|(r, t)| t.auto.as_ref().is_some_and(|a| !a.keys.is_empty()) && !t.reading && t.error.is_none() && self.paths.contains(r) && self.plans.iter().any(|p| p.items.iter().any(|i| i.src.starts_with(r))))
+            .map(|(r, _)| r.clone())
+            .collect();
+        let mut send = Vec::new();
+        for root in ready {
+            let Some(auto) = self.torrents.get_mut(&root).and_then(|t| t.auto.take()) else { continue };
+            // the chosen episodes it has; those needing a decision (had already, in another
+            // torrent or folder too, another file where it goes)
+            let (mut found, mut doubtful) = (HashSet::new(), false);
+            for plan in &mut self.plans {
+                let show = plan.show.as_ref().map(|s| s.id);
+                for i in plan.items.iter_mut().filter(|i| i.src.starts_with(&root)) {
+                    let keys: Vec<(u64, u32, u32)> = match (show, &i.episode) {
+                        (Some(s), Some(e)) => e.episodes.iter().map(|n| (s, e.season, *n)).collect(),
+                        _ => Vec::new(),
+                    };
+                    let chosen = matches!(i.action, Action::Rename(_)) && is_video(&i.src) && keys.iter().any(|k| auto.keys.contains(k));
+                    let clear = chosen && i.note.is_none() && matches!(i.clash, Clash::None);
+                    if chosen {
+                        found.extend(keys);
+                        doubtful |= !clear;
+                    }
+                    i.checked = clear;
+                    for c in &mut i.companions {
+                        c.checked = clear;
+                    }
+                }
+            }
+            let missing = auto.keys.iter().filter(|k| !found.contains(k)).count();
+            let Some(t) = self.torrents.get_mut(&root) else { continue };
+            if found.is_empty() {
+                t.error = Some(tr("Torrent neobsahuje díly, které byly vybrány.", "The torrent has none of the episodes chosen.").to_string());
+            } else if doubtful || missing > 0 {
+                // (nothing sent by itself: the user checks and downloads)
+                let mut why = tr("Některé díly potřebují rozhodnutí: zkontrolujte je a stiskněte Stáhnout.", "Some episodes need a decision: check them and press Download.").to_string();
+                if missing > 0 {
+                    why = format!("{why} {} {missing}.", tr("Vybraných dílů, které torrent nemá:", "Episodes chosen the torrent does not have:"));
+                }
+                t.notice = Some(why);
+                t.auto = Some(AutoDownload { keys: Vec::new(), ..auto });
+            } else {
+                t.auto = Some(auto);
+                send.push(root);
+            }
+        }
+        if !send.is_empty() {
+            self.start_torrent_downloads(Some(&send), context);
         }
     }
 
@@ -4943,9 +5002,17 @@ impl RenameWindow {
                 }
             }
         }
-        for (_, j, _) in &mut out {
-            if self.config.subtitles.download && !j.imdb.is_empty() {
-                j.subtitles = j.keys.iter().flat_map(|k| languages.iter().map(move |l| (k.1, k.2, l.clone()))).collect();
+        for (root, j, _) in &mut out {
+            match self.torrents.get(root).and_then(|t| t.auto.as_ref()) {
+                // (chosen to download: the subtitles chosen with it, its stand-ins)
+                Some(auto) => {
+                    j.subtitles = auto.subtitles.iter().filter(|(s, e, _)| j.keys.iter().any(|k| k.1 == *s && k.2 == *e)).cloned().collect();
+                    j.alternatives = auto.alternatives.clone();
+                }
+                None if self.config.subtitles.download && !j.imdb.is_empty() => {
+                    j.subtitles = j.keys.iter().flat_map(|k| languages.iter().map(move |l| (k.1, k.2, l.clone()))).collect();
+                }
+                None => {}
             }
         }
         out
@@ -4953,8 +5020,8 @@ impl RenameWindow {
 
     /// The torrents' episodes checked sent to the downloading process; the torrents leave the
     /// window, their episodes' folders open in it (their bars).
-    fn start_torrent_downloads(&mut self, context: &ComponentContext<Self>) {
-        let jobs = self.torrent_jobs();
+    fn start_torrent_downloads(&mut self, roots: Option<&[PathBuf]>, context: &ComponentContext<Self>) {
+        let jobs: Vec<_> = self.torrent_jobs().into_iter().filter(|(r, ..)| roots.is_none_or(|x| x.contains(r))).collect();
         if jobs.is_empty() {
             return;
         }
@@ -5582,6 +5649,8 @@ impl Component for RenameWindow {
                         for k in self.torrent_keys() {
                             self.hunt_on.remove(&k);
                         }
+                        // (torrents chosen to download: theirs sent as soon as they are planned)
+                        self.start_auto(context);
                         self.add_download_sections();
                         self.pending = planned.ambiguous;
                         self.read_headers(context);
@@ -6123,7 +6192,7 @@ impl Component for RenameWindow {
             }
             Msg::Download => {
                 self.start_downloads(context);
-                self.start_torrent_downloads(context);
+                self.start_torrent_downloads(None, context);
             }
             Msg::DownloadPause(keys, on) => {
                 // shown at once (the process's next answer says it too)
@@ -6172,36 +6241,24 @@ impl Component for RenameWindow {
                         return;
                     }
                 };
-                let root = episodist::plan::torrent_root(&id);
-                if self.torrents.contains_key(&root) {
-                    return;
-                }
-                let Some(source) = episodist::download::Source::of(&release) else { return };
-                // a video's own address: its one file known at once (its name), nothing to read
-                if let episodist::download::Source::Direct(_) = source {
-                    episodist::plan::set_virtual(&root, std::slice::from_ref(&release.title));
-                    self.torrents.insert(root.clone(), TorrentSource { release, reading: false, error: None, stop: Arc::new(std::sync::atomic::AtomicBool::new(false)) });
-                    self.paths.push(root);
-                    self.unchecked = self.unchecked_now();
-                    self.load(context);
-                    return;
-                }
-                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                self.torrents.insert(root.clone(), TorrentSource { release, reading: true, error: None, stop: stop.clone() });
-                // its files: a .torrent's at once, a magnet link's from others (as long as it takes,
-                // or until it leaves the window)
-                let report = context.completion();
-                std::thread::spawn(move || {
-                    let files = episodist::download::files_of(&source, Duration::from_secs(24 * 3600), &|| stop.load(std::sync::atomic::Ordering::Relaxed)).map_err(|e| format!("{e:#}"));
-                    let _ = report.complete(Msg::TorrentFiles(root, Arc::new(Mutex::new(Some(files)))));
-                });
+                self.add_source(&id, release, None, None, context);
             }
             Msg::TorrentFiles(root, slot) => {
                 let Some(files) = take(&slot) else { return };
                 let Some(t) = self.torrents.get_mut(&root) else { return };
                 t.reading = false;
                 match files {
-                    Ok(files) => {
+                    Ok((files, hash)) => {
+                        // the same torrent in the window already (from another source): this one not
+                        if let Some(h) = &hash {
+                            if self.torrents.iter().any(|(r, o)| *r != root && o.hash.as_deref() == Some(h.as_str())) {
+                                self.forget_torrent(&root, context);
+                                return;
+                            }
+                            if let Some(t) = self.torrents.get_mut(&root) {
+                                t.hash = Some(h.clone());
+                            }
+                        }
                         let names: Vec<String> = files.into_iter().map(|(p, _)| p).collect();
                         episodist::plan::set_virtual(&root, &names);
                         if !self.paths.contains(&root) {
@@ -6211,7 +6268,7 @@ impl Component for RenameWindow {
                         self.unchecked = self.unchecked_now();
                         self.load(context);
                     }
-                    Err(e) => t.error = Some(e),
+                    Err(e) => t.error = Some(format!("{} {}", tr("obsah torrentu nelze zjistit:", "cannot read the torrent:"), note_text(&e))),
                 }
             }
             Msg::TorrentForget(root) => self.forget_torrent(&root, context),
@@ -8471,16 +8528,19 @@ impl Component for RenameWindow {
             }
             // torrents given whose files are being read (a magnet link's come from others), or
             // cannot be: a bar each, with the bin
-            let mut given: Vec<(&PathBuf, &TorrentSource)> = self.torrents.iter().filter(|(_, t)| t.reading || t.error.is_some()).collect();
+            let mut given: Vec<(&PathBuf, &TorrentSource)> = self.torrents.iter().filter(|(_, t)| t.reading || t.error.is_some() || t.notice.is_some()).collect();
             given.sort_by_key(|(r, _)| (*r).clone());
             for (root, t) in given {
                 let root = root.clone();
-                let text = match &t.error {
-                    Some(e) => format!("{} „{}“: {}", tr("Obsah torrentu nelze zjistit", "Cannot read the torrent"), t.release.title, note_text(e)),
-                    None => format!("{} „{}“…", tr("Zjišťuje se obsah torrentu", "Reading the torrent"), t.release.title),
+                let text = match (&t.error, &t.notice) {
+                    (Some(e), _) => format!("„{}“: {e}", t.release.title),
+                    (None, Some(n)) => format!("„{}“: {n}", t.release.title),
+                    (None, None) => format!("{} „{}“…", tr("Zjišťuje se obsah torrentu", "Reading the torrent"), t.release.title),
                 };
                 let icon: View = if t.error.is_some() {
                     glyph_text("\u{EA39}", 14.0, Color::rgb(0xC4, 0x2B, 0x1C).into()).vertical_alignment(VerticalAlignment::Center).into()
+                } else if t.notice.is_some() {
+                    glyph_text("\u{E946}", 14.0, Color::rgb(0x00, 0x67, 0xC0).into()).vertical_alignment(VerticalAlignment::Center).into()
                 } else {
                     ProgressRing::new().is_active(true).width(16.0).height(16.0).vertical_alignment(VerticalAlignment::Center).into()
                 };

@@ -357,10 +357,35 @@ fn session() -> Result<&'static SessionManager> {
     s.as_ref().map_err(|e| anyhow::anyhow!("{e}"))
 }
 
+/// The one session the window reads torrents' files through (several at once: one port, one
+/// DHT); any free port (the downloading process holds the usual one).
+fn look_session() -> Result<&'static SessionManager> {
+    static SESSION: std::sync::OnceLock<std::result::Result<SessionManager, String>> = std::sync::OnceLock::new();
+    let s = SESSION.get_or_init(|| {
+        let start = || -> Result<SessionManager> {
+            let mut pack = SettingsPack::new();
+            pack.set_bool(settings::bools::ENABLE_DHT, true)?;
+            pack.set_str(settings::strings::LISTEN_INTERFACES, "0.0.0.0:0,[::]:0")?;
+            // (only metadata: every one of them active at once)
+            pack.set_int(settings::ints::ACTIVE_DOWNLOADS, 50)?;
+            pack.set_int(settings::ints::ACTIVE_LIMIT, 50)?;
+            Ok(SessionManager::start(&pack)?)
+        };
+        start().map_err(|e| format!("{e:#}"))
+    });
+    s.as_ref().map_err(|e| anyhow::anyhow!("{e}"))
+}
+
 /// The files of a torrent (its path in it, size), from its metadata alone (a magnet link's from
 /// others, DHT): what it brings, before anything of it is downloaded. Err: not there within
 /// `wait` (or `stop` said so).
 pub fn files_of(source: &Source, wait: Duration, stop: &dyn Fn() -> bool) -> Result<Vec<(String, i64)>> {
+    files_and_hash_of(source, wait, stop).map(|(files, _)| files)
+}
+
+/// As `files_of`, with the torrent's own hash (hex; a .torrent's read from it, a magnet link's
+/// from the link): the same torrent from two sources is one.
+pub fn files_and_hash_of(source: &Source, wait: Duration, stop: &dyn Fn() -> bool) -> Result<(Vec<(String, i64)>, Option<String>)> {
     let dir = work_dir().context("no folder for downloads")?.join("look");
     std::fs::create_dir_all(&dir)?;
     // (a .torrent fetched for this only: removed after)
@@ -375,11 +400,12 @@ pub fn files_of(source: &Source, wait: Duration, stop: &dyn Fn() -> bool) -> Res
         }
         s => s.clone(),
     };
-    let mut pack = SettingsPack::new();
-    pack.set_bool(settings::bools::ENABLE_DHT, true)?;
-    // (any free port: the downloading process may hold the usual one)
-    pack.set_str(settings::strings::LISTEN_INTERFACES, "0.0.0.0:0")?;
-    let manager = SessionManager::start(&pack)?;
+    let hash = match &source {
+        Source::Magnet(m) => m.split(['?', '&']).find_map(|p| p.strip_prefix("xt=urn:btih:")).map(str::to_lowercase),
+        Source::File(f) => std::fs::read(f).ok().and_then(|b| torrent_hash(&b)),
+        _ => None,
+    };
+    let manager = look_session()?;
     let mut params = match &source {
         Source::Magnet(m) => AddTorrentParams::from_magnet(m)?,
         Source::File(file) => AddTorrentParams::from_file(file)?,
@@ -402,8 +428,9 @@ pub fn files_of(source: &Source, wait: Duration, stop: &dyn Fn() -> bool) -> Res
         let _ = std::fs::remove_file(f);
     }
     let info = found.context("the torrent's list of files did not come in time")?;
-    Ok(info.files().into_iter().map(|f| (f.path, f.size)).collect())
+    Ok((info.files().into_iter().map(|f| (f.path, f.size)).collect(), hash))
 }
+
 
 /// The subtitles a torrent's files bring in `languages`: each language once, and whether they
 /// are pictures only (VobSub, PGS) there.
