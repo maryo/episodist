@@ -986,10 +986,64 @@ impl PartialEq for Input {
 
 pub fn run(paths: Vec<PathBuf>, config_path: PathBuf) -> anyhow::Result<()> {
     hide_console();
+    watch_window_gone();
     set_language(&Config::load(&config_path).map(|c| c.language).unwrap_or_default());
     let policy = WindowPolicy::new().client_size(780.0, 480.0).minimum_client_size(560.0, 380.0);
     App::run_component_with_policy::<RenameWindow>(Input { paths, config_path }, policy)
         .map_err(|e| anyhow::anyhow!("cannot open the window: {e}"))
+}
+
+/// Seen a few times: the window closed, yet the window's loop did not end, and the process stayed
+/// without a window (holding the program's file). Once the process has had a window with a title
+/// bar and has none for 5 seconds, it is ended (and that said in the log).
+fn watch_window_gone() {
+    std::thread::spawn(|| {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn EnumWindows(f: unsafe extern "system" fn(isize, isize) -> i32, data: isize) -> i32;
+            fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+            fn IsWindowVisible(hwnd: isize) -> i32;
+            fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcessId() -> u32;
+            fn GetCurrentProcess() -> isize;
+            fn TerminateProcess(process: isize, code: u32) -> i32;
+        }
+        unsafe extern "system" fn count(hwnd: isize, data: isize) -> i32 {
+            const GWL_STYLE: i32 = -16;
+            const WS_CAPTION: i32 = 0x00C0_0000;
+            let mut pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(hwnd, &mut pid);
+                if pid == GetCurrentProcessId() && IsWindowVisible(hwnd) != 0 && GetWindowLongW(hwnd, GWL_STYLE) & WS_CAPTION == WS_CAPTION {
+                    *(data as *mut u32) += 1;
+                }
+            }
+            1
+        }
+        let windows = || {
+            let mut n = 0u32;
+            unsafe { EnumWindows(count, &mut n as *mut u32 as isize) };
+            n
+        };
+        let mut had = false;
+        let mut gone = 0;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            if windows() > 0 {
+                had = true;
+                gone = 0;
+            } else if had {
+                gone += 1;
+                if gone >= 5 {
+                    crate::log("window: gone 5 s ago, its loop did not end: the process ended now");
+                    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+                }
+            }
+        }
+    });
 }
 
 /// Started from Explorer or by a double click, the console window would stay open behind ours.
