@@ -42,6 +42,9 @@ pub struct Show {
     /// Its ids elsewhere (IMDb: subtitles sites look shows up by it)
     #[serde(default)]
     pub externals: Externals,
+    /// How long its episodes run on average (minutes; when its episodes do not say)
+    #[serde(default, rename = "averageRuntime")]
+    pub average_runtime: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -111,6 +114,9 @@ pub struct Episode {
     pub number: Option<u32>,
     pub name: String,
     pub airdate: Option<String>,
+    /// Minutes (None: not known)
+    #[serde(default)]
+    pub runtime: Option<u32>,
 }
 
 pub struct Client {

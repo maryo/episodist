@@ -1039,11 +1039,11 @@ mod tests {
     }
 
     fn ep(season: u32, number: u32, name: &str) -> Episode {
-        Episode { season, number: Some(number), name: name.into(), airdate: Some("2020-01-01".into()) }
+        Episode { season, number: Some(number), name: name.into(), airdate: Some("2020-01-01".into()), runtime: None }
     }
 
     fn with_ctx(episodes: &[Episode], f: impl FnOnce(&FileCtx)) {
-        let show = Show { id: 1, name: "Show".into(), premiered: None, network: None, web_channel: None, summary: None, image: None, genres: vec![], language: None, externals: Default::default() };
+        let show = Show { id: 1, name: "Show".into(), premiered: None, network: None, web_channel: None, summary: None, image: None, genres: vec![], language: None, externals: Default::default(), average_runtime: None };
         let hint = ShowHint::default();
         let by_number: HashMap<(u32, u32), &Episode> =
             episodes.iter().map(|e| ((e.season, e.number.unwrap()), e)).collect();

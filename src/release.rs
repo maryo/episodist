@@ -330,6 +330,10 @@ pub struct Prefs {
     /// group is looked for in them (an episode called like a group is no group). Not kept.
     #[serde(skip)]
     pub titles: Vec<String>,
+    /// How long the season's episodes are (minutes; TVmaze): with a release's size, its bit rate
+    /// (how good its picture is). Not kept.
+    #[serde(skip)]
+    pub runtime: Option<u32>,
 }
 
 impl Default for Prefs {
@@ -348,6 +352,7 @@ impl Default for Prefs {
             min_seeders: 3,
             sure_seeders: 10,
             titles: Vec::new(),
+            runtime: None,
         }
     }
 }
@@ -368,6 +373,42 @@ fn least_mb(quality: &str) -> i64 {
 pub struct Candidate {
     pub release: Release,
     pub info: Info,
+    /// Its size an episode (bytes; 0: not known)
+    pub per_episode: i64,
+}
+
+impl Candidate {
+    /// How good its picture is likely to be, by its bit rate (its size an episode over the
+    /// episode's length), counted as H.264 (H.265 needs about 1.6 times fewer bits for the same,
+    /// AV1 about 2 times), for its resolution: 2 very good, 1 good (or not known), 0 poor.
+    pub fn band(&self, runtime: Option<u32>) -> i64 {
+        if self.per_episode <= 0 {
+            return 1;
+        }
+        let seconds = f64::from(runtime.filter(|m| *m > 0).unwrap_or(45)) * 60.0;
+        let mbps = self.per_episode as f64 * 8.0 / seconds / 1e6;
+        let as_h264 = mbps
+            * match self.info.codec {
+                Some("H.265") => 1.6,
+                Some("AV1") => 2.0,
+                _ => 1.0,
+            };
+        // (Mb/s as H.264 under which it is poor, over which very good)
+        let (poor, very_good) = match self.info.quality {
+            Some("2160p") => (8.0, 20.0),
+            Some("1440p") => (4.0, 10.0),
+            Some("720p") => (1.0, 2.5),
+            Some("576p") | Some("480p") => (0.6, 1.5),
+            _ => (2.0, 5.0),
+        };
+        if as_h264 < poor {
+            0
+        } else if as_h264 > very_good {
+            2
+        } else {
+            1
+        }
+    }
 }
 
 /// The releases that are this show's season (one of `wanted`, or the whole season), in an
@@ -406,7 +447,7 @@ pub fn candidates(found: &[Release], show: &str, original: Option<&str>, season:
                 && r.seeders.is_none_or(|s| s > 0)
                 && real_size
                 && prefs.qualities.iter().any(|q| q == quality))
-            .then_some(Candidate { release: r.clone(), info })
+            .then_some(Candidate { per_episode: if r.size > 0 { r.size / count } else { 0 }, release: r.clone(), info })
         })
         .collect()
 }
@@ -455,9 +496,10 @@ pub fn why_not(r: &Release, show: &str, original: Option<&str>, season: u32, wan
 }
 
 /// How good a candidate is within its quality (higher is better): one that comes (enough
-/// seeders) first; then the group wanted, preferred groups, source, codec (with its bit depth,
-/// as listed), original sound, seeders.
-type Score = (bool, bool, i64, i64, i64, bool, i64);
+/// seeders) first; then the group wanted (the library's), how good its picture is by its bit
+/// rate (see `Candidate::band`), codec (with its bit depth, as listed), source, preferred
+/// groups, original sound, seeders.
+type Score = (bool, bool, i64, i64, i64, i64, bool, i64);
 
 /// Where a release's source is in `sources` (higher is better); an entry may name several sharing
 /// one place ("WEB-DL / BluRay": the codec then decides between them).
@@ -477,9 +519,10 @@ fn score(c: &Candidate, prefs: &Prefs, group: Option<&str>) -> Score {
         // (seeders unknown: taken as coming)
         c.release.seeders.is_none() || seeders >= prefs.min_seeders,
         group.is_some_and(|want| g.is_some_and(|g| g.eq_ignore_ascii_case(want))),
-        rank(&prefs.groups, g),
-        source_rank(&prefs.sources, c.info.source),
+        c.band(prefs.runtime),
         codec_rank(&prefs.codecs, &c.info),
+        source_rank(&prefs.sources, c.info.source),
+        rank(&prefs.groups, g),
         !c.info.dubbed,
         seeders,
     )
@@ -747,8 +790,9 @@ mod tests {
     fn codec_after_availability() {
         // (an older TV: H.264 first)
         let prefs = Prefs { codecs: vec!["H.264".into(), "H.265".into(), "AV1".into()], ..Prefs::default() };
-        // H.264 that comes beats H.265 with many more seeders
-        let found = vec![rel("Show.S01E02.1080p.WEB-DL.H264-A", 1500, 4), rel("Show.S01E02.1080p.WEB-DL.H265-B", 1500, 200)];
+        // H.264 that comes beats H.265 with many more seeders (both as good a picture: the H.265
+        // smaller, as it needs fewer bits)
+        let found = vec![rel("Show.S01E02.1080p.WEB-DL.H264-A", 1500, 4), rel("Show.S01E02.1080p.WEB-DL.H265-B", 900, 200)];
         let pick = |found: &[Release]| match choose(found, "Show", Some("English"), 1, &[2], &prefs, None) {
             Choice::Picked { episodes, .. } => episodes[0].1.info.group.clone().unwrap(),
             other => panic!("{other:?}"),
@@ -916,6 +960,19 @@ mod cut_names {
     }
 
     #[test]
+    fn picture_by_bit_rate() {
+        // a 43-minute episode: 3.5 GB H.264 very good; 764 MB H.265 good; 280 MB H.264 poor
+        let prefs = Prefs { runtime: Some(43), qualities: vec!["1080p".into()], codecs: vec!["H.264".into(), "H.265".into()], ..Prefs::default() };
+        let found = vec![
+            rel("Show.S01E02.1080p.WEB-DL.H264-SMALL", 280, 40),
+            rel("Show.S01E02.1080p.WEB-DL.H265-HEVC", 764, 40),
+            rel("Show.S01E02.1080p.BluRay.x264-DEPTH", 3500, 20),
+        ];
+        let order: Vec<String> = ranked(&found, "Show", Some("English"), 1, &[2], &prefs).into_iter().filter_map(|c| c.info.group).collect();
+        assert_eq!(order, vec!["DEPTH", "HEVC", "SMALL"]);
+    }
+
+    #[test]
     fn sources_sharing_a_place() {
         let prefs = Prefs { sources: vec!["WEB-DL / BluRay".into(), "WEB".into(), "WEBRip".into()], codecs: vec!["H.264".into(), "H.265".into()], qualities: vec!["1080p".into()], ..Prefs::default() };
         let found = vec![
@@ -924,6 +981,7 @@ mod cut_names {
             rel("Show.S01.1080p.BluRay.x264-DEPTH", 9000, 40),
         ];
         let order: Vec<String> = ranked(&found, "Show", Some("English"), 1, &[1, 2], &prefs).into_iter().filter_map(|c| c.info.group).collect();
-        assert_eq!(order, vec!["DEPTH", "AAA", "BBB"]);
+        // (as good a picture: the codec first, then the source)
+        assert_eq!(order, vec!["DEPTH", "BBB", "AAA"]);
     }
 }

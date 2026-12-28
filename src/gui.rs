@@ -481,6 +481,7 @@ fn hunt_prefs(prefs: &episodist::release::Prefs, hunt: &Hunt) -> episodist::rele
     let mut p = prefs.clone();
     if let Hunt::Done { missing, .. } = hunt {
         p.titles = missing.iter().map(|m| m.title.clone()).filter(|t| !t.trim().is_empty()).collect();
+        p.runtime = usual_runtime(missing);
     }
     p
 }
@@ -771,7 +772,8 @@ fn hunt_seasons(
             let missing: Vec<MissingEpisode> = episodes
                 .iter()
                 .filter(|e| e.season == season && e.airdate.as_deref().is_some_and(|d| d <= today.as_str()))
-                .filter_map(|e| Some(MissingEpisode { episode: e.number?, title: e.name.clone() }))
+                // (an episode without its length: the show's usual one)
+                .filter_map(|e| Some(MissingEpisode { episode: e.number?, title: e.name.clone(), runtime: e.runtime.or(show.average_runtime) }))
                 .filter(|m| !have.contains(&m.episode))
                 .collect();
             if missing.is_empty() {
@@ -818,6 +820,7 @@ fn hunt_seasons(
                     // (the season's episode titles: cut out of names before a known group is looked for)
                     let mut titled = prefs.clone();
                     titled.titles = missing.iter().map(|m| m.title.clone()).filter(|t| !t.trim().is_empty()).collect();
+                    titled.runtime = usual_runtime(&missing);
                     let prefs = &titled;
                     // in the log: what the sources gave, and why each is left out (any quality)
                     let loose = episodist::release::any_quality(prefs);
@@ -1140,6 +1143,15 @@ fn hide_console() {
 struct MissingEpisode {
     episode: u32,
     title: String,
+    /// Minutes (TVmaze; None: not known)
+    runtime: Option<u32>,
+}
+
+/// The episodes' usual length (minutes): what most of them run.
+fn usual_runtime(missing: &[MissingEpisode]) -> Option<u32> {
+    let mut r: Vec<u32> = missing.iter().filter_map(|m| m.runtime).filter(|m| *m > 0).collect();
+    r.sort_unstable();
+    r.get(r.len() / 2).copied()
 }
 
 use episodist::queue::Job;
