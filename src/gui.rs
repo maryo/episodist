@@ -121,6 +121,27 @@ fn pick_folders(title: &str, start: Option<&Path>, many: bool) -> Vec<PathBuf> {
     run().unwrap_or_default()
 }
 
+/// The system's dialog to pick a .torrent; None when cancelled.
+fn pick_torrent() -> Option<PathBuf> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
+    use windows::core::{HSTRING, PCWSTR};
+    let owner = own_window();
+    unsafe {
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let (name, spec) = (HSTRING::from("Torrent (*.torrent)"), HSTRING::from("*.torrent"));
+        let _ = dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(spec.as_ptr()) }]);
+        let _ = dialog.SetTitle(&HSTRING::from(tr("Soubor .torrent", "A .torrent file")));
+        dialog.Show(Some(owner)).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let path = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let out = PathBuf::from(path.to_string().unwrap_or_default());
+        CoTaskMemFree(Some(path.0 as *const _));
+        Some(out)
+    }
+}
+
 /// Folders of the library: (label, structure).
 const STRUCTURES: &[(&str, &str)] = &[
     ("Nocturne\\Season 1", "{show}\\Season {season}"),
@@ -168,48 +189,85 @@ pub struct GivenRead {
     episodes: Vec<episodist::tvmaze::Episode>,
 }
 
-/// Reads a given torrent's name and finds its show and episodes (TVmaze).
-fn read_given(engine: &Engine, given: Given) -> Result<GivenRead, String> {
-    let release = |title: String, magnet: Option<String>, file: Option<String>| episodist::prowlarr::Release {
-        title,
+/// The name a magnet link or a .torrent gives (its "dn", its info's name). Err: why not.
+fn given_name(link: &str, file: Option<&Path>) -> Result<String, String> {
+    match file {
+        Some(p) => {
+            let bytes = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            if !bytes.starts_with(b"d") {
+                return Err(format!("{} {}", file_name(p), tr("není soubor .torrent.", "is not a .torrent file.")));
+            }
+            Ok(episodist::download::torrent_name(&bytes).or_else(|| p.file_stem().map(|s| s.to_string_lossy().into_owned())).unwrap_or_default())
+        }
+        None if link.trim().starts_with("magnet:") => episodist::download::magnet_name(link.trim()).ok_or_else(|| tr("Magnet odkaz neuvádí název: vyberte seriál a řadu.", "The magnet link says no name: choose the show and season.").to_string()),
+        None if link.trim().is_empty() => Err(String::new()),
+        None => Err(tr("Tohle není magnet odkaz (začíná „magnet:“).", "This is not a magnet link (it starts with \"magnet:\").").to_string()),
+    }
+}
+
+/// The release to download for a given torrent (a .torrent kept in the work folder: the
+/// download removes it at its end, never the user's own).
+fn given_release(link: &str, file: Option<&Path>, name: &str) -> Result<episodist::prowlarr::Release, String> {
+    let (magnet, download) = match file {
+        Some(p) => {
+            let bytes = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            let kept = episodist::download::keep_torrent(&bytes).map_err(|e| format!("{e:#}"))?;
+            (None, Some(format!("file:{}", kept.display())))
+        }
+        None => (Some(link.trim().to_string()), None),
+    };
+    Ok(episodist::prowlarr::Release {
+        title: name.to_string(),
         size: 0,
         seeders: None,
         leechers: None,
         magnet_url: magnet,
-        download_url: file,
+        download_url: download,
         info_hash: None,
         indexer: String::new(),
         publish_date: None,
         protocol: "torrent".into(),
         info_url: None,
-    };
-    let release = match given {
-        Given::File(p) => {
-            let bytes = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-            let name = episodist::download::torrent_name(&bytes).or_else(|| p.file_stem().map(|s| s.to_string_lossy().into_owned())).unwrap_or_default();
-            let kept = episodist::download::keep_torrent(&bytes).map_err(|_| format!("{} {}", file_name(&p), tr("není soubor .torrent.", "is not a .torrent file.")))?;
-            release(name, None, Some(format!("file:{}", kept.display())))
-        }
-        Given::Magnet(m) => {
-            let name = episodist::download::magnet_name(&m).ok_or_else(|| tr("Magnet odkaz neuvádí název, podle kterého by se poznal seriál.", "The magnet link does not say a name to tell the show by.").to_string())?;
-            release(name, Some(m), None)
-        }
-    };
-    let info = episodist::release::read(&release.title);
-    let unknown = || format!("{} „{}“.", tr("Z názvu nelze poznat seriál a řadu:", "Cannot tell the show and season from"), release.title);
-    let (Some(name), Some(season)) = (info.show.clone().filter(|s| !s.trim().is_empty()), info.season) else { return Err(unknown()) };
-    let show = engine.client.search(&name).map_err(|e| format!("TVmaze: {e:#}"))?.into_iter().next().ok_or_else(|| format!("{} „{name}“.", tr("TVmaze nezná seriál", "TVmaze does not know the show")))?;
-    let episodes: Vec<episodist::tvmaze::Episode> = engine
+    })
+}
+
+/// The season's episodes of `show` a given torrent is for (`episodes` empty: the whole season).
+fn given_episodes(engine: &Engine, show: &Show, season: u32, episodes: &[u32]) -> Result<Vec<episodist::tvmaze::Episode>, String> {
+    let list: Vec<episodist::tvmaze::Episode> = engine
         .client
         .episodes(show.id)
         .map_err(|e| format!("TVmaze: {e:#}"))?
         .into_iter()
-        .filter(|e| e.season == season && e.number.is_some_and(|n| info.episodes.is_empty() || info.episodes.contains(&n)))
+        .filter(|e| e.season == season && e.number.is_some_and(|n| episodes.is_empty() || episodes.contains(&n)))
         .collect();
-    if episodes.is_empty() {
+    if list.is_empty() {
         return Err(format!("{} {} {season}.", show.name, tr("nemá díly řady", "has no episodes in season")));
     }
-    Ok(GivenRead { show, release, season, episodes })
+    Ok(list)
+}
+
+/// The "Přidat torrent" dialog: a magnet link or a .torrent; the show and season it is for
+/// (read from its name, changed by hand); its episodes downloaded into the library.
+#[derive(Default)]
+struct AddTorrent {
+    link: String,
+    file: Option<PathBuf>,
+    /// The name it gives; why there is none
+    name: Option<String>,
+    unnamed: String,
+    /// Its episodes as its name says (empty: the whole season)
+    episodes: Vec<u32>,
+    season: String,
+    /// The show: typed, found, picked
+    query: String,
+    found: Vec<Show>,
+    show: Option<Show>,
+    focus: bool,
+    typed: u64,
+    looking: bool,
+    /// Its episodes being looked up (Download pressed)
+    busy: bool,
+    error: Option<String>,
 }
 
 /// The clipboard's text (None: none, or it cannot be read now).
@@ -1869,8 +1927,22 @@ enum Msg {
     AgentState(Slot<Option<Vec<episodist::queue::JobState>>>),
     /// Sending to the downloading process failed (why)
     AgentFailed(String),
-    /// A .torrent dropped, a magnet link dropped or pasted: downloaded into the library
+    /// A .torrent dropped, a magnet link dropped or pasted: the "Přidat torrent" dialog with it
     TorrentGiven(Given),
+    /// The "Přidat torrent" dialog: open (the clipboard's magnet link in it), its link typed,
+    /// a .torrent picked, the show typed (searched after a pause), found, picked; the season;
+    /// Download; closed
+    AddTorrentOpen,
+    AddTorrentLink(String),
+    AddTorrentBrowse,
+    AddTorrentQuery(String),
+    AddTorrentPause(u64),
+    AddTorrentFound(u64, Slot<Vec<Show>>),
+    AddTorrentPick(String),
+    AddTorrentFocus(bool),
+    AddTorrentSeason(String),
+    AddTorrentGo,
+    AddTorrentClose,
     /// What it is for (the show, its season's episodes), read from its name
     TorrentRead(Arc<Mutex<Option<Result<GivenRead, String>>>>),
     /// A show's downloads opened in the window (its id); its show and folders, found
@@ -1947,6 +2019,8 @@ struct RenameWindow {
     prowlarr_here: bool,
     /// What Prowlarr is like (Settings): found or not, how many sources it has
     prowlarr_state: Option<String>,
+    /// The "Přidat torrent" dialog (when open)
+    add_torrent: Option<AddTorrent>,
     /// The "Download a show" dialog (when open)
     new_show: Option<NewShow>,
     /// Settings' boxes of groups preferred and left out, as typed
@@ -4700,6 +4774,144 @@ impl RenameWindow {
         }
     }
 
+    /// The "Přidat torrent" dialog's link or .torrent read: its name; the show, season and
+    /// episodes it says (the show searched in TVmaze).
+    fn add_torrent_read(&mut self, context: &ComponentContext<Self>) {
+        let Some(a) = &mut self.add_torrent else { return };
+        (a.name, a.unnamed) = match given_name(&a.link, a.file.as_deref()) {
+            Ok(n) => (Some(n), String::new()),
+            Err(e) => (None, e),
+        };
+        a.error = None;
+        let Some(name) = &a.name else { return };
+        let info = episodist::release::read(name);
+        a.episodes = info.episodes.clone();
+        if let Some(season) = info.season {
+            a.season = season.to_string();
+        }
+        if let Some(show) = info.show.filter(|s| !s.trim().is_empty()) {
+            a.show = None;
+            self.update(Msg::AddTorrentQuery(show), context);
+        }
+    }
+
+    /// The "Přidat torrent" dialog.
+    fn add_torrent_view(&self, context: &ViewContext<Self>) -> ContentDialog {
+        let empty = AddTorrent::default();
+        let a = self.add_torrent.as_ref().unwrap_or(&empty);
+        let label = |t: &str| -> View { TextBlock::new().text(t).font_weight(FontWeight::SEMI_BOLD).into() };
+        let mut parts: Vec<View> = Vec::new();
+        // the link, or a .torrent
+        parts.push(label(tr("Magnet odkaz nebo soubor .torrent", "A magnet link or a .torrent file")));
+        parts.push(
+            Grid::new()
+                .columns([GridLength::STAR, GridLength::Auto])
+                .column_spacing(8.0)
+                .children((
+                    TextBox::new()
+                        .placeholder_text("magnet:?xt=urn:btih:…")
+                        .text(match &a.file {
+                            Some(p) => p.display().to_string(),
+                            None => a.link.clone(),
+                        })
+                        .on_text_changed(context.callback(|t: std::rc::Rc<str>| Msg::AddTorrentLink(t.to_string()))),
+                    Button::new().grid_column(1).content(tr("Vybrat soubor…", "Choose a file…")).on_click(context.callback(|()| Msg::AddTorrentBrowse)),
+                ))
+                .into(),
+        );
+        // its name, or why there is none
+        match &a.name {
+            Some(n) => parts.push(TextBlock::new().text(n.clone()).opacity(0.7).text_wrapping(TextWrapping::Wrap).into()),
+            None if !a.unnamed.is_empty() => parts.push(TextBlock::new().text(a.unnamed.clone()).foreground(Color::rgb(0xB8, 0x7A, 0x00)).text_wrapping(TextWrapping::Wrap).into()),
+            None => {}
+        }
+        // the show (searched in TVmaze) and the season
+        let suggestions: Vec<String> = if a.focus { a.found.iter().map(|s| s.label()).collect() } else { Vec::new() };
+        parts.push(
+            Grid::new()
+                .columns([GridLength::STAR, GridLength::Pixel(110.0)])
+                .column_spacing(12.0)
+                .rows([GridLength::Auto, GridLength::Auto])
+                .row_spacing(4.0)
+                .children((
+                    label(tr("Seriál", "Show")),
+                    Border::new().grid_column(1).content(label(tr("Řada", "Season"))),
+                    Border::new()
+                        .grid_row(1)
+                        .on_got_focus(context.callback(|f: FocusEventInfo| if f.state == ElementFocusState::Programmatic { Msg::Nothing } else { Msg::AddTorrentFocus(true) }))
+                        .on_lost_focus(context.callback(|_| Msg::AddTorrentFocus(false)))
+                        .content(Grid::new().columns([GridLength::STAR, GridLength::Pixel(36.0)]).children((
+                            AutoSuggestBox::new()
+                                .placeholder_text(tr("Název seriálu", "The show's name"))
+                                .text(a.query.clone())
+                                .items_source(suggestions)
+                                .on_text_changed(context.callback(|t: std::rc::Rc<str>| Msg::AddTorrentQuery(t.to_string())))
+                                .on_suggestion_chosen(context.callback(|t: std::rc::Rc<str>| Msg::AddTorrentPick(t.to_string()))),
+                            ProgressRing::new()
+                                .is_active(a.looking)
+                                .opacity(if a.looking { 1.0 } else { 0.0 })
+                                .width(18.0)
+                                .height(18.0)
+                                .horizontal_alignment(HorizontalAlignment::Right)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .grid_column(1),
+                        ))),
+                    TextBox::new()
+                        .grid_row(1)
+                        .grid_column(1)
+                        .text(a.season.clone())
+                        .on_text_changed(context.callback(|t: std::rc::Rc<str>| Msg::AddTorrentSeason(t.to_string()))),
+                ))
+                .into(),
+        );
+        // what will be downloaded
+        let season = a.season.trim().parse::<u32>().ok();
+        let what = match (&a.show, season) {
+            (Some(show), Some(season)) => {
+                let eps = match a.episodes.as_slice() {
+                    [] => tr("celá řada", "the whole season").to_string(),
+                    [e] => format!("{} {e}", tr("díl", "episode")),
+                    [f, .., l] => format!("{} {f}–{l}", tr("díly", "episodes")),
+                };
+                format!("{} · {} {season} · {eps}", show.label(), tr("řada", "season"))
+            }
+            (None, _) if !a.looking && a.name.is_some() && !a.query.trim().is_empty() => tr("Seriál nenalezen: zkuste jiný název.", "Show not found: try another name.").to_string(),
+            _ => String::new(),
+        };
+        if !what.is_empty() {
+            parts.push(TextBlock::new().text(what).text_wrapping(TextWrapping::Wrap).into());
+        }
+        if self.config.library.root.is_none() {
+            parts.push(
+                TextBlock::new()
+                    .text(tr("Nejdřív nastavte knihovnu (Nastavení → Knihovna), díly se stahují do ní.", "Set the library first (Settings → Library): episodes are downloaded into it."))
+                    .text_wrapping(TextWrapping::Wrap)
+                    .foreground(Color::rgb(0xB8, 0x7A, 0x00))
+                    .into(),
+            );
+        }
+        if let Some(e) = &a.error {
+            parts.push(TextBlock::new().text(e.clone()).foreground(Color::rgb(0xC4, 0x2B, 0x1C)).text_wrapping(TextWrapping::Wrap).into());
+        }
+        let ready = (a.name.is_some() || a.link.trim().starts_with("magnet:") || a.file.is_some()) && a.show.is_some() && season.is_some() && self.config.library.root.is_some() && !a.busy;
+        let buttons = StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(8.0)
+            .horizontal_alignment(HorizontalAlignment::Right)
+            .margin(Thickness::new(0.0, 8.0, 0.0, 0.0))
+            .children(vec![
+                Button::new().min_width(SETTINGS_BUTTON).style(ButtonStyle::Accent).content(tr("Stáhnout", "Download")).is_enabled(ready).on_click(context.callback(|()| Msg::AddTorrentGo)).into(),
+                Button::new().min_width(SETTINGS_BUTTON).content(tr("Zavřít", "Close")).on_click(context.callback(|()| Msg::AddTorrentClose)).into(),
+            ] as Vec<View>);
+        parts.push(buttons.into());
+        ContentDialog::new()
+            .is_open(true)
+            .title(tr("Přidat torrent", "Add a torrent"))
+            .max_width(1000.0)
+            .content(StackPanel::new().width((self.width - 200.0).clamp(460.0, 620.0)).spacing(8.0).children(parts))
+            .on_closed(context.callback(|_: ContentDialogResult| Msg::AddTorrentClose))
+    }
+
     /// A given torrent sent to the downloading process: its episodes not in the library yet,
     /// into their season's folder, named by the format (subtitles as for found ones).
     fn download_given(&mut self, g: GivenRead, context: &ComponentContext<Self>) {
@@ -5165,6 +5377,7 @@ impl Component for RenameWindow {
             others_on: HashSet::new(),
             groups_text: (None, None),
             new_show: None,
+            add_torrent: None,
             autostart: false,
             prowlarr_here: episodist::prowlarr::find(None, None).is_some(),
             prowlarr_state: None,
@@ -5933,20 +6146,132 @@ impl Component for RenameWindow {
             }
             Msg::AgentFailed(why) => self.error = Some(note_text(&why)),
             Msg::TorrentGiven(given) => {
-                if self.config.library.root.is_none() {
-                    self.error = Some(tr("Pro stažení torrentu nastavte složku knihovny (Nastavení → Knihovna).", "To download a torrent, set the library folder (Settings → Library).").to_string());
+                let (link, file) = match given {
+                    Given::File(p) => (String::new(), Some(p)),
+                    Given::Magnet(m) => (m, None),
+                };
+                self.add_torrent = Some(AddTorrent { link, file, ..Default::default() });
+                self.add_torrent_read(context);
+            }
+            Msg::AddTorrentOpen => {
+                let link = clipboard_text().map(|t| t.trim().to_string()).filter(|t| t.starts_with("magnet:")).unwrap_or_default();
+                self.add_torrent = Some(AddTorrent { link, ..Default::default() });
+                self.add_torrent_read(context);
+            }
+            Msg::AddTorrentLink(t) => {
+                let Some(a) = &mut self.add_torrent else { return };
+                if a.link == t {
+                    return;
+                }
+                a.link = t;
+                a.file = None;
+                self.add_torrent_read(context);
+            }
+            Msg::AddTorrentBrowse => {
+                if let Some(p) = pick_torrent()
+                    && let Some(a) = &mut self.add_torrent
+                {
+                    a.link.clear();
+                    a.file = Some(p);
+                    self.add_torrent_read(context);
+                }
+            }
+            Msg::AddTorrentQuery(t) => {
+                let Some(a) = &mut self.add_torrent else { return };
+                if a.query == t {
+                    return;
+                }
+                a.query = t;
+                a.typed += 1;
+                let typed = a.typed;
+                let report = context.completion();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    let _ = report.complete(Msg::AddTorrentPause(typed));
+                });
+            }
+            Msg::AddTorrentPause(typed) => {
+                let Some(a) = &mut self.add_torrent else { return };
+                if a.typed != typed || a.query.trim().chars().count() < 2 {
                     return;
                 }
                 let Some(engine) = self.any_engine() else { return };
+                let Some(a) = &mut self.add_torrent else { return };
+                a.looking = true;
+                let query = a.query.trim().to_string();
                 let report = context.completion();
                 std::thread::spawn(move || {
-                    let read = read_given(&engine, given);
+                    let found = engine.client.search(&query).unwrap_or_default();
+                    let _ = report.complete(Msg::AddTorrentFound(typed, Arc::new(Mutex::new(Some(found)))));
+                });
+            }
+            Msg::AddTorrentFound(typed, slot) => {
+                if let (Some(a), Some(found)) = (&mut self.add_torrent, take(&slot))
+                    && a.typed == typed
+                {
+                    a.looking = false;
+                    // the one named so exactly, else the first, taken until another is picked
+                    let exact = found.iter().find(|s| norm(&s.name) == norm(&a.query)).or(found.first()).cloned();
+                    if a.show.as_ref().is_none_or(|s| norm(&s.name) != norm(&a.query) && norm(&s.label()) != norm(&a.query)) {
+                        a.show = exact;
+                    }
+                    a.found = found;
+                }
+            }
+            Msg::AddTorrentPick(label) => {
+                if let Some(a) = &mut self.add_torrent
+                    && let Some(show) = a.found.iter().find(|s| s.label() == label).cloned()
+                {
+                    a.query = show.label();
+                    a.show = Some(show);
+                    a.focus = false;
+                }
+            }
+            Msg::AddTorrentFocus(on) => {
+                if let Some(a) = &mut self.add_torrent {
+                    a.focus = on;
+                }
+            }
+            Msg::AddTorrentSeason(t) => {
+                if let Some(a) = &mut self.add_torrent {
+                    a.season = t;
+                }
+            }
+            Msg::AddTorrentGo => {
+                let Some(engine) = self.any_engine() else { return };
+                let Some(a) = &mut self.add_torrent else { return };
+                let (Some(show), Ok(season)) = (a.show.clone(), a.season.trim().parse::<u32>()) else { return };
+        // (a link saying no name: named by the show and season chosen)
+        let name = a.name.clone().unwrap_or_else(|| format!("{} S{season:02}", show.name));
+                let release = match given_release(&a.link, a.file.as_deref(), &name) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        a.error = Some(e);
+                        return;
+                    }
+                };
+                a.busy = true;
+                a.error = None;
+                let episodes = a.episodes.clone();
+                let report = context.completion();
+                std::thread::spawn(move || {
+                    let read = given_episodes(&engine, &show, season, &episodes).map(|episodes| GivenRead { show, release, season, episodes });
                     let _ = report.complete(Msg::TorrentRead(Arc::new(Mutex::new(Some(read)))));
                 });
             }
+            Msg::AddTorrentClose => self.add_torrent = None,
             Msg::TorrentRead(read) => match read.lock().unwrap().take() {
-                Some(Ok(g)) => self.download_given(g, context),
-                Some(Err(e)) => self.error = Some(e),
+                Some(Ok(g)) => {
+                    self.add_torrent = None;
+                    self.download_given(g, context);
+                }
+                Some(Err(e)) => match &mut self.add_torrent {
+                    Some(a) => {
+                        a.busy = false;
+                        a.error = Some(e);
+                    }
+                    None => self.error = Some(e),
+                },
                 None => {}
             },
             Msg::DownloadsOpen(show) => {
@@ -6590,14 +6915,19 @@ impl Component for RenameWindow {
             // Empty the window, to start again with other folders.
             header_parts.push(tool(5, "\u{E894}", tr("Vyprázdnit", "Empty"), None, !self.loading && !self.moving, || Msg::Clear));
         }
-        // Download a show (when that is on): an icon by Settings'
-        if self.torrents_on() {
+        // Downloads: a show (when Prowlarr is on), a torrent; an icon by Settings'
+        {
+            let mut items = Vec::new();
+            if self.torrents_on() {
+                items.push(MenuItem::item("show", tr("Stáhnout seriál…", "Download a show…")));
+            }
+            items.push(MenuItem::item("torrent", tr("Přidat torrent…", "Add a torrent…")));
             header_parts.push(
                 Button::new()
                     .content(StackPanel::new().orientation(Orientation::Horizontal).children((FontIcon::new().glyph("\u{E896}").font_size(14.0), TextBlock::new().text(""))))
-                    .on_click(context.callback(|()| Msg::NewShowOpen))
                     .is_enabled(!self.moving)
-                    .tip(tr("Stáhnout seriál…", "Download a show…")),
+                    .tip(tr("Stáhnout seriál nebo přidat torrent (lze i přetáhnout, magnet odkaz vložit Ctrl+V)", "Download a show or add a torrent (it can be dropped too, a magnet link pasted with Ctrl+V)"))
+                    .menu(Menu::new(items, context.callback(|k: Key| if k == Key::from("show") { Msg::NewShowOpen } else { Msg::AddTorrentOpen }))),
             );
         }
         // Settings: only an icon (not used often)
@@ -8541,7 +8871,7 @@ impl Component for RenameWindow {
                 let own_format = self.custom.is_some();
                 let changing = self.changing.is_some();
                 // (Ctrl+V of a magnet link: no dialog open, nothing typed into)
-                let dialog = self.settings || self.new_show.is_some() || own_format || changing;
+                let dialog = self.settings || self.new_show.is_some() || self.add_torrent.is_some() || own_format || changing;
                 RoutedCallback::new(move |k: KeyEventInfo| {
                     // the modifiers of the event are not always filled in: ask Windows
                     let control = k.modifiers.contains(InputModifiers::CONTROL)
@@ -8563,6 +8893,8 @@ impl Component for RenameWindow {
             root.content_dialog(self.settings_view(context))
         } else if self.new_show.is_some() {
             root.content_dialog(self.new_show_view(context))
+        } else if self.add_torrent.is_some() {
+            root.content_dialog(self.add_torrent_view(context))
         } else {
             root.into()
         };
