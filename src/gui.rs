@@ -435,6 +435,7 @@ fn season_groups(ranked: &[episodist::release::Candidate], episodes: &[u32]) -> 
 #[derive(Clone, Debug, PartialEq)]
 struct SeasonOption {
     group: String,
+    /// What it is besides its group: quality, source, codec ("1080p|WEB-DL|H.264")
     quality: String,
     /// "1080p WEB-DL H.264"
     desc: String,
@@ -452,21 +453,28 @@ fn season_options(hunt: &Hunt, season: u32, prefs: &episodist::release::Prefs) -
         // (a release without a group in its name: its own option, "" for the group)
         let Some(q) = c.info.quality else { continue };
         let g = c.info.group.clone().unwrap_or_default();
-        if out.iter().any(|o| o.group.eq_ignore_ascii_case(&g) && o.quality == q) {
+        // (one group's releases of another source or codec: another option)
+        let kind = kind_of(c);
+        if out.iter().any(|o| o.group.eq_ignore_ascii_case(&g) && o.quality == kind) {
             continue;
         }
-        let count = numbers.iter().filter(|&&e| option_has(c, e) || ranked.iter().any(|d| same_option(d, &g, q) && option_has(d, e))).count();
+        let count = numbers.iter().filter(|&&e| option_has(c, e) || ranked.iter().any(|d| same_option(d, &g, &kind) && option_has(d, e))).count();
         let shown_quality = if q == "?" { Some(tr("kvalita neuvedená", "quality not said")) } else { Some(q) };
         let desc = [shown_quality, c.info.source, c.info.codec].into_iter().flatten().collect::<Vec<_>>().join(" ");
-        out.push(SeasonOption { group: g, quality: q.to_string(), desc, count });
+        out.push(SeasonOption { group: g, quality: kind, desc, count });
     }
     // more episodes first, then as ranked (an allowed quality, the preferences)
     out.sort_by_key(|o| std::cmp::Reverse(o.count));
     (out, ranked)
 }
 
-fn same_option(c: &episodist::release::Candidate, group: &str, quality: &str) -> bool {
-    c.info.quality == Some(quality) && c.info.group.as_deref().unwrap_or("").eq_ignore_ascii_case(group)
+fn same_option(c: &episodist::release::Candidate, group: &str, kind: &str) -> bool {
+    kind_of(c) == kind && c.info.group.as_deref().unwrap_or("").eq_ignore_ascii_case(group)
+}
+
+/// A candidate's quality, source and codec ("1080p|WEB-DL|H.264"): with its group, an option.
+fn kind_of(c: &episodist::release::Candidate) -> String {
+    format!("{}|{}|{}", c.info.quality.unwrap_or(""), c.info.source.unwrap_or(""), c.info.codec.unwrap_or(""))
 }
 
 fn option_has(c: &episodist::release::Candidate, episode: u32) -> bool {
