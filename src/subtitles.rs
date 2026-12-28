@@ -440,14 +440,32 @@ pub fn give_code(path: &Path, for_language: &str) -> Option<PathBuf> {
     Some(to)
 }
 
+static PICTURES_BESIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Subtitles in pictures (VobSub, PGS) as any subtitles, beside the episode (the setting
+/// `pictures_beside`); else into "Subs", for the timing only.
+pub fn set_pictures_beside(on: bool) {
+    PICTURES_BESIDE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn pictures_beside() -> bool {
+    PICTURES_BESIDE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Subtitles in pictures to be kept apart ("Subs"; not counted as subtitles to watch).
+pub fn picture_apart(path: &Path) -> bool {
+    !pictures_beside() && crate::plan::is_picture_subtitle(path)
+}
+
 pub fn has_subtitles(video: &Path, language: &str) -> bool {
     let Some(stem) = video.file_stem().map(|s| s.to_string_lossy().into_owned()) else { return false };
     let Some(dir) = video.parent() else { return false };
     std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
         let name = e.file_name().to_string_lossy().into_owned();
         crate::plan::media_kind(&e.path()) == Some(crate::plan::MediaKind::Subtitle)
-            // pictures (VobSub, PGS) do not count: many players and TVs cannot show them
-            && !crate::plan::is_picture_subtitle(&e.path())
+            // pictures (VobSub, PGS) do not count: many players and TVs cannot show them (unless
+            // set to be kept beside, as any)
+            && !picture_apart(&e.path())
             && name.starts_with(&format!("{stem}."))
             // in no language that can be told: taken for any
             && subtitle_language(&e.path()).is_none_or(|l| l == language)

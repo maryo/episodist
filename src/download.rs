@@ -167,7 +167,9 @@ const SUBTITLES: &[&str] = &["srt", "ass", "ssa", "sub", "vtt", "idx", "sup"];
 /// saying another episode, are it.
 /// `drop_code`: the most wanted language an episode's text subtitles have goes without its code
 /// ("01 - Title.srt"), as Episodist names subtitles elsewhere; in pictures always with it.
-fn pick_files(files: &[(String, i64)], show: &str, wanted: &[Wanted], languages: &[String], alone: Option<(u32, u32)>, drop_code: bool) -> Vec<(i32, PathBuf)> {
+/// `pictures_beside`: subtitles in pictures beside the episode as any (else into "Subs" beside it,
+/// with their code).
+fn pick_files(files: &[(String, i64)], show: &str, wanted: &[Wanted], languages: &[String], alone: Option<(u32, u32)>, drop_code: bool, pictures_beside: bool) -> Vec<(i32, PathBuf)> {
     let rules = crate::parse::default_rules();
     let mut out = Vec::new();
     for (i, (path, size)) in files.iter().enumerate() {
@@ -227,6 +229,17 @@ fn pick_files(files: &[(String, i64)], show: &str, wanted: &[Wanted], languages:
     let key = |p: &PathBuf| p.with_extension("");
     let text: Vec<PathBuf> = out.iter().filter(|(i, p)| !picture(*i) && !p.extension().is_some_and(|e| VIDEO.contains(&e.to_string_lossy().to_lowercase().as_str()))).map(|(_, p)| key(p)).collect();
     out.retain(|(i, p)| !picture(*i) || !text.contains(&key(p)));
+    // kept apart (the setting): into "Subs" beside the episode
+    if !pictures_beside {
+        for (i, p) in out.iter_mut() {
+            if picture(*i)
+                && let (Some(dir), Some(name)) = (p.parent(), p.file_name())
+            {
+                *p = dir.join("Subs").join(name);
+            }
+        }
+    }
+    let picture = |i: i32| picture(i) && !pictures_beside;
     if drop_code {
         for w in wanted {
             let base = w.stem.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -342,7 +355,8 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
     let drop_code = crate::config::Config::default_path()
         .and_then(|p| crate::config::Config::load(&p).ok())
         .is_some_and(|c| c.naming.subtitle_language == crate::naming::SubtitleLanguage::Remove);
-    let mut picked = pick_files(&files, show, wanted, languages, alone, drop_code);
+    let pictures_beside = crate::config::Config::default_path().and_then(|p| crate::config::Config::load(&p).ok()).is_some_and(|c| c.subtitles.pictures_beside);
+    let mut picked = pick_files(&files, show, wanted, languages, alone, drop_code, pictures_beside);
     // in the episodes' order (as wanted: lowest season and episode first)
     let order = |to: &PathBuf| wanted.iter().position(|w| to.with_extension("") == w.stem || to.file_stem().is_some_and(|s| w.stem.file_name() == Some(s))).unwrap_or(usize::MAX);
     picked.sort_by_key(|(_, to)| order(to));
@@ -680,10 +694,10 @@ mod tests {
         .map(|(p, s)| (p.to_string(), *s))
         .collect();
         let wanted = vec![Wanted { season: 1, episode: 2, stem: PathBuf::from("/lib/Show/Season 1/02 - Two") }];
-        let got = pick_files(&files, "Show", &wanted, &["cs".to_string()], None, false);
+        let got = pick_files(&files, "Show", &wanted, &["cs".to_string()], None, false, false);
         assert_eq!(got, vec![(1, PathBuf::from("/lib/Show/Season 1/02 - Two.mkv")), (3, PathBuf::from("/lib/Show/Season 1/02 - Two.cs.srt"))]);
         // the code left out (as set): the text subtitles without it
-        let got = pick_files(&files, "Show", &wanted, &["cs".to_string()], None, true);
+        let got = pick_files(&files, "Show", &wanted, &["cs".to_string()], None, true, false);
         assert_eq!(got, vec![(1, PathBuf::from("/lib/Show/Season 1/02 - Two.mkv")), (3, PathBuf::from("/lib/Show/Season 1/02 - Two.srt"))]);
     }
 
@@ -694,11 +708,14 @@ mod tests {
         // VobSub alone: its .idx and .sub both
         let vobsub = f(&[("P/Show.S04E01.1080p.BluRay.x264-DEPTH.mkv", 3_500_000_000), ("P/Subs/Show.S04E01.cze.idx", 90_000), ("P/Subs/Show.S04E01.cze.sub", 2_700_000)]);
         // (in pictures: with the code all the same)
-        let got = pick_files(&vobsub, "Show", &wanted, &["cs".to_string()], None, true);
-        assert_eq!(got, vec![(0, PathBuf::from("/lib/01 - One.mkv")), (1, PathBuf::from("/lib/01 - One.cs.idx")), (2, PathBuf::from("/lib/01 - One.cs.sub"))]);
+        let got = pick_files(&vobsub, "Show", &wanted, &["cs".to_string()], None, true, false);
+        assert_eq!(got, vec![(0, PathBuf::from("/lib/01 - One.mkv")), (1, PathBuf::from("/lib/Subs/01 - One.cs.idx")), (2, PathBuf::from("/lib/Subs/01 - One.cs.sub"))]);
+        // kept beside (the setting): as any, the code left out as set
+        let got = pick_files(&vobsub, "Show", &wanted, &["cs".to_string()], None, true, true);
+        assert_eq!(got, vec![(0, PathBuf::from("/lib/01 - One.mkv")), (1, PathBuf::from("/lib/01 - One.idx")), (2, PathBuf::from("/lib/01 - One.sub"))]);
         // text ones there too: those only
         let both = f(&[("P/Show.S04E01.1080p.BluRay.x264-DEPTH.mkv", 3_500_000_000), ("P/Subs/Show.S04E01.cze.idx", 90_000), ("P/Subs/Show.S04E01.cze.sub", 2_700_000), ("P/Subs/Show.S04E01.cze.srt", 40_000)]);
-        let got = pick_files(&both, "Show", &wanted, &["cs".to_string()], None, false);
+        let got = pick_files(&both, "Show", &wanted, &["cs".to_string()], None, false, false);
         assert_eq!(got, vec![(0, PathBuf::from("/lib/01 - One.mkv")), (3, PathBuf::from("/lib/01 - One.cs.srt"))]);
     }
 
@@ -713,7 +730,7 @@ mod tests {
         .map(|(p, s)| (p.to_string(), *s))
         .collect();
         let wanted = vec![Wanted { season: 1, episode: 2, stem: PathBuf::from("/lib/02 - Getting Settled") }];
-        let got = pick_files(&files, "The Beverly Hillbillies", &wanted, &[], Some((1, 2)), false);
+        let got = pick_files(&files, "The Beverly Hillbillies", &wanted, &[], Some((1, 2)), false, false);
         assert_eq!(got, vec![(0, PathBuf::from("/lib/02 - Getting Settled.mkv"))]);
     }
 }

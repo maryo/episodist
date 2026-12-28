@@ -145,6 +145,7 @@ fn subtitle_worker(job: &Job) -> Option<std::sync::mpsc::Sender<SubsTask>> {
         use episodist::config::Config;
         use episodist::naming::SubtitleLanguage;
         let config = Config::default_path().and_then(|p| Config::load(&p).ok()).unwrap_or_default();
+        episodist::subtitles::set_pictures_beside(config.subtitles.pictures_beside);
         let sites = episodist::subtitles::set_up(&config.subtitles.opensubtitles_key);
         let mut memo = episodist::subtitles::Memo::default();
         let wanted = if config.subtitles.languages.is_empty() { vec!["cs".to_string()] } else { config.subtitles.languages.clone() };

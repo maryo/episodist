@@ -1583,6 +1583,8 @@ enum Msg {
     CheckSubtitle(usize, usize, usize, bool),
     /// Subtitles in other languages moved with their videos (Settings)
     MoveOthers(bool),
+    /// Subtitles in pictures beside the episode as any (else into "Subs")
+    PicturesBeside(bool),
     /// The box to add a subtitle language: in it (its list open) or left; its text
     LangFocus(bool),
     LangText(String),
@@ -3711,7 +3713,7 @@ impl RenameWindow {
         // the lines of the tab shown (by their place in all of them), and where each goes
         let rows: Vec<i32> = match self.settings_tab {
             1 => vec![1, 2],
-            2 => vec![4, 10, 11, 5, 6, 7],
+            2 => vec![4, 10, 11, 12, 5, 6, 7],
             3 if !self.torrents_on() => vec![27],
             3 => vec![27, 20, 26, 21, 22, 28, 23, 24, 25],
             _ => vec![0, 3, 8, 9],
@@ -3959,6 +3961,25 @@ impl RenameWindow {
                             .tip(wrap(tr(
                                 "Titulky v jazycích, které výše nejsou zaškrtnuté, se s videem nepřesouvají ani nepřejmenovávají, pokud nejsou zaškrtnuté. Jako zdroj časování poslouží i tak; jejich časy si program pamatuje.",
                                 "Subtitles in languages not checked above are not moved or renamed with the video unless you check them. They serve as the timing source all the same; their times are kept.",
+                            ), 50))
+                            .into()),
+                        (12, heading(tr("Obrázkové titulky", "Picture subtitles")).grid_row(at(12)).vertical_alignment(VerticalAlignment::Center).into()),
+                        (12, ComboBox::new()
+                            .grid_row(at(12))
+                            .grid_column(1)
+                            .horizontal_alignment(HorizontalAlignment::Stretch)
+                            .items_source(vec![
+                                tr("Do podsložky Subs", "Into a Subs folder").to_string(),
+                                tr("Vedle dílu (přehrávač je umí)", "Beside the episode (the player shows them)").to_string(),
+                            ])
+                            .selected_index(Some(usize::from(self.config.subtitles.pictures_beside)))
+                            .on_selection_changed(context.callback(|i: Option<usize>| match i {
+                                Some(i) => Msg::PicturesBeside(i == 1),
+                                None => Msg::Nothing,
+                            }))
+                            .tip(wrap(tr(
+                                "Titulky z obrázků (VobSub .idx/.sub, PGS .sup), jak je mají vydání z Blu-ray. Většina televizí je neumí: jdou do podsložky Subs a k dílu se stahují i textové (obrázkové poslouží k srovnání časování). Umí-li je váš přehrávač (Kodi, VLC, Plex…), mohou zůstat vedle dílu jako jakékoli titulky; textové v jejich jazyce se pak nestahují.",
+                                "Subtitles made of pictures (VobSub .idx/.sub, PGS .sup), as releases from Blu-ray have them. Most TVs cannot show them: they go into a Subs folder and text ones are downloaded for the episode too (the pictures serve to fix the timing). When your player shows them (Kodi, VLC, Plex…), they can stay beside the episode as any subtitles; no text ones are downloaded for their language then.",
                             ), 50))
                             .into()),
                         (5, heading("titulky.com").grid_row(at(5)).vertical_alignment(VerticalAlignment::Top).margin(Thickness::new(0.0, 6.0, 0.0, 0.0)).into()),
@@ -4712,10 +4733,22 @@ impl RenameWindow {
                         .content(name)
                         .opacity(if none { 0.6 } else { 1.0 })
                         .on_is_checked_changed(context.callback(move |v: Option<bool>| Msg::NewShowSubtitles(lang.clone(), v.unwrap_or(false))))
-                        .tip(wrap(tr(
-                            "Stáhnou se, až půjde díl přehrát (verze k vydání, jinak nejbližší). Po dostažení se ověří časování.",
-                            "Downloaded as soon as an episode plays (the version for the release, else the nearest). Their timing is checked once it is whole.",
-                        ), 50))
+                        .tip(wrap(
+                            &if self.config.subtitles.pictures_beside {
+                                // (subtitles in pictures count as any: those a torrent brings will do)
+                                tr(
+                                    "Stáhnou se, až půjde díl přehrát, pokud je torrent nemá přibalené (i obrázkové, které váš přehrávač umí). Po dostažení se ověří časování.",
+                                    "Downloaded as soon as an episode plays, unless the torrent brings them (also in pictures, which your player shows). Their timing is checked once it is whole.",
+                                )
+                            } else {
+                                tr(
+                                    "Stáhnou se, až půjde díl přehrát (verze k vydání, jinak nejbližší). Po dostažení se ověří časování.",
+                                    "Downloaded as soon as an episode plays (the version for the release, else the nearest). Their timing is checked once it is whole.",
+                                )
+                            }
+                            .to_string(),
+                            50,
+                        ))
                         .into(),
                 );
                 cells.push(
@@ -4837,6 +4870,7 @@ impl Component for RenameWindow {
 
     fn create(input: &Input, context: &ComponentContext<Self>) -> Self {
         let mut config = Config::load(&input.config_path).unwrap_or_default();
+        episodist::subtitles::set_pictures_beside(config.subtitles.pictures_beside);
         // the subtitle languages: the language of Windows the first time, then kept as they are
         // (not following a change of the system's language)
         if config.subtitles.languages.is_empty() {
@@ -6040,6 +6074,12 @@ impl Component for RenameWindow {
                 let _ = self.config.save(&self.config_path);
             }
             Msg::LangText(t) => self.lang_text = t,
+            Msg::PicturesBeside(on) => {
+                self.config.subtitles.pictures_beside = on;
+                episodist::subtitles::set_pictures_beside(on);
+                let _ = self.config.save(&self.config_path);
+                self.replan(context);
+            }
             Msg::MoveOthers(on) => {
                 self.config.subtitles.move_others = on;
                 let _ = self.config.save(&self.config_path);

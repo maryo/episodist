@@ -710,7 +710,7 @@ fn plan_file(src: &Path, kind: MediaKind, ctx: &FileCtx, opts: &Options, taken: 
     // releases have them; players show the text ones beside the video), always with their code
     let subs_dir = to_dir.join("Subs");
     let place_as = |src: &Path, candidates: Vec<String>, numbered: &dyn Fn(u32) -> String, taken: &mut HashSet<String>| {
-        let dir = if is_picture_subtitle(src) { subs_dir.as_path() } else { to_dir };
+        let dir = if crate::subtitles::picture_apart(src) { subs_dir.as_path() } else { to_dir };
         place(src, dir, candidates, numbered, opts.on_conflict, taken)
     };
     let (dst, clash) = match kind {
@@ -723,7 +723,7 @@ fn plan_file(src: &Path, kind: MediaKind, ctx: &FileCtx, opts: &Options, taken: 
         }
         MediaKind::Subtitle => {
             // (alone: the most wanted language at all; in pictures: with its code)
-            let mode = if is_picture_subtitle(src) { SubtitleLanguage::Keep } else { code_mode(src, opts, opts.languages.first().map(String::as_str)) };
+            let mode = if crate::subtitles::picture_apart(src) { SubtitleLanguage::Keep } else { code_mode(src, opts, opts.languages.first().map(String::as_str)) };
             let tags = with_language(src, &new_stem, tags.clone(), &ext, mode);
             let tags: Vec<&str> = tags.iter().map(String::as_str).collect();
             let (candidates, numbered) = subtitle_names(&new_stem, &tags, &ext, mode);
@@ -742,7 +742,7 @@ fn plan_file(src: &Path, kind: MediaKind, ctx: &FileCtx, opts: &Options, taken: 
             media_kind(p) == Some(MediaKind::Subtitle) && file_name(p).starts_with(&prefix)
         }).collect();
         // the most wanted language this episode's text subtitles are in: those go without a code
-        let present: Vec<String> = subs.iter().filter(|s| !is_picture_subtitle(s)).filter_map(|s| crate::subtitles::subtitle_language(s)).collect();
+        let present: Vec<String> = subs.iter().filter(|s| !crate::subtitles::picture_apart(s)).filter_map(|s| crate::subtitles::subtitle_language(s)).collect();
         let best = crate::subtitles::best_language(&present, &opts.languages);
         // the best language's last: others named without a code (there before) take theirs
         // first, and leave that name to it
@@ -752,7 +752,7 @@ fn plan_file(src: &Path, kind: MediaKind, ctx: &FileCtx, opts: &Options, taken: 
             let rest = file_name(&sub)[prefix.len()..].to_string();
             let (rest_stem, sub_ext) = rest.rsplit_once('.').unwrap_or(("", rest.as_str()));
             let sub_tags: Vec<&str> = rest_stem.split('.').filter(|t| !t.is_empty()).collect();
-            let mode = if is_picture_subtitle(&sub) { SubtitleLanguage::Keep } else { code_mode(&sub, opts, best.as_deref()) };
+            let mode = if crate::subtitles::picture_apart(&sub) { SubtitleLanguage::Keep } else { code_mode(&sub, opts, best.as_deref()) };
             let sub_tags = with_language(&sub, &new_stem, sub_tags, sub_ext, mode);
             let sub_tags: Vec<&str> = sub_tags.iter().map(String::as_str).collect();
             let (candidates, numbered) = subtitle_names(&new_stem, &sub_tags, sub_ext, mode);

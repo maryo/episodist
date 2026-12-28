@@ -103,6 +103,9 @@ pub struct SubtitleDownload {
     pub inside: Inside,
     /// Subtitles in languages not wanted moved and renamed with their videos (else unchecked)
     pub move_others: bool,
+    /// Subtitles in pictures (VobSub, PGS) beside the episode as any (the player shows them;
+    /// no text ones downloaded for their language); else into "Subs" (for the timing only)
+    pub pictures_beside: bool,
 }
 
 /// Subtitles inside a video (MKV), in a language wanted:
