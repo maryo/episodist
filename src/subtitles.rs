@@ -604,27 +604,24 @@ pub fn check_downloaded(sites: &Sites, d: &ForDownload, saved: &[(String, PathBu
             continue;
         }
         let s = align(&subs, reference, d.tolerance);
-        match s.fit {
-            Fit::Fine => crate::sync::remember_fit(file, d.video, d.tolerance),
-            Fit::Off { .. } => {
-                if std::fs::write(file, s.fixed(&subs)).is_ok() {
-                    crate::sync::remember_fit(file, d.video, d.tolerance);
-                }
-            }
-            Fit::Unsure => {
-                // another version that fits (checked against the video now)
-                let kept = (std::time::Duration::from_secs(1800), std::time::Duration::from_secs(1800));
-                let langs = [l.as_str()];
-                let found = sites.find(&mut memo, d.video, d.imdb, d.season, d.episode, l, &langs, Some(reference), d.tolerance, kept);
-                if let Some(t) = found.best
-                    && matches!(t.fit, Some(Fit::Fine | Fit::Off { .. }))
-                {
-                    let bytes = t.fixed.clone().unwrap_or_else(|| t.file.bytes.clone());
-                    if std::fs::write(file, &bytes).is_ok() {
-                        crate::sync::remember_fit(file, d.video, d.tolerance);
-                    }
-                }
-            }
+        if matches!(s.fit, Fit::Fine) {
+            crate::sync::remember_fit(file, d.video, d.tolerance);
+            continue;
+        }
+        // not fitting as they are: first another version that fits as it is (the one made for
+        // this release, checked against the video now), else these with their timing fixed, else
+        // another one fixed
+        let kept = (std::time::Duration::from_secs(1800), std::time::Duration::from_secs(1800));
+        let langs = [l.as_str()];
+        let found = sites.find(&mut memo, d.video, d.imdb, d.season, d.episode, l, &langs, Some(reference), d.tolerance, kept);
+        let bytes = match (found.best, &s.fit) {
+            (Some(t), _) if matches!(t.fit, Some(Fit::Fine)) => t.file.bytes,
+            (_, Fit::Off { .. }) => s.fixed(&subs),
+            (Some(t), _) if matches!(t.fit, Some(Fit::Off { .. })) => t.fixed.unwrap_or(t.file.bytes),
+            _ => continue,
+        };
+        if std::fs::write(file, &bytes).is_ok() {
+            crate::sync::remember_fit(file, d.video, d.tolerance);
         }
     }
 }
