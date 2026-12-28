@@ -328,7 +328,10 @@ fn window_args(args: &[std::ffi::OsString]) -> Option<(Option<PathBuf>, Vec<Path
     if rest.is_empty() {
         return (args.len() == 1 && started_outside_terminal()).then_some((config, Vec::new()));
     }
-    rest.iter().all(|a| Path::new(a).exists()).then(|| (config, rest.iter().map(PathBuf::from).collect()))
+    // (a magnet link too: Windows hands it over as it is, when it is associated with Episodist)
+    rest.iter()
+        .all(|a| Path::new(a).exists() || a.to_string_lossy().starts_with("magnet:"))
+        .then(|| (config, rest.iter().map(PathBuf::from).collect()))
 }
 
 fn main() -> ExitCode {

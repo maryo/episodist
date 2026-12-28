@@ -279,6 +279,39 @@ fn torrent_rows(plans: &mut [GroupPlan]) {
     }
 }
 
+/// The files and folders on the clipboard (copied in Explorer); none: none there.
+fn clipboard_files() -> Vec<PathBuf> {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenClipboard(owner: isize) -> i32;
+        fn CloseClipboard() -> i32;
+        fn GetClipboardData(format: u32) -> isize;
+    }
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn DragQueryFileW(drop: isize, file: u32, name: *mut u16, size: u32) -> u32;
+    }
+    const CF_HDROP: u32 = 15;
+    let mut out = Vec::new();
+    unsafe {
+        if OpenClipboard(0) == 0 {
+            return out;
+        }
+        let h = GetClipboardData(CF_HDROP);
+        if h != 0 {
+            let n = DragQueryFileW(h, u32::MAX, std::ptr::null_mut(), 0);
+            for i in 0..n {
+                let len = DragQueryFileW(h, i, std::ptr::null_mut(), 0);
+                let mut buf = vec![0u16; len as usize + 1];
+                DragQueryFileW(h, i, buf.as_mut_ptr(), len + 1);
+                out.push(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])));
+            }
+        }
+        CloseClipboard();
+    }
+    out
+}
+
 /// The clipboard's text (None: none, or it cannot be read now).
 fn clipboard_text() -> Option<String> {
     #[link(name = "user32")]
@@ -1942,6 +1975,8 @@ enum Msg {
     TorrentFiles(PathBuf, Slot<Result<Vec<(String, i64)>, String>>),
     /// A given torrent taken away (still being read, or failed)
     TorrentForget(PathBuf),
+    /// Files and folders pasted (copied in Explorer): as if dropped
+    PasteFiles(Vec<PathBuf>),
     /// ⤓'s menu: a .torrent to pick; the clipboard's magnet link
     TorrentPick,
     TorrentPaste,
@@ -3927,7 +3962,11 @@ impl RenameWindow {
         const V: u32 = 0x56;
         match (key, control) {
             (V, true) => {
-                if let Some(t) = clipboard_text().and_then(|t| torrent_link(&t)) {
+                // files or folders copied: as if dropped
+                let files = clipboard_files();
+                if !files.is_empty() {
+                    self.update(Msg::PasteFiles(files), context);
+                } else if let Some(t) = clipboard_text().and_then(|t| torrent_link(&t)) {
                     self.update(Msg::TorrentGiven(Given::Magnet(t.trim().to_string())), context);
                 }
             }
@@ -4774,6 +4813,26 @@ impl RenameWindow {
         }
     }
 
+    /// Files and folders dropped on the window or pasted: listed (a .torrent: opened as a
+    /// torrent, its files listed instead).
+    fn add_given_paths(&mut self, paths: Vec<PathBuf>, context: &ComponentContext<Self>) {
+        let mut added = false;
+        for path in paths {
+            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("torrent")) {
+                self.update(Msg::TorrentGiven(Given::File(path)), context);
+                continue;
+            }
+            if !self.paths.contains(&path) {
+                self.paths.push(path);
+                added = true;
+            }
+        }
+        if added && !self.loading {
+            self.unchecked = self.unchecked_now();
+            self.load(context);
+        }
+    }
+
     /// A given torrent taken out of the window (its rows, its files' list).
     fn forget_torrent(&mut self, root: &Path, context: &ComponentContext<Self>) {
         self.torrents.remove(root);
@@ -5267,9 +5326,23 @@ impl Component for RenameWindow {
             config.subtitles.languages = vec![if czech() { "cs" } else { "en" }.to_string()];
             let _ = config.save(&input.config_path);
         }
+        // torrents handed over (a .torrent, a magnet link: Windows opening them with Episodist):
+        // opened as torrents, the rest listed
+        let (given, paths): (Vec<PathBuf>, Vec<PathBuf>) = input
+            .paths
+            .iter()
+            .cloned()
+            .partition(|p| p.to_string_lossy().starts_with("magnet:") || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("torrent")));
+        for p in given {
+            let report = context.completion();
+            let g = if p.to_string_lossy().starts_with("magnet:") { Given::Magnet(p.to_string_lossy().into_owned()) } else { Given::File(p) };
+            std::thread::spawn(move || {
+                let _ = report.complete(Msg::TorrentGiven(g));
+            });
+        }
         let mut me = Self {
             engine: None,
-            paths: input.paths.clone(),
+            paths,
             unchecked: Vec::new(),
             others_on: HashSet::new(),
             groups_text: (None, None),
@@ -5459,25 +5532,8 @@ impl Component for RenameWindow {
                 }
             }
             Msg::Dropped(DroppedData::Text(t)) if torrent_link(&t).is_some() => self.update(Msg::TorrentGiven(Given::Magnet(t.trim().to_string())), context),
-            Msg::Dropped(DroppedData::StorageItems(items)) => {
-                let mut added = false;
-                for item in items {
-                    let path = PathBuf::from(item.path);
-                    // a .torrent: downloaded (into the library), not listed
-                    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("torrent")) {
-                        self.update(Msg::TorrentGiven(Given::File(path)), context);
-                        continue;
-                    }
-                    if !self.paths.contains(&path) {
-                        self.paths.push(path);
-                        added = true;
-                    }
-                }
-                if added && !self.loading {
-                    self.unchecked = self.unchecked_now();
-                    self.load(context);
-                }
-            }
+            Msg::PasteFiles(files) => self.add_given_paths(files, context),
+            Msg::Dropped(DroppedData::StorageItems(items)) => self.add_given_paths(items.into_iter().map(|i| PathBuf::from(i.path)).collect(), context),
             Msg::Dropped(_) => {}
             Msg::Clear if self.moving => {}
             Msg::Clear => {
@@ -8055,8 +8111,8 @@ impl Component for RenameWindow {
                     FontIcon::new().glyph("\u{E8B7}").font_size(32.0).opacity(0.5),
                     TextBlock::new()
                         .text(tr(
-                            "Přetáhněte sem složky a soubory se seriály, nebo torrenty.\nMagnet odkaz vložte Ctrl+V.",
-                            "Drop folders and files with shows here, or torrents.\nPaste a magnet link with Ctrl+V.",
+                            "Přetáhněte sem složky a soubory se seriály, nebo torrenty,\nnebo je vložte Ctrl+V (i magnet odkaz).",
+                            "Drop folders and files with shows here, or torrents,\nor paste them with Ctrl+V (a magnet link too).",
                         ))
                         .text_alignment(TextAlignment::Center)
                         .opacity(0.7),
@@ -8762,7 +8818,7 @@ impl Component for RenameWindow {
                         || unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) } < 0;
                     let ours = match (k.key.0, control) {
                         (0x0d, true) | (0x4f, true) | (0x53, true) | (0x74, _) => true,
-                        (0x56, true) => !dialog && clipboard_text().is_some_and(|t| torrent_link(&t).is_some()),
+                        (0x56, true) => !dialog && (!clipboard_files().is_empty() || clipboard_text().is_some_and(|t| torrent_link(&t).is_some())),
                         (0x0d, false) | (0x1b, _) => own_format || (changing && k.key.0 == 0x1b),
                         _ => false,
                     };
