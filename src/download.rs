@@ -100,6 +100,8 @@ pub struct Control {
     pub cancel: std::sync::atomic::AtomicBool,
     /// The most it may download (B/s; 0: no limit): another download goes first
     pub limit: std::sync::atomic::AtomicI64,
+    /// Its place in the queue of all downloads (lowest first)
+    pub rank: std::sync::atomic::AtomicI64,
 }
 
 impl Control {
@@ -331,6 +333,24 @@ fn fetch_torrent(url: &str) -> Result<Source> {
     bail!("too many redirects for the .torrent")
 }
 
+/// The one session every download of this process goes through: one port, one DHT, and
+/// libtorrent's queue (five downloading at once; those getting nothing do not count, others
+/// start meanwhile; one nobody shares waits as long as it takes).
+fn session() -> Result<&'static SessionManager> {
+    static SESSION: std::sync::OnceLock<std::result::Result<SessionManager, String>> = std::sync::OnceLock::new();
+    let s = SESSION.get_or_init(|| {
+        let start = || -> Result<SessionManager> {
+            let mut pack = SettingsPack::new();
+            pack.set_bool(settings::bools::ENABLE_DHT, true)?;
+            pack.set_int(settings::ints::ACTIVE_DOWNLOADS, 5)?;
+            pack.set_bool(settings::bools::DONT_COUNT_SLOW_TORRENTS, true)?;
+            Ok(SessionManager::start(&pack)?)
+        };
+        start().map_err(|e| format!("{e:#}"))
+    });
+    s.as_ref().map_err(|e| anyhow::anyhow!("{e}"))
+}
+
 /// The files of a torrent (its path in it, size), from its metadata alone (a magnet link's from
 /// others, DHT): what it brings, before anything of it is downloaded. Err: not there within
 /// `wait` (or `stop` said so).
@@ -482,11 +502,7 @@ use std::io::Read as _;
 pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], languages: &[String], sound: &[String], progress: &dyn Fn(&Progress), control: &Control) -> Result<Outcome> {
     let work = work_dir().context("no folder for downloads")?;
     std::fs::create_dir_all(&work)?;
-    let mut pack = SettingsPack::new();
-    pack.set_bool(settings::bools::ENABLE_DHT, true)?;
-    // (any free port: other downloads run beside it, each its own session)
-    pack.set_str(settings::strings::LISTEN_INTERFACES, "0.0.0.0:0,[::]:0")?;
-    let manager = SessionManager::start(&pack)?;
+    let manager = session()?;
     let source = match source {
         Source::Url(u) => fetch_torrent(u)?,
         s => s.clone(),
@@ -496,8 +512,8 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
         Source::File(file) => AddTorrentParams::from_file(file)?,
         Source::Url(u) => bail!("not a torrent: {u}"),
     };
-    // nothing downloaded until the wanted files are chosen
-    params.set_flags(params.flags() | TorrentFlags::DEFAULT_DONT_DOWNLOAD);
+    // nothing downloaded until the wanted files are chosen; in the session's queue
+    params.set_flags(params.flags() | TorrentFlags::DEFAULT_DONT_DOWNLOAD | TorrentFlags::AUTO_MANAGED);
     let handle = manager.download(&params, &work)?;
 
     let info = loop {
@@ -603,6 +619,7 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
     };
     let mut paused = false;
     let mut limited = 0i64;
+    let mut ranked = -1i64;
     // the files sharing pieces with those wanted, let in when the last bytes do not come
     let mut neighbours: Vec<usize> = Vec::new();
     loop {
@@ -627,10 +644,23 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
             limited = limit;
             let _ = handle.set_download_limit(limit.clamp(0, i64::from(i32::MAX)) as i32);
         }
+        // its place in the queue (the episodes' order over all downloads)
+        let rank = control.rank.load(std::sync::atomic::Ordering::Relaxed);
+        if rank != ranked && rank >= 0 {
+            ranked = rank;
+            let _ = handle.set_queue_position(rank.min(i64::from(i32::MAX)) as i32);
+        }
         let pause = Control::get(&control.pause);
         if pause != paused {
             paused = pause;
-            if paused { handle.pause()? } else { handle.resume()? }
+            // (paused by hand: out of the queue's hands, else it would start it again)
+            if paused {
+                let _ = handle.unset_flags(TorrentFlags::AUTO_MANAGED);
+                handle.pause()?
+            } else {
+                let _ = handle.set_flags(TorrentFlags::AUTO_MANAGED);
+                handle.resume()?
+            }
             // (no stall while paused)
             since = Instant::now();
         }

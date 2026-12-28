@@ -352,49 +352,53 @@ fn what(keys: &[Key]) -> String {
 struct Running {
     keys: Vec<Key>,
     control: Arc<Control>,
-    since: Instant,
     thread: std::thread::JoinHandle<()>,
 }
 
-/// The downloads, several at once when the line has room: the first one (the lowest episode)
-/// goes as fast as it can, those started beside it only get what it leaves of the line.
+/// The downloads: each job on its own thread as soon as it is ready, all in one session whose
+/// queue (libtorrent's) lets five download at once. They go in the episodes' order (the show
+/// first queued, its lowest season and episode first): the first goes as fast as it can, the
+/// others only get what it leaves of the line.
 fn work(shared: &Arc<Mutex<Shared>>) {
-    // (at most this many at once)
-    const MOST: usize = 3;
     // the line's speed (B/s): the most all of them together reached, slowly forgotten
     let mut line: f64 = 0.0;
     let mut running: Vec<Running> = Vec::new();
     loop {
         running.retain(|r| !r.thread.is_finished());
-        let next = next_ready(shared);
-        let rates: Vec<f64> = {
+        // the running ones in the episodes' order, with their speeds
+        let ordered: Vec<(usize, f64)> = {
             let s = shared.lock().unwrap();
-            running
+            let mut v: Vec<(usize, (usize, u32, u32), f64)> = running
                 .iter()
-                .map(|r| match s.entries.iter().find(|e| e.job.keys == r.keys).map(|e| &e.state.status) {
-                    Some(Status::Going(g)) => g.rate.max(0) as f64,
-                    _ => 0.0,
+                .enumerate()
+                .map(|(i, r)| {
+                    let e = s.entries.iter().find(|e| e.job.keys == r.keys);
+                    let rate = match e.map(|e| &e.state.status) {
+                        Some(Status::Going(g)) => g.rate.max(0) as f64,
+                        _ => 0.0,
+                    };
+                    (i, e.map_or((usize::MAX, u32::MAX, u32::MAX), |e| order_of(&s, &e.job)), rate)
                 })
-                .collect()
+                .collect();
+            v.sort_by_key(|x| x.1);
+            v.into_iter().map(|(i, _, rate)| (i, rate)).collect()
         };
-        let total: f64 = rates.iter().sum();
+        let total: f64 = ordered.iter().map(|x| x.1).sum();
         // (each half second: about half of it forgotten in six minutes)
         line = (line * 0.999).max(total);
-        // the first one unlimited; the others share what it leaves (a fifth more than the line
-        // is known to take: a faster line is found out), never under 256 kB/s
-        if let Some(first) = running.first() {
-            first.control.limit.store(0, std::sync::atomic::Ordering::Relaxed);
+        // the first one getting anything goes unlimited (those before it, getting nothing, too:
+        // they take nothing); the ones after it share what it leaves (twice the line known:
+        // a faster line is found out quickly), never under 1 MB/s each
+        let lead = ordered.iter().position(|x| x.1 > 0.0).unwrap_or(0);
+        let lead_rate = ordered.get(lead).map_or(0.0, |x| x.1);
+        let others = ordered.iter().skip(lead + 1).filter(|x| x.1 > 0.0).count().max(1) as f64;
+        let left = ((line * 2.0 - lead_rate) / others).max(1e6);
+        for (rank, (i, _)) in ordered.iter().enumerate() {
+            let c = &running[*i].control;
+            c.rank.store(rank as i64, std::sync::atomic::Ordering::Relaxed);
+            c.limit.store(if rank <= lead { 0 } else { left as i64 }, std::sync::atomic::Ordering::Relaxed);
         }
-        if running.len() > 1 {
-            let left = (line * 1.2 - rates[0]).max(256e3) / (running.len() - 1) as f64;
-            for r in running.iter().skip(1) {
-                r.control.limit.store(left as i64, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        // another one started: none running; or room (they have had time to get going, and
-        // take little of the line, or little at all)
-        let room = running.is_empty() || (running.len() < MOST && running.iter().all(|r| r.since.elapsed() >= Duration::from_secs(45)) && (total < 0.6 * line || total < 2e6));
-        if let (true, Some((job, control))) = (room, next) {
+        if let Some((job, control)) = next_ready(shared) {
             {
                 // (going: not ready any more)
                 let mut s = shared.lock().unwrap();
@@ -407,11 +411,19 @@ fn work(shared: &Arc<Mutex<Shared>>) {
             let shared2 = shared.clone();
             let c = control.clone();
             let thread = std::thread::spawn(move || run_job(&shared2, job, c));
-            running.push(Running { keys, control, since: Instant::now(), thread });
+            running.push(Running { keys, control, thread });
             continue;
         }
         std::thread::sleep(Duration::from_millis(500));
     }
+}
+
+/// Where a job goes in the episodes' order: its show's place (the first queued first), then its
+/// lowest season and episode.
+fn order_of(s: &Shared, job: &Job) -> (usize, u32, u32) {
+    let show = s.entries.iter().position(|e| e.job.show == job.show).unwrap_or(usize::MAX);
+    let (season, episode) = job.keys.iter().map(|k| (k.1, k.2)).min().unwrap_or((u32::MAX, u32::MAX));
+    (show, season, episode)
 }
 
 /// The next job to start: of the ready ones, the show first queued, and of its jobs the
