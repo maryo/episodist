@@ -41,6 +41,7 @@ impl Shared {
         if self.entries.iter().any(|e| e.state.status.is_running() && e.job.keys.iter().any(|k| job.keys.contains(k))) {
             return;
         }
+        episodist::log(&format!("download: {} {}: queued ({})", job.show, what(&job.keys), job.release.title));
         let state = JobState {
             keys: job.keys.clone(),
             show: job.show.clone(),
@@ -342,6 +343,11 @@ fn subtitle_worker(job: &Job) -> Option<std::sync::mpsc::Sender<SubsTask>> {
     Some(tx)
 }
 
+/// The episodes a job has ("4×01, 4×02").
+fn what(keys: &[Key]) -> String {
+    keys.iter().map(|k| format!("{}×{:02}", k.1, k.2)).collect::<Vec<_>>().join(", ")
+}
+
 fn work(shared: &Arc<Mutex<Shared>>) {
     loop {
         // the next one waiting; the ended ones kept ten minutes (for the windows to see)
@@ -417,6 +423,7 @@ fn work(shared: &Arc<Mutex<Shared>>) {
         while let Some(release) = releases.get(at).cloned() {
             at += 1;
             set_release(&release.title);
+            episodist::log(&format!("download: {} {}: {} ({} MB)", job.show, what(&keys), release.title, release.size / 1_000_000));
             let Some(source) = download::Source::of(&release) else {
                 outcome = Some(Err("the release has no link".into()));
                 continue;
@@ -461,6 +468,7 @@ fn work(shared: &Arc<Mutex<Shared>>) {
         }
         download::discard(&set_aside);
         if control.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            episodist::log(&format!("download: {} {}: cancelled", job.show, what(&keys)));
             set(Status::Cancelled);
         } else {
             match outcome {
@@ -481,8 +489,8 @@ fn work(shared: &Arc<Mutex<Shared>>) {
                         let _ = tx.send(SubsTask::Whole(moves.iter().map(|(_, v)| v.clone()).collect(), title.clone()));
                     }
                     set(Status::Done);
-                    let what = keys.iter().map(|k| format!("{}×{:02}", k.1, k.2)).collect::<Vec<_>>().join(", ");
-                    shared.lock().unwrap().finished.push(format!("{} {what}", job.show));
+                    episodist::log(&format!("download: {} {}: done ({title})", job.show, what(&keys)));
+                    shared.lock().unwrap().finished.push(format!("{} {}", job.show, what(&keys)));
                 }
                 // a short outage: again in 5, then 10 seconds; then failed, saying who did not answer
                 Some(Err(e)) if transient && retry_in(&shared.lock().unwrap(), &keys).is_some() => {
@@ -490,6 +498,7 @@ fn work(shared: &Arc<Mutex<Shared>>) {
                     if let (Some(secs), Some(entry)) = (retry_in(&s, &keys), s.entries.iter_mut().find(|x| x.job.keys == keys && x.state.status.is_running())) {
                         entry.tries += 1;
                         entry.retry_at = Some(Instant::now() + Duration::from_secs(secs));
+                        episodist::log(&format!("download: {} {}: again in {secs} s ({e})", job.show, what(&keys)));
                         entry.state.status = Status::Retrying { why: e, in_secs: secs };
                     }
                 }
@@ -501,8 +510,8 @@ fn work(shared: &Arc<Mutex<Shared>>) {
                     } else {
                         e
                     };
-                    let what = keys.iter().map(|k| format!("{}×{:02}", k.1, k.2)).collect::<Vec<_>>().join(", ");
-                    shared.lock().unwrap().failed.push(format!("{} {what}: {e}", job.show));
+                    episodist::log(&format!("download: {} {}: failed: {e}", job.show, what(&keys)));
+                    shared.lock().unwrap().failed.push(format!("{} {}: {e}", job.show, what(&keys)));
                     set(Status::Failed(e));
                 }
                 None => set(Status::Failed("nothing to download".into())),
@@ -562,6 +571,7 @@ fn serve(stream: std::net::TcpStream, shared: &Arc<Mutex<Shared>>) -> std::io::R
                     keys: Vec<Key>,
                 }
                 let r: R = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+                episodist::log(&format!("download: {}: tried again (asked)", what(&r.keys)));
                 s.retry(&r.keys);
                 Ok("{}".into())
             }
@@ -572,6 +582,7 @@ fn serve(stream: std::net::TcpStream, shared: &Arc<Mutex<Shared>>) -> std::io::R
                     on: bool,
                 }
                 let p: P = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+                episodist::log(&format!("download: {}: {}", what(&p.keys), if p.on { "paused" } else { "goes on" }));
                 s.pause(&p.keys, p.on);
                 Ok("{}".into())
             }
@@ -581,6 +592,7 @@ fn serve(stream: std::net::TcpStream, shared: &Arc<Mutex<Shared>>) -> std::io::R
                     keys: Vec<Key>,
                 }
                 let c: C = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+                episodist::log(&format!("download: {}: cancel asked", what(&c.keys)));
                 s.cancel(&c.keys);
                 Ok("{}".into())
             }

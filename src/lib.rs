@@ -19,3 +19,21 @@ pub mod prowlarr;
 pub mod release;
 pub mod download;
 pub mod queue;
+
+/// A line in episodist.log (%LOCALAPPDATA%\episodist; elsewhere ~/.local/state/episodist): what
+/// happened when there is no console (downloads, subtitles' timing checked).
+pub fn log(line: &str) {
+    use std::io::Write;
+    let dir = match std::env::var_os("LOCALAPPDATA") {
+        Some(d) => std::path::PathBuf::from(d).join("episodist"),
+        None => match std::env::var_os("HOME") {
+            Some(h) => std::path::PathBuf::from(h).join(".local/state/episodist"),
+            None => return,
+        },
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("episodist.log")) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let _ = writeln!(f, "{now} episodist.exe {line}");
+    }
+}

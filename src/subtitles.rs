@@ -560,7 +560,18 @@ pub fn save_for_download(sites: &Sites, memo: &mut Memo, d: &ForDownload, refere
     let kept = (std::time::Duration::from_secs(1800), std::time::Duration::from_secs(1800));
     for l in todo {
         let found = sites.find(memo, d.video, d.imdb, d.season, d.episode, l, &langs, reference, d.tolerance, kept);
-        let Some(t) = found.best else { continue };
+        let video_name = d.video.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let Some(t) = found.best else {
+            crate::log(&format!("subtitles: {video_name} [{l}]: none found"));
+            continue;
+        };
+        let timing = match (&t.fit, reference.is_some()) {
+            (_, false) => "timing not checked (nothing to compare with yet)".to_string(),
+            (Some(Fit::Fine), _) => "timing fits".to_string(),
+            (Some(Fit::Off { shift, .. }), _) => format!("shifted {:+.2} s, fixed", *shift as f64 / 1000.0),
+            _ => "timing unsure".to_string(),
+        };
+        crate::log(&format!("subtitles: {video_name} [{l}]: {} ({timing})", if t.entry.release.is_empty() { "no release named" } else { t.entry.release.as_str() }));
         let bytes = t.fixed.clone().unwrap_or_else(|| t.file.bytes.clone());
         let ext = t.file.name.rsplit_once('.').map_or("srt", |(_, e)| e).to_lowercase();
         let Some(stem) = d.video.file_stem().map(|s| s.to_string_lossy().into_owned()) else { continue };
@@ -608,7 +619,9 @@ pub fn check_downloaded(sites: &Sites, d: &ForDownload, saved: &[(String, PathBu
             continue;
         }
         let s = align(&subs, reference, d.tolerance);
+        let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         if matches!(s.fit, Fit::Fine) {
+            crate::log(&format!("subtitles: {name}: timing fits"));
             crate::sync::remember_fit(file, d.video, d.tolerance);
             continue;
         }
@@ -618,11 +631,28 @@ pub fn check_downloaded(sites: &Sites, d: &ForDownload, saved: &[(String, PathBu
         let kept = (std::time::Duration::from_secs(1800), std::time::Duration::from_secs(1800));
         let langs = [l.as_str()];
         let found = sites.find(&mut memo, d.video, d.imdb, d.season, d.episode, l, &langs, Some(reference), d.tolerance, kept);
+        let off = |fit: &Fit| match fit {
+            Fit::Off { shift, parts, speed } => format!("shifted {:+.2} s{}{}", *shift as f64 / 1000.0, if *parts > 1 { format!(", {parts} parts") } else { String::new() }, speed.map(|s| format!(", speed {s:.3}")).unwrap_or_default()),
+            Fit::Fine => "fits".into(),
+            Fit::Unsure => "unsure".into(),
+        };
         let bytes = match (found.best, &s.fit) {
-            (Some(t), _) if matches!(t.fit, Some(Fit::Fine)) => t.file.bytes,
-            (_, Fit::Off { .. }) => s.fixed(&subs),
-            (Some(t), _) if matches!(t.fit, Some(Fit::Off { .. })) => t.fixed.unwrap_or(t.file.bytes),
-            _ => continue,
+            (Some(t), _) if matches!(t.fit, Some(Fit::Fine)) => {
+                crate::log(&format!("subtitles: {name}: {} (another version fits as it is: {})", off(&s.fit), t.entry.release));
+                t.file.bytes
+            }
+            (_, Fit::Off { .. }) => {
+                crate::log(&format!("subtitles: {name}: {}, fixed", off(&s.fit)));
+                s.fixed(&subs)
+            }
+            (Some(t), _) if matches!(t.fit, Some(Fit::Off { .. })) => {
+                crate::log(&format!("subtitles: {name}: {} (another version, {}, fixed: {})", off(&s.fit), off(t.fit.as_ref().unwrap_or(&Fit::Unsure)), t.entry.release));
+                t.fixed.unwrap_or(t.file.bytes)
+            }
+            _ => {
+                crate::log(&format!("subtitles: {name}: {}, left as they are", off(&s.fit)));
+                continue;
+            }
         };
         if std::fs::write(file, &bytes).is_ok() {
             crate::sync::remember_fit(file, d.video, d.tolerance);

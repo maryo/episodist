@@ -216,13 +216,7 @@ mod install;
 /// A line in %LOCALAPPDATA%\episodist\episodist.log (what happened when there is no console).
 #[cfg(windows)]
 fn log(line: &str) {
-    use std::io::Write;
-    let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("episodist")) else { return };
-    let _ = std::fs::create_dir_all(&dir);
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("episodist.log")) {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let _ = writeln!(f, "{now} episodist.exe {line}");
-    }
+    episodist::log(line);
 }
 
 /// Whether the program runs with a package's identity (started from the context menu's process).
