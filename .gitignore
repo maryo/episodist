@@ -1,3 +1,7 @@
 /target
 /dist
 build/opensubtitles.key
+/android/.gradle
+/android/build
+/android/app/build
+/android/.kotlin

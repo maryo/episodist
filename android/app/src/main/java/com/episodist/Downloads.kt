@@ -1,0 +1,126 @@
+package com.episodist
+
+import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.outlined.PlayCircle
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
+
+/** A season's downloads (as the PC's bars have them): its jobs. */
+private data class Group(val show: String, val showId: Long, val season: Int, val jobs: List<Job>) {
+    val keys get() = jobs.flatMap { it.keys.filter { k -> k.season == season } }
+}
+
+@Composable
+fun DownloadsScreen(pc: Pc, jobs: List<Job>) {
+    val reachable by Watcher.reachable.collectAsState()
+    // running or failed, by show and season (done ones a while, as the PC keeps them)
+    val groups = jobs
+        .flatMap { j -> j.keys.map { it.season }.distinct().map { s -> Triple(j.keys.first().show, s, j) } }
+        .groupBy { it.first to it.second }
+        .map { (k, v) -> Group(v.first().third.show, k.first, k.second, v.map { it.third }.distinct()) }
+        .sortedWith(compareBy({ it.show }, { it.season }))
+    Column(Modifier.fillMaxSize()) {
+        if (!reachable) {
+            Text(stringResource(R.string.unreachable), color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(16.dp))
+        }
+        if (groups.isEmpty()) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text(stringResource(R.string.nothing_downloading), style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        } else {
+            LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(groups, key = { "${it.showId}/${it.season}" }) { GroupCard(pc, it) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GroupCard(pc: Pc, g: Group) {
+    val scope = rememberCoroutineScope()
+    var open by remember { mutableStateOf(false) }
+    var cancelling by remember { mutableStateOf(false) }
+    val statuses = g.jobs.map { it.status }
+    val going = statuses.filterIsInstance<Status.Going>()
+    val failed = statuses.filterIsInstance<Status.Failed>().firstOrNull()
+    val paused = g.jobs.filter { it.status.running }.let { r -> r.isNotEmpty() && r.all { it.paused } }
+    val running = statuses.any { it.running }
+    val done = going.sumOf { it.done }
+    val total = going.sumOf { it.total }
+    val rateNow = going.sumOf { it.rate }
+    val line = when {
+        failed != null -> stringResource(R.string.failed, failed.why)
+        paused -> stringResource(R.string.paused)
+        going.isNotEmpty() && going.all { it.metadata } -> stringResource(R.string.reading)
+        going.isNotEmpty() -> "${size(done)} / ${size(total)} · ${rate(rateNow)}"
+        statuses.all { it is Status.Done } -> stringResource(R.string.done)
+        statuses.all { it is Status.Cancelled } -> stringResource(R.string.cancelled)
+        else -> statuses.filterIsInstance<Status.Retrying>().firstOrNull()?.let { stringResource(R.string.retrying, it.inSecs.toInt(), it.why) } ?: stringResource(R.string.waiting)
+    }
+    val colors = if (failed != null) CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer) else CardDefaults.cardColors()
+    Card(colors = colors, modifier = Modifier.fillMaxWidth().animateContentSize().clickable { open = !open }) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("${g.show} · ${stringResource(R.string.season_n, g.season)}", style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(stringResource(R.string.episodes_n, g.keys.size) + " · " + line, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (running) {
+                    IconButton({ scope.launch { runCatching { Api.pause(pc, g.keys, !paused) } } }) {
+                        Icon(if (paused) Icons.Filled.PlayArrow else Icons.Filled.Pause, stringResource(if (paused) R.string.resume else R.string.pause))
+                    }
+                }
+                if (running || failed != null) {
+                    IconButton({ cancelling = true }) { Icon(Icons.Filled.Delete, stringResource(R.string.cancel_download)) }
+                }
+            }
+            if (going.isNotEmpty() && total > 0) LinearProgressIndicator({ (done.toFloat() / total).coerceIn(0f, 1f) }, Modifier.fillMaxWidth())
+            else if (running && !paused) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (failed != null) {
+                TextButton({ scope.launch { runCatching { Api.retry(pc, g.keys) } } }) { Text(stringResource(R.string.try_again)) }
+            }
+            // each episode: its name, how far, playable
+            if (open) {
+                for (j in g.jobs) {
+                    val s = j.status as? Status.Going
+                    j.keys.forEachIndexed { i, k ->
+                        if (k.season != g.season) return@forEachIndexed
+                        val target = j.targets.getOrNull(i) ?: ""
+                        val name = target.substringAfterLast('\\').substringAfterLast('/').ifEmpty { stringResource(R.string.episode_n, k.episode) }
+                        val file = s?.files?.firstOrNull { it.first.startsWith(target) && target.isNotEmpty() }
+                        val playable = s?.playable?.any { it.startsWith(target) && target.isNotEmpty() } == true
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(name, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (playable) Icon(Icons.Outlined.PlayCircle, stringResource(R.string.playable), tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                            if (file != null && file.third > 0) Text("${file.second * 100 / file.third} %", style = MaterialTheme.typography.bodySmall)
+                            else if (j.status is Status.Done) Text("100 %", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (cancelling) {
+        AlertDialog(
+            onDismissRequest = { cancelling = false },
+            title = { Text(stringResource(R.string.cancel_download)) },
+            text = { Text(stringResource(R.string.cancel_download_text)) },
+            confirmButton = { TextButton({ cancelling = false; scope.launch { runCatching { Api.cancel(pc, g.keys) } } }) { Text(stringResource(R.string.cancel_download)) } },
+            dismissButton = { TextButton({ cancelling = false }) { Text(stringResource(R.string.cancel)) } },
+        )
+    }
+}

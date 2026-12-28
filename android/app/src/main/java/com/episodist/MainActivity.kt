@@ -1,0 +1,205 @@
+package com.episodist
+
+import android.Manifest
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Tv
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.LinkOff
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Tv
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+
+/** A pairing link opened (the QR code scanned by the camera): episodist://pair?h=…&p=…&c=… */
+val pairingLink = MutableStateFlow<Uri?>(null)
+
+class MainActivity : ComponentActivity() {
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        linked(intent)
+    }
+
+    private fun linked(intent: Intent?) {
+        val uri = intent?.data ?: return
+        if (uri.scheme == "episodist" && uri.host == "pair") pairingLink.value = uri
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // the notifications; the home network (Android 17: the PC)
+        val asked = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= 33) asked += Manifest.permission.POST_NOTIFICATIONS
+        if (Build.VERSION.SDK_INT >= 37) asked += "android.permission.ACCESS_LOCAL_NETWORK"
+        if (asked.isNotEmpty()) requestPermissions(asked.toTypedArray(), 1)
+        linked(intent)
+        setContent {
+            val dark = androidx.compose.foundation.isSystemInDarkTheme()
+            val colors = if (Build.VERSION.SDK_INT >= 31) {
+                if (dark) dynamicDarkColorScheme(this) else dynamicLightColorScheme(this)
+            } else if (dark) darkColorScheme() else lightColorScheme()
+            MaterialTheme(colorScheme = colors) { App() }
+        }
+    }
+}
+
+@Composable
+fun App() {
+    val context = LocalContext.current
+    var pc by remember { mutableStateOf(Api.load(context)) }
+    val link by pairingLink.collectAsState()
+    // paired (or a QR code scanned): the app; else pairing
+    val current = pc
+    if (current == null || link != null) {
+        Pairing(link) { paired ->
+            pairingLink.value = null
+            if (paired != null) {
+                Api.save(context, paired)
+                pc = paired
+            }
+        }
+    } else {
+        Main(current) {
+            Api.forget(context)
+            pc = null
+        }
+    }
+}
+
+/** Pairing: the address and code typed, or taken from the QR code's link. */
+@Composable
+fun Pairing(link: Uri?, done: (Pc?) -> Unit) {
+    val scope = rememberCoroutineScope()
+    var host by rememberSaveable(link) { mutableStateOf(link?.getQueryParameter("h") ?: "") }
+    var port by rememberSaveable(link) { mutableStateOf(link?.getQueryParameter("p") ?: "8471") }
+    var code by rememberSaveable(link) { mutableStateOf(link?.getQueryParameter("c") ?: "") }
+    val name = link?.getQueryParameter("n") ?: ""
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val unreachable = stringResource(R.string.unreachable)
+    fun go() {
+        busy = true
+        error = null
+        scope.launch {
+            try {
+                val key = Api.pair(host.trim(), port.trim().toIntOrNull() ?: 8471, code, Build.MODEL ?: "Android")
+                done(Pc(host.trim(), port.trim().toIntOrNull() ?: 8471, key, name.ifEmpty { host.trim() }))
+            } catch (e: ApiError) {
+                error = e.message
+            } catch (e: Exception) {
+                error = unreachable
+            }
+            busy = false
+        }
+    }
+    // (a QR code scanned: paired at once)
+    LaunchedEffect(link) { if (link != null && host.isNotEmpty() && code.isNotEmpty()) go() }
+    Scaffold(topBar = { @OptIn(ExperimentalMaterial3Api::class) TopAppBar(title = { Text(stringResource(R.string.pair_title)) }) }) { pad ->
+        Column(Modifier.padding(pad).padding(16.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(stringResource(R.string.pair_text), style = MaterialTheme.typography.bodyMedium)
+            OutlinedTextField(host, { host = it }, label = { Text(stringResource(R.string.address)) }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedTextField(port, { port = it }, label = { Text(stringResource(R.string.port)) }, singleLine = true, modifier = Modifier.weight(1f),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+                OutlinedTextField(code, { code = it }, label = { Text(stringResource(R.string.code)) }, singleLine = true, modifier = Modifier.weight(1f),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+            }
+            error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            Button({ go() }, enabled = !busy && host.isNotBlank() && code.length == 6, modifier = Modifier.align(androidx.compose.ui.Alignment.End)) {
+                Text(stringResource(if (busy) R.string.pairing else R.string.pair))
+            }
+        }
+    }
+}
+
+/** The app paired: Downloads, Shows, Missing at the bottom. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun Main(pc: Pc, unpair: () -> Unit) {
+    val context = LocalContext.current
+    var tab by rememberSaveable { mutableIntStateOf(0) }
+    var asking by remember { mutableStateOf(false) }
+    // a show opened (from Shows or Missing), the seasons to check in it
+    var opened by remember { mutableStateOf<Pair<Show, Set<Int>>?>(null) }
+    val jobs by remember(pc) { Watcher.jobs(context, pc) }.collectAsState()
+    val snackbar = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(opened?.first?.name ?: "Episodist") },
+                navigationIcon = {
+                    if (opened != null) IconButton({ opened = null }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.back)) }
+                },
+                actions = {
+                    if (opened == null) IconButton({ asking = true }) { Icon(Icons.Outlined.LinkOff, stringResource(R.string.unpair)) }
+                },
+            )
+        },
+        snackbarHost = { SnackbarHost(snackbar) },
+        bottomBar = {
+            // on the screen's own colour (not raised): the icons outlined, the chosen one
+            // filled, as Material 3 has them
+            NavigationBar(containerColor = MaterialTheme.colorScheme.surface, tonalElevation = 0.dp) {
+                listOf(
+                    Triple(R.string.downloads, Icons.Filled.Download, Icons.Outlined.Download),
+                    Triple(R.string.shows, Icons.Filled.Search, Icons.Outlined.Search),
+                    Triple(R.string.missing, Icons.Filled.Tv, Icons.Outlined.Tv),
+                ).forEachIndexed { i, (title, filled, outlined) ->
+                    NavigationBarItem(
+                        selected = tab == i && opened == null,
+                        onClick = { tab = i; opened = null },
+                        icon = { Icon(if (tab == i) filled else outlined, null) },
+                        label = { Text(stringResource(title)) },
+                    )
+                }
+            }
+        },
+    ) { pad ->
+        Box(Modifier.padding(pad).fillMaxSize()) {
+            val show = opened
+            when {
+                show != null -> ShowScreen(pc, show.first, show.second, snackbar) { sent ->
+                    opened = null
+                    if (sent != null) {
+                        tab = 0
+                        scope.launch { snackbar.showSnackbar(sent) }
+                    }
+                }
+                tab == 0 -> DownloadsScreen(pc, jobs)
+                tab == 1 -> SearchScreen(pc) { opened = it to emptySet() }
+                else -> MissingScreen(pc) { s, seasons -> opened = s to seasons }
+            }
+        }
+    }
+    if (asking) {
+        AlertDialog(
+            onDismissRequest = { asking = false },
+            title = { Text(stringResource(R.string.paired_with, pc.name)) },
+            text = { Text(stringResource(R.string.unpair_text, pc.name)) },
+            confirmButton = { TextButton({ asking = false; unpair() }) { Text(stringResource(R.string.unpair)) } },
+            dismissButton = { TextButton({ asking = false }) { Text(stringResource(R.string.cancel)) } },
+        )
+    }
+}
