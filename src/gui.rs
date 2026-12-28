@@ -752,7 +752,7 @@ fn hunt_seasons(
                     crate::log(&format!("hunt {} S{season:02}: {} found", show.name, found.len()));
                     for r in &found {
                         let why = episodist::release::why_not(r, &show.name, show.language.as_deref(), season, &numbers, &loose).unwrap_or_else(|| "candidate".into());
-                        crate::log(&format!("  {} [{} MB, {} seeders] {why}", r.title, r.size / 1_000_000, r.seeders.unwrap_or(-1)));
+                        crate::log(&format!("  {} [{} MB, {} seeders, hash {:?}] {why}", r.title, r.size / 1_000_000, r.seeders.unwrap_or(-1), r.info_hash));
                     }
                     let mut choice = episodist::release::choose(&found, &show.name, show.language.as_deref(), season, &numbers, &prefs, groups.get(&season).map(String::as_str));
                     // nothing whole in an allowed quality: the best there is (said as a doubt)

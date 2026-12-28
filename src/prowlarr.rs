@@ -185,7 +185,7 @@ impl Prowlarr {
         let add = |list: Vec<Release>, found: &mut Vec<Release>| {
             for r in list {
                 let same = |x: &Release| match (&x.info_hash, &r.info_hash) {
-                    (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => a.eq_ignore_ascii_case(b),
+                    (Some(a), Some(b)) if !a.trim().is_empty() && !b.trim().is_empty() => a.eq_ignore_ascii_case(b) && x.size == r.size,
                     _ => x.title == r.title,
                 };
                 if !found.iter().any(same) {

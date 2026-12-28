@@ -257,8 +257,10 @@ pub fn candidates(found: &[Release], show: &str, original: Option<&str>, season:
     let mut seen = BTreeSet::new();
     found
         .iter()
-        .filter(|r| match r.info_hash.as_deref() {
-            Some(h) => seen.insert(h.to_lowercase()),
+        // the same torrent from several sources once: the same hash and size (a source that
+        // gives one hash, or none, for all its releases would make them one)
+        .filter(|r| match r.info_hash.as_deref().filter(|h| !h.trim().is_empty()) {
+            Some(h) => seen.insert((h.to_lowercase(), r.size)),
             None => true,
         })
         .filter_map(|r| {
