@@ -8055,8 +8055,8 @@ impl Component for RenameWindow {
                     FontIcon::new().glyph("\u{E8B7}").font_size(32.0).opacity(0.5),
                     TextBlock::new()
                         .text(tr(
-                            "Přetáhněte sem složky nebo soubory se seriály,\nnebo použijte tlačítko Přidat složku…",
-                            "Drop folders or files with shows here,\nor add them with Add folder…",
+                            "Přetáhněte sem složky a soubory se seriály, nebo torrenty.\nMagnet odkaz vložte Ctrl+V.",
+                            "Drop folders and files with shows here, or torrents.\nPaste a magnet link with Ctrl+V.",
                         ))
                         .text_alignment(TextAlignment::Center)
                         .opacity(0.7),
