@@ -1455,6 +1455,8 @@ enum Msg {
     ProwlarrState(String),
     /// A web page opened in the browser
     OpenLink(&'static str),
+    /// A page a source gave (a release's): opened when it is a web page
+    OpenUrl(String),
     ProwlarrUrl(String),
     ProwlarrKey(String),
     Quality(&'static str, bool),
@@ -4339,16 +4341,58 @@ impl RenameWindow {
                             let labels: Vec<String> = options.iter().map(label).collect();
                             let at = options.iter().position(|o| *o == option);
                             let picks: Vec<(String, String)> = options.iter().map(|o| (o.group.clone(), o.quality.clone())).collect();
+                            // ↗ by the list: the release's page at its source (one release: opened;
+                            // several, an episode each: a list of them)
+                            let mut pages: Vec<(String, String)> = Vec::new();
+                            for (_, c) in &taken {
+                                if let Some(u) = c.release.info_url.clone().filter(|u| u.starts_with("http"))
+                                    && !pages.iter().any(|(t, _)| *t == c.release.title)
+                                {
+                                    pages.push((c.release.title.clone(), u));
+                                }
+                            }
+                            let link: View = match pages.len() {
+                                0 => Border::new().into(),
+                                1 => {
+                                    let url = pages[0].1.clone();
+                                    Button::new()
+                                        .style(ButtonStyle::Subtle)
+                                        .padding(Thickness::new(8.0, 6.0, 8.0, 6.0))
+                                        .content(FontIcon::new().glyph("\u{E8A7}").font_size(14.0))
+                                        .on_click(context.callback(move |()| Msg::OpenUrl(url.clone())))
+                                        .tip(format!("{}\n{}", tr("Stránka vydání u zdroje", "The release's page at its source"), pages[0].0))
+                                        .into()
+                                }
+                                _ => {
+                                    let items: Vec<MenuItem> = pages.iter().enumerate().map(|(i, (t, _))| MenuItem::item(i, t.clone())).collect();
+                                    let urls: Vec<String> = pages.iter().map(|(_, u)| u.clone()).collect();
+                                    Button::new()
+                                        .style(ButtonStyle::Subtle)
+                                        .padding(Thickness::new(8.0, 6.0, 8.0, 6.0))
+                                        .content(FontIcon::new().glyph("\u{E8A7}").font_size(14.0))
+                                        .tip(tr("Stránky vydání u zdroje", "The releases' pages at their source"))
+                                        .menu(Menu::new(items, context.callback(move |key: Key| match (0..urls.len()).find(|i| key == Key::from(*i)) {
+                                            Some(i) => Msg::OpenUrl(urls[i].clone()),
+                                            None => Msg::Nothing,
+                                        })))
+                                        .into()
+                                }
+                            };
                             parts.push(
-                                ComboBox::new()
+                                Grid::new()
+                                    .columns([GridLength::STAR, GridLength::Pixel(36.0)])
                                     .margin(Thickness::new(28.0, -4.0, 0.0, 0.0))
-                                    .horizontal_alignment(HorizontalAlignment::Stretch)
-                                    .items_source(labels)
-                                    .selected_index(at)
-                                    .on_selection_changed(context.callback(move |i: Option<usize>| match i.and_then(|i| picks.get(i)) {
-                                        Some((g, q)) => Msg::NewShowPickRelease(season, g.clone(), q.clone()),
-                                        None => Msg::Nothing,
-                                    }))
+                                    .children((
+                                        ComboBox::new()
+                                            .horizontal_alignment(HorizontalAlignment::Stretch)
+                                            .items_source(labels)
+                                            .selected_index(at)
+                                            .on_selection_changed(context.callback(move |i: Option<usize>| match i.and_then(|i| picks.get(i)) {
+                                                Some((g, q)) => Msg::NewShowPickRelease(season, g.clone(), q.clone()),
+                                                None => Msg::Nothing,
+                                            })),
+                                        Border::new().grid_column(1).horizontal_alignment(HorizontalAlignment::Right).vertical_alignment(VerticalAlignment::Center).content(link),
+                                    ))
                                     .into(),
                             );
                             let lacking: Vec<String> = missing.iter().map(|m| m.episode).filter(|e| !taken.iter().any(|(t, _)| t == e)).map(|e| e.to_string()).collect();
@@ -4416,7 +4460,8 @@ impl RenameWindow {
                 Grid::new().width(460.0).rows([GridLength::Auto, GridLength::Auto]).children((
                     ScrollViewer::new()
                         .max_height((self.height - 200.0).max(160.0))
-                        .content(StackPanel::new().spacing(10.0).children(parts)),
+                        // (room on the right for the scroll bar, drawn over the content)
+                        .content(StackPanel::new().spacing(10.0).margin(Thickness::new(0.0, 0.0, 16.0, 0.0)).children(parts)),
                     Grid::new()
                         .columns([GridLength::STAR, GridLength::Auto])
                         .margin(Thickness::new(0.0, 16.0, 0.0, 0.0))
@@ -5599,6 +5644,12 @@ impl Component for RenameWindow {
             Msg::ProwlarrState(s) => self.prowlarr_state = Some(s),
             Msg::OpenLink(url) => {
                 let _ = std::process::Command::new("explorer").arg(url).spawn();
+            }
+            // (from a source: only a web page, never a file or a program)
+            Msg::OpenUrl(url) => {
+                if url.starts_with("https://") || url.starts_with("http://") {
+                    let _ = std::process::Command::new("explorer").arg(url).spawn();
+                }
             }
             Msg::Autostart(on) => {
                 let done = if on { crate::autostart::enable() } else { crate::autostart::disable() };
