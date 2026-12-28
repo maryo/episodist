@@ -75,4 +75,9 @@
     <string name="has_missing_all">obsahuje všechny chybějící</string>
     <string name="has_missing_of">obsahuje %1$d z %2$d chybějících</string>
     <string name="same_as_yours">stejné jako vaše díly</string>
+    <string name="picture_poor">kvalita obrazu: slabá</string>
+    <string name="picture_good">kvalita obrazu: dobrá</string>
+    <string name="picture_very_good">kvalita obrazu: velmi dobrá</string>
+    <string name="picture_excellent">kvalita obrazu: výborná</string>
+    <string name="picture_needlessly_big">zbytečně velký soubor</string>
 </resources>

@@ -302,6 +302,15 @@ private fun optionDetail(o: Option, of: Int): String {
     if (o.same) parts.add(0, stringResource(R.string.same_as_yours))
     o.seeders?.let { n -> parts += pluralStringResource(if (o.several) R.plurals.min_seeders_n else R.plurals.seeders_n, n.toInt(), n.toInt()) }
     o.perEpisode?.let { parts += stringResource(R.string.per_episode, size(it)) }
+    // how good its picture likely is (by its bit rate, the codec counted in)
+    when (o.picture) {
+        "poor" -> R.string.picture_poor
+        "good" -> R.string.picture_good
+        "very_good" -> R.string.picture_very_good
+        "excellent" -> R.string.picture_excellent
+        "needlessly_big" -> R.string.picture_needlessly_big
+        else -> null
+    }?.let { parts += stringResource(it) }
     return parts.joinToString(" · ")
 }
 

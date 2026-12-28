@@ -34,6 +34,8 @@ pub struct SeasonOption {
     pub count: usize,
     /// Its average size an episode (bytes; None: not known)
     pub per_episode: Option<i64>,
+    /// How good its picture likely is (by its bit rate; None: its size not known)
+    pub picture: Option<crate::release::Picture>,
     /// The fewest seeders of its releases (None: not known), and whether it is several releases
     pub seeders: Option<i64>,
     pub several: bool,
@@ -84,7 +86,10 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
         let sizes_known = !taken.is_empty() && taken.iter().all(|t| t.release.size > 0);
         let per_episode = (sizes_known && count > 0).then(|| taken.iter().map(|t| t.release.size).sum::<i64>() / count as i64);
         let seeders = taken.iter().filter_map(|t| t.release.seeders).min();
-        out.push(SeasonOption { group: g, quality: kind, desc, count, per_episode, seeders, several: taken.len() > 1 });
+        // how good its picture is: its releases' bit rates against the ideal one, on average
+        let rates: Vec<f64> = taken.iter().filter_map(|t| Some(t.video_mbps(prefs.runtime)? / t.ideal_mbps())).collect();
+        let picture = (!rates.is_empty() && rates.len() == taken.len()).then(|| crate::release::Picture::of(rates.iter().sum::<f64>() / rates.len() as f64));
+        out.push(SeasonOption { group: g, quality: kind, desc, count, per_episode, picture, seeders, several: taken.len() > 1 });
     }
     // more episodes first, then as ranked (an allowed quality, the preferences)
     out.sort_by_key(|o| std::cmp::Reverse(o.count));

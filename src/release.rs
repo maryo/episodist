@@ -377,37 +377,82 @@ pub struct Candidate {
     pub per_episode: i64,
 }
 
+/// How good a picture likely is, by its bit rate against the ideal for its resolution (the
+/// codec counted in), as said to people.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Picture {
+    Poor,
+    Good,
+    VeryGood,
+    Excellent,
+    /// Over twice the ideal: room taken for what can hardly be seen (a remux)
+    NeedlesslyBig,
+}
+
+impl Picture {
+    /// From the bit rate over the ideal one.
+    pub fn of(ratio: f64) -> Picture {
+        match ratio {
+            r if r < 0.5 => Picture::Poor,
+            r if r < 0.75 => Picture::Good,
+            r if r < 0.95 => Picture::VeryGood,
+            r if r <= 2.0 => Picture::Excellent,
+            _ => Picture::NeedlesslyBig,
+        }
+    }
+}
+
 impl Candidate {
-    /// How good its picture is likely to be, by its bit rate (its size an episode over the
-    /// episode's length), counted as H.264 (H.265 needs about 1.6 times fewer bits for the same,
-    /// AV1 about 2 times), for its resolution: 2 very good, 1 good (or not known), 0 poor.
-    pub fn band(&self, runtime: Option<u32>) -> i64 {
+    /// Its picture's bit rate, as H.264 would need for the same (H.265 about 1.6 times fewer
+    /// bits, AV1 about 2 times), Mb/s: its size an episode over the episode's length, less what
+    /// its sound tracks besides the first take (several: about 0.7 Mb/s each, a 5.1 track).
+    /// None: its size not known.
+    pub fn video_mbps(&self, runtime: Option<u32>) -> Option<f64> {
         if self.per_episode <= 0 {
-            return 1;
+            return None;
         }
         let seconds = f64::from(runtime.filter(|m| *m > 0).unwrap_or(45)) * 60.0;
-        let mbps = self.per_episode as f64 * 8.0 / seconds / 1e6;
-        let as_h264 = mbps
-            * match self.info.codec {
-                Some("H.265") => 1.6,
-                Some("AV1") => 2.0,
-                _ => 1.0,
-            };
-        // (Mb/s as H.264 under which it is poor, over which very good)
-        let (poor, very_good) = match self.info.quality {
-            Some("2160p") => (8.0, 20.0),
-            Some("1440p") => (4.0, 10.0),
-            Some("720p") => (1.0, 2.5),
-            Some("576p") | Some("480p") => (0.6, 1.5),
-            _ => (2.0, 5.0),
-        };
-        if as_h264 < poor {
-            0
-        } else if as_h264 > very_good {
-            2
-        } else {
-            1
+        let all = self.per_episode as f64 * 8.0 / seconds / 1e6;
+        // (MULTi, DUAL: at least one track besides; languages named: one each besides the first)
+        let extra = if self.info.multi { self.info.languages.len().saturating_sub(1).max(1) } else { 0 };
+        let video = (all - 0.7 * extra as f64).max(all * 0.5);
+        Some(
+            video
+                * match self.info.codec {
+                    Some("H.265") => 1.6,
+                    Some("AV1") => 2.0,
+                    _ => 1.0,
+                },
+        )
+    }
+
+    /// The bit rate (as H.264, Mb/s) at which its resolution looks as good as it gets: more
+    /// takes room and shows little (2.7 GB for 45 minutes of 1080p).
+    pub fn ideal_mbps(&self) -> f64 {
+        match self.info.quality {
+            Some("2160p") => 25.0,
+            Some("1440p") => 14.0,
+            Some("720p") => 4.0,
+            Some("576p") | Some("480p") => 2.0,
+            _ => 8.0,
         }
+    }
+
+    /// How good its picture is likely to be (higher is better), in tenths of the ideal bit
+    /// rate: more is better up to the ideal; over it alike (a smaller one then as good), over
+    /// twice it (a remux, 30 GB an episode) worse the bigger. Not known: as 0.6 of the ideal.
+    /// (Steps of a tenth: ones about as big are alike, their seeders decide.)
+    pub fn picture(&self, runtime: Option<u32>) -> i64 {
+        let r = self.video_mbps(runtime).map_or(0.6, |m| m / self.ideal_mbps());
+        let s = if r <= 1.0 {
+            r
+        } else if r <= 2.0 {
+            1.0
+        } else {
+            1.0 - (r - 2.0) * 0.5
+        };
+        (s * 10.0).round() as i64
     }
 }
 
@@ -497,7 +542,7 @@ pub fn why_not(r: &Release, show: &str, original: Option<&str>, season: u32, wan
 
 /// How good a candidate is within its quality (higher is better): one that comes (enough
 /// seeders) first; then the group wanted (the library's), how good its picture is by its bit
-/// rate (see `Candidate::band`), codec (with its bit depth, as listed), source, preferred
+/// rate (see `Candidate::picture`), codec (with its bit depth, as listed), source, preferred
 /// groups, original sound, seeders.
 type Score = (bool, bool, i64, i64, i64, i64, bool, i64);
 
@@ -519,7 +564,7 @@ fn score(c: &Candidate, prefs: &Prefs, group: Option<&str>) -> Score {
         // (seeders unknown: taken as coming)
         c.release.seeders.is_none() || seeders >= prefs.min_seeders,
         group.is_some_and(|want| g.is_some_and(|g| g.eq_ignore_ascii_case(want))),
-        c.band(prefs.runtime),
+        c.picture(prefs.runtime),
         codec_rank(&prefs.codecs, &c.info),
         source_rank(&prefs.sources, c.info.source),
         rank(&prefs.groups, g),
@@ -772,6 +817,31 @@ mod tests {
                 // NTb has both: kept for both, though FLUX has more seeders for episode 2
                 assert_eq!(groups, vec![(1, "NTb".into()), (2, "NTb".into())]);
             }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn picture_by_bit_rate() {
+        // (Tulsa King S04E10: Amazon's 1.7 GB against SkyShowtime's MULTi 2.8 GB with more
+        // sound tracks: the bigger picture wins though it has fewer seeders)
+        let prefs = Prefs { runtime: Some(45), ..Prefs::default() };
+        let found = vec![
+            rel("Tulsa.King.S04E10.1080p.AMZN.WEB-DL.DDP5.1.H.264-GeneMige", 1739, 60),
+            rel("Tulsa.King.S04E10.MULTi.1080p.SKTS.WEB-DL.H.264.DDP5.1.Atmos-K83", 2780, 49),
+        ];
+        match choose(&found, "Tulsa King", Some("English"), 4, &[10], &prefs, None) {
+            Choice::Picked { episodes, .. } => assert_eq!(episodes[0].1.info.group.as_deref(), Some("K83")),
+            other => panic!("{other:?}"),
+        }
+        // over the ideal: alike, the seeders decide; a remux (10 times it): last
+        let found = vec![
+            rel("Show.S01E01.1080p.WEB-DL.H264-BIG", 4000, 20),
+            rel("Show.S01E01.1080p.WEB-DL.H264-FINE", 3000, 80),
+            rel("Show.S01E01.1080p.BluRay.REMUX.H264-HUGE", 30000, 200),
+        ];
+        match choose(&found, "Show", Some("English"), 1, &[1], &prefs, None) {
+            Choice::Picked { episodes, .. } => assert_eq!(episodes[0].1.info.group.as_deref(), Some("FINE")),
             other => panic!("{other:?}"),
         }
     }

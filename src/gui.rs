@@ -5080,6 +5080,17 @@ impl RenameWindow {
                                 if let Some(b) = o.per_episode {
                                     more.push_str(&format!(", ~{} {}", size_text(b), tr("na díl", "an episode")));
                                 }
+                                // (how good its picture likely is: by its bit rate)
+                                if let Some(p) = o.picture {
+                                    use episodist::release::Picture;
+                                    more.push_str(&format!(", {}", match p {
+                                        Picture::Poor => tr("kvalita obrazu: slabá", "picture quality: poor"),
+                                        Picture::Good => tr("kvalita obrazu: dobrá", "picture quality: good"),
+                                        Picture::VeryGood => tr("kvalita obrazu: velmi dobrá", "picture quality: very good"),
+                                        Picture::Excellent => tr("kvalita obrazu: výborná", "picture quality: excellent"),
+                                        Picture::NeedlesslyBig => tr("zbytečně velký soubor", "needlessly big file"),
+                                    }));
+                                }
                                 match o.group.strip_prefix('=') {
                                     // without a group: no group said, only what it is
                                     // (two such looking the same: told apart by their names)

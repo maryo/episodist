@@ -75,4 +75,9 @@
     <string name="has_missing_all">has all the missing ones</string>
     <string name="has_missing_of">has %1$d of the %2$d missing</string>
     <string name="same_as_yours">same as your episodes</string>
+    <string name="picture_poor">picture quality: poor</string>
+    <string name="picture_good">picture quality: good</string>
+    <string name="picture_very_good">picture quality: very good</string>
+    <string name="picture_excellent">picture quality: excellent</string>
+    <string name="picture_needlessly_big">needlessly big file</string>
 </resources>
