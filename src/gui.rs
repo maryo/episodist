@@ -4450,6 +4450,11 @@ impl RenameWindow {
         }
         self.job_shows.insert(show.id, show.name.clone());
         self.new_show = None;
+        // its seasons shown in the window at once (their episodes as they come)
+        let mut dirs: Vec<PathBuf> = jobs.iter().flat_map(|j| j.targets.iter().filter_map(|t| t.stem.parent().map(Path::to_path_buf))).collect();
+        dirs.sort();
+        dirs.dedup();
+        self.update(Msg::DownloadsOpened(Arc::new(Mutex::new(Some((show.clone(), dirs))))), context);
         let report = context.completion();
         std::thread::spawn(move || {
             let sent = if ensure_agent() { episodist::queue::add(&jobs) } else { Err(anyhow::anyhow!("the downloading process cannot be started")) };
@@ -7448,7 +7453,9 @@ impl Component for RenameWindow {
             // one show: the empty fold column still has its spacing, take it back
             .margin(Thickness::new(if fold_width > 0.0 { 6.0 } else { -2.0 }, 0.0, 6.0, 0.0))
             .children(cells);
-        let body: View = if self.paths.is_empty() {
+        // (nothing open, yet downloads going: their bars, over an empty table)
+        let downloading = self.downloads.values().any(|d| d.is_running());
+        let body: View = if self.paths.is_empty() && !downloading {
             StackPanel::new()
                 .grid_row(2)
                 .spacing(8.0)
