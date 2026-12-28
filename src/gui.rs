@@ -321,6 +321,19 @@ fn retry_icon(why: &str, in_secs: u64) -> View {
 
 /// "42 %" of a download (⏸ before it when paused), with its speed, time left and peers in the
 /// tooltip.
+/// The progress of one episode of a download (its own bytes: `stem`, where it goes, without its
+/// extension); the whole download's when not told.
+fn episode_progress(g: &episodist::download::Progress, stem: Option<&Path>) -> episodist::download::Progress {
+    let mut one = g.clone();
+    if let Some(stem) = stem
+        && let Some((_, done, total)) = g.files.iter().find(|(p, _, _)| p.with_extension("") == stem)
+    {
+        one.done = *done;
+        one.total = *total;
+    }
+    one
+}
+
 fn progress_text(g: &episodist::download::Progress) -> View {
     let percent = format!("{:.0} %", (g.done as f64 * 100.0 / g.total.max(1) as f64).floor());
     let left = match g.eta() {
@@ -7252,7 +7265,7 @@ impl Component for RenameWindow {
                                 .margin(Thickness::new(indent, 0.0, 0.0, 0.0)),
                         ));
                         let icon = match state {
-                            Downloading::Going(g) if !g.metadata => Some(progress_text(g)),
+                            Downloading::Going(g) if !g.metadata => Some(progress_text(&episode_progress(g, self.download_info.get(&k).map(|(_, t)| t.as_path())))),
                             Downloading::Going(_) => Some(ring(tr("Načítání obsahu torrentu…", "Getting the torrent's description…"))),
                             Downloading::Retrying { why, in_secs } => Some(retry_icon(why, *in_secs)),
                             _ if self.download_paused(k) => Some(glyph_text("\u{E769}", 12.0, ThemeBrush::PrimaryText.into()).opacity(0.6).tip(tr("Pozastaveno (čeká na řadu)", "Paused (waiting for its turn)"))),
@@ -7353,7 +7366,7 @@ impl Component for RenameWindow {
                                     (Some(Downloading::Waiting), _) if self.download_paused(k) => Some(glyph_text("\u{E769}", 12.0, ThemeBrush::PrimaryText.into()).opacity(0.6).tip(tr("Pozastaveno (čeká na řadu)", "Paused (waiting for its turn)"))),
                                     (Some(Downloading::Waiting), _) => Some(ring(tr("Čeká na řadu", "Waiting for its turn"))),
                                     (Some(Downloading::Going(g)), _) if g.metadata => Some(ring(tr("Načítání obsahu torrentu…", "Getting the torrent's description…"))),
-                                    (Some(Downloading::Going(g)), _) => Some(progress_text(g)),
+                                    (Some(Downloading::Going(g)), _) => Some(progress_text(&episode_progress(g, self.download_info.get(&k).map(|(_, t)| t.as_path())))),
                                     (Some(Downloading::Cancelled), _) => Some(ring(tr("Rušení…", "Cancelling…"))),
                                     (Some(Downloading::Done), _) => mark(vec![(Level::Fine, tr("Staženo", "Downloaded").into())], false),
                                     (Some(Downloading::Failed(why)), _) => mark(vec![(Level::Warning, note_text(why))], false),

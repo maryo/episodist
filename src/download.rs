@@ -56,6 +56,9 @@ pub struct Progress {
     pub paused: bool,
     /// The videos that can be played already (their start and end there, under their names)
     pub playable: Vec<PathBuf>,
+    /// Each file wanted: where it goes, its bytes there and all of them
+    #[serde(default)]
+    pub files: Vec<(PathBuf, i64, i64)>,
 }
 
 impl Progress {
@@ -486,6 +489,10 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
                 metadata: false,
                 paused,
                 playable: playable.clone(),
+                files: {
+                    let have = handle.file_progress(true).unwrap_or_default();
+                    picked.iter().map(|(i, to)| (to.clone(), have.get(*i as usize).copied().unwrap_or(0), files[*i as usize].1)).collect()
+                },
             });
         }
         if done >= total {
