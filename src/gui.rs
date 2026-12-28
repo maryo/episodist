@@ -450,9 +450,10 @@ fn season_options(hunt: &Hunt, season: u32, prefs: &episodist::release::Prefs) -
     let ranked = episodist::release::ranked(found, show, language.as_deref(), season, &numbers, &episodist::release::any_quality(prefs));
     let mut out: Vec<SeasonOption> = Vec::new();
     for c in &ranked {
-        // (a release without a group in its name: its own option, "" for the group)
+        // (a release without a group in its name: an option of its own, not lumped with other
+        // such ones: "=" and its name for the group)
         let Some(q) = c.info.quality else { continue };
-        let g = c.info.group.clone().unwrap_or_default();
+        let g = c.info.group.clone().unwrap_or_else(|| format!("={}", c.release.title));
         // (one group's releases of another source or codec: another option)
         let kind = kind_of(c);
         if out.iter().any(|o| o.group.eq_ignore_ascii_case(&g) && o.quality == kind) {
@@ -469,7 +470,11 @@ fn season_options(hunt: &Hunt, season: u32, prefs: &episodist::release::Prefs) -
 }
 
 fn same_option(c: &episodist::release::Candidate, group: &str, kind: &str) -> bool {
-    kind_of(c) == kind && c.info.group.as_deref().unwrap_or("").eq_ignore_ascii_case(group)
+    match group.strip_prefix('=') {
+        // a release without a group: itself
+        Some(title) => c.info.group.is_none() && c.release.title == title,
+        None => kind_of(c) == kind && c.info.group.as_deref().is_some_and(|g| g.eq_ignore_ascii_case(group)),
+    }
 }
 
 /// A candidate's quality, source and codec ("1080p|WEB-DL|H.264"): with its group, an option.
@@ -4397,8 +4402,15 @@ impl RenameWindow {
                             episodes_to_get += taken.len();
                             // the release: the season's others to choose from
                             let label = |o: &SeasonOption| {
-                                let group = if o.group.is_empty() { tr("bez skupiny", "no group") } else { o.group.as_str() };
-                                format!("{group} ({}), {} {} {}", o.desc, o.count, tr("z", "of"), episodes_of(missing.len()))
+                                match o.group.strip_prefix('=') {
+                                    // without a group: no group said, only what it is
+                                    // (two such looking the same: told apart by their names)
+                                    Some(title) if options.iter().filter(|x| x.group.starts_with('=') && x.desc == o.desc).count() > 1 => {
+                                        format!("{} – {title}, {} {} {}", o.desc, o.count, tr("z", "of"), episodes_of(missing.len()))
+                                    }
+                                    Some(_) => format!("{}, {} {} {}", o.desc, o.count, tr("z", "of"), episodes_of(missing.len())),
+                                    None => format!("{} ({}), {} {} {}", o.group, o.desc, o.count, tr("z", "of"), episodes_of(missing.len())),
+                                }
                             };
                             // (a usual drop-down: in a dialog it need not blend in)
                             let labels: Vec<String> = options.iter().map(label).collect();
