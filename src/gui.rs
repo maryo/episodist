@@ -5082,12 +5082,13 @@ impl Component for RenameWindow {
             Msg::FindMissing(sections) => self.find_missing(&sections, context),
             Msg::Hunted(slot) => {
                 if let Some(((show, season), hunt)) = take(&slot) {
-                    // sure ones checked by themselves; the others when the user says so
+                    // every episode a release was found for is checked (the preferences only order
+                    // the releases and warn)
                     if let Hunt::Done { missing, .. } = &hunt {
                         for m in missing {
                             let k = (show, season, m.episode);
                             self.hunt_pick.remove(&k);
-                            if self.hunt_taken(&hunt, k).is_some_and(|(_, doubts)| doubts.is_empty()) {
+                            if self.hunt_taken(&hunt, k).is_some() {
                                 self.hunt_on.insert(k);
                             } else {
                                 self.hunt_on.remove(&k);
@@ -6848,9 +6849,9 @@ impl Component for RenameWindow {
                                     (Some(Downloading::Cancelled), _) => Some(ring(tr("Rušení…", "Cancelling…"))),
                                     (Some(Downloading::Done), _) => mark(vec![(Level::Fine, tr("Staženo", "Downloaded").into())], false),
                                     (Some(Downloading::Failed(why)), _) => mark(vec![(Level::Warning, note_text(why))], false),
-                                    (None, Some((_, d))) if d.is_empty() => mark(vec![(Level::Fine, tr("Vydání odpovídá nastavení, stáhne se bez dotazu.", "Chosen by your preferences: downloaded without asking.").into())], false),
-                                    (None, Some((_, d))) => mark(vec![(Level::Warning, format!("{}\n{}", tr("Vydání neodpovídá nastavení:", "Not sure, choose the release:"), d.iter().map(doubt_text).collect::<Vec<_>>().join("\n")))], false),
-                                    (None, None) => mark(vec![(Level::Warning, tr("Žádné vydání neodpovídá nastavení (kvalita, zvuk).", "No release meets the rules (quality, sound).").into())], false),
+                                    (None, Some((_, d))) if d.is_empty() => None,
+                                    (None, Some((_, d))) => mark(vec![(Level::Warning, format!("{}\n{}", tr("Vydání neodpovídá nastavení:", "The release does not match the settings:"), d.iter().map(doubt_text).collect::<Vec<_>>().join("\n")))], false),
+                                    (None, None) => mark(vec![(Level::Warning, tr("Nenalezeno", "Not found").into())], false),
                                 };
                                 cells.push(details(row, &[], None, None, icon));
                                 // on the right: its name and place by the format (with how far it is)
