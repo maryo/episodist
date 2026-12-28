@@ -211,6 +211,12 @@ impl WinUiAdapter {
                     .ui_element(target)?
                     .cast::<native::IButton>()?
                     .SetFlyout(None::<&native::FlyoutBase>)?,
+                // EPISODIST: a split button's menu is its arrow's
+                ObjectType::SplitButton => {
+                    if let Some(Handle::Generated(GeneratedHandle::SplitButton(control))) = self.handles.get(&target) {
+                        control.value.SetFlyout(None::<&native::FlyoutBase>)?;
+                    }
+                }
                 ObjectType::MenuBarItem => {
                     let Some(Handle::Generated(GeneratedHandle::MenuBarItem(item))) =
                         self.handles.get(&target)
@@ -268,7 +274,16 @@ impl WinUiAdapter {
                 revision,
             )?;
             let element = self.ui_element(target)?;
-            if matches!(kind, ObjectType::Button | ObjectType::DropDownButton) {
+            // EPISODIST: a button's menu drops down under it, as menus do (not up); a split
+            // button's is its arrow's
+            if matches!(kind, ObjectType::Button | ObjectType::DropDownButton | ObjectType::SplitButton) {
+                flyout.cast::<native::IFlyoutBase>()?.SetPlacement(native::FlyoutPlacementMode::BottomEdgeAlignedRight)?;
+            }
+            if kind == ObjectType::SplitButton {
+                if let Some(Handle::Generated(GeneratedHandle::SplitButton(control))) = self.handles.get(&target) {
+                    control.value.SetFlyout(&flyout)?;
+                }
+            } else if matches!(kind, ObjectType::Button | ObjectType::DropDownButton) {
                 element.cast::<native::IButton>()?.SetFlyout(&flyout)?;
             } else {
                 element.SetContextFlyout(&flyout)?;

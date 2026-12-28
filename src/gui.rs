@@ -218,10 +218,6 @@ fn given_release(given: &Given) -> Result<(String, episodist::prowlarr::Release)
     }
 }
 
-/// A magnet, 16 px, drawn for it (after Phosphor Icons' "magnet-straight", MIT): its straight
-/// lines 1 px on whole pixels (sharp), only the arcs smoothed; 14 px high, as the font icons at 14.
-const MAGNET_ICON: &str = "M3,1 H7 V10 A1,1,0,0,0,9,10 V1 H13 V10 A5,5,0,0,1,3,10 Z M4,2 V10 A4,4,0,0,0,12,10 V2 H10 V10 A2,2,0,0,1,6,10 V2 Z M4,4 H6 V5 H4 Z M10,4 H12 V5 H10 Z";
-
 /// The system's dialog to pick a .torrent; None when cancelled.
 fn pick_torrent() -> Option<PathBuf> {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
@@ -6681,28 +6677,9 @@ impl Component for RenameWindow {
         // no heading: the window's title says Episodist, the buttons stand on the right
         // (a narrow window: their icons only, the names in tooltips)
         // (with "Undo renaming" there is one button more)
-        let narrow = self.width < if self.last_renamed > 0 { 900.0 } else { 720.0 };
+        let narrow = self.width < 720.0;
         context.on_window_size(context.callback(|s: WindowSize| Msg::Size(s.width, s.height)));
         let mut header_parts: Vec<View> = Vec::new();
-        // Undo the last renaming (kept between runs).
-        if self.last_renamed > 0 {
-            header_parts.push(
-                Button::new()
-                    .grid_column(2)
-                    .content(StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((
-                        FontIcon::new().glyph("\u{E7A7}").font_size(14.0),
-                        TextBlock::new().text(tr("Vrátit změny", "Undo changes")),
-                    )))
-                    .is_enabled(!self.loading && !self.moving && self.save_task.is_none())
-                    .on_click(context.callback(|()| Msg::Undo))
-                    .tip(format!(
-                        "{} ({} {})",
-                        tr("Vrátit poslední změny (přejmenování, titulky)", "Undo the last changes (renames, subtitles)"),
-                        self.last_renamed,
-                        tr("souborů", "files")
-                    )),
-            );
-        }
         // A button with an icon and its name; in a narrow window just the icon, the name in a tooltip.
         let tool = |column: i32, glyph: &'static str, label: &'static str, tip: Option<&'static str>, enabled: bool, msg: fn() -> Msg| -> View {
             let button = Button::new()
@@ -6728,60 +6705,73 @@ impl Component for RenameWindow {
             !self.loading && !self.moving,
             || Msg::Browse,
         ));
-        if !self.paths.is_empty() {
-            // Ask TVmaze again: answers are kept between runs (an hour to a week).
-            header_parts.push(tool(
-                4,
-                "\u{E72C}",
-                tr("Načíst z TVmaze", "Reload from TVmaze"),
-                Some(tr(
-                    "Znovu načíst seriály a díly z TVmaze, jinak se pamatují hodinu až týden [F5]",
-                    "Load the shows and episodes from TVmaze again, otherwise kept for an hour to a week [F5]",
-                )),
-                !self.loading && !self.moving && self.engine.is_some(),
-                || Msg::Refresh,
-            ));
-            // Empty the window, to start again with other folders.
-            header_parts.push(tool(5, "\u{E894}", tr("Vyprázdnit", "Empty"), None, !self.loading && !self.moving, || Msg::Clear));
-        }
-        // Downloads: a show found (the button; when Prowlarr is on); a torrent (its arrow: a
-        // .torrent, a link); an icon by Settings'
+        // Downloads, one button: a show found (the button; when Prowlarr is on), a torrent from a
+        // file or a link (its arrow)
         {
-            let item = |glyph: &str, text: &str, msg: fn() -> Msg| -> View {
-                Button::new()
-                    .style(ButtonStyle::Subtle)
-                    .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .horizontal_content_alignment(HorizontalAlignment::Left)
-                    .padding(Thickness::new(10.0, 6.0, 10.0, 6.0))
-                    .content(StackPanel::new().orientation(Orientation::Horizontal).spacing(10.0).children((FontIcon::new().glyph(glyph).font_size(14.0), TextBlock::new().text(text))))
-                    .on_click(context.callback(move |()| msg()))
-                    .into()
+            let torrents = || {
+                Menu::new(
+                    vec![MenuItem::item("file", tr("Otevřít soubor .torrent…", "Open a .torrent file…")), MenuItem::item("link", tr("Vložit odkaz ze schránky (Ctrl+V)", "Paste a link from the clipboard (Ctrl+V)"))],
+                    context.callback(|k: Key| if k == Key::from("file") { Msg::TorrentPick } else { Msg::TorrentPaste }),
+                )
             };
-            let torrents = Flyout::rich(
-                StackPanel::new().spacing(2.0).children(vec![
-                    item("\u{E8E5}", tr("Otevřít soubor .torrent…", "Open a .torrent file…"), || Msg::TorrentPick),
-                    item("\u{E71B}", tr("Vložit odkaz ze schránky (Ctrl+V)", "Paste a link from the clipboard (Ctrl+V)"), || Msg::TorrentPaste),
-                ] as Vec<View>),
-            )
-            .placement(FlyoutPlacement::Bottom);
-            // a show found and downloaded (when Prowlarr is on): ⤓, a click
+            let label = |text: &'static str| {
+                StackPanel::new().orientation(Orientation::Horizontal).spacing(if narrow { 0.0 } else { 8.0 }).children((FontIcon::new().glyph("\u{E896}").font_size(14.0), TextBlock::new().text(if narrow { "" } else { text })))
+            };
             if self.torrents_on() {
                 header_parts.push(
-                    Button::new()
-                        .content(StackPanel::new().orientation(Orientation::Horizontal).children((FontIcon::new().glyph("\u{E896}").font_size(14.0), TextBlock::new().text(""))))
+                    SplitButton::new()
+                        .content(label(tr("Stáhnout…", "Download…")))
                         .on_click(context.callback(|()| Msg::NewShowOpen))
                         .is_enabled(!self.moving)
-                        .tip(tr("Stáhnout seriál…", "Download a show…")),
+                        .tip(tr("Najít a stáhnout seriál (šipka: torrent ze souboru nebo odkazu; soubor lze i přetáhnout do okna, odkaz vložit Ctrl+V)", "Find and download a show (the arrow: a torrent from a file or a link; a file can be dropped on the window, a link pasted with Ctrl+V)"))
+                        .menu(torrents()),
+                );
+            } else {
+                header_parts.push(
+                    DropDownButton::new()
+                        .content(label(tr("Stáhnout torrent", "Download a torrent")))
+                        .is_enabled(!self.moving)
+                        .tip(tr("Torrent ze souboru nebo odkazu (soubor lze i přetáhnout do okna, odkaz vložit Ctrl+V)", "A torrent from a file or a link (a file can be dropped on the window, a link pasted with Ctrl+V)"))
+                        .menu(torrents()),
                 );
             }
-            // a torrent: a magnet (Phosphor's "magnet-straight", MIT), its menu
+        }
+        // the rest, used less: ⋯ (load from TVmaze again, empty the window, undo the last renaming)
+        {
+            let idle = !self.loading && !self.moving;
+            let reload = tr("Načíst znovu z TVmaze (F5)", "Load from TVmaze again (F5)");
+            let empty = tr("Vyprázdnit okno", "Empty the window");
+            let undo = if self.last_renamed > 0 {
+                format!("{} ({} {})", tr("Vrátit poslední přejmenování", "Undo the last renaming"), self.last_renamed, tr("souborů", "files"))
+            } else {
+                tr("Vrátit poslední přejmenování", "Undo the last renaming").to_string()
+            };
+            let on = |key: &'static str, text: String, enabled: bool| if enabled { MenuItem::item(key, text) } else { MenuItem::disabled(key, text) };
+            let items = vec![
+                on("reload", reload.to_string(), idle && !self.paths.is_empty() && self.engine.is_some()),
+                on("empty", empty.to_string(), idle && !self.paths.is_empty()),
+                MenuItem::separator("sep"),
+                on("undo", undo, idle && self.save_task.is_none() && self.last_renamed > 0),
+            ];
             header_parts.push(
-                // (a plain button: square like the other icons; a click opens its menu)
                 Button::new()
-                    .content(StackPanel::new().orientation(Orientation::Horizontal).children((PathIcon::new().data(MAGNET_ICON).width(16.0).height(16.0).vertical_alignment(VerticalAlignment::Center), TextBlock::new().text(""))))
+                    .content(StackPanel::new().orientation(Orientation::Horizontal).children((FontIcon::new().glyph("\u{E712}").font_size(14.0), TextBlock::new().text(""))))
                     .is_enabled(!self.moving)
-                    .tip(tr("Torrent ze souboru nebo odkazu (soubor lze i přetáhnout do okna, odkaz vložit Ctrl+V)", "A torrent from a file or a link (a file can be dropped on the window, a link pasted with Ctrl+V)"))
-                    .flyout_with(torrents),
+                    .tip(tr("Další", "More"))
+                    .menu(Menu::new(
+                        items,
+                        context.callback(|k: Key| {
+                            if k == Key::from("reload") {
+                                Msg::Refresh
+                            } else if k == Key::from("empty") {
+                                Msg::Clear
+                            } else if k == Key::from("undo") {
+                                Msg::Undo
+                            } else {
+                                Msg::Nothing
+                            }
+                        }),
+                    )),
             );
         }
         // Settings: only an icon (not used often)
