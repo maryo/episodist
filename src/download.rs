@@ -445,6 +445,14 @@ pub fn torrent_name(bytes: &[u8]) -> Option<String> {
     Some(String::from_utf8_lossy(rest.get(colon + 1..colon + 1 + len)?).into_owned())
 }
 
+/// A .torrent's info hash (hex, as magnet links say it): the torrent itself, whatever its file
+/// is called or which trackers it lists.
+pub fn torrent_hash(bytes: &[u8]) -> Option<String> {
+    let info = rlibtorrent::TorrentInfo::from_bytes(bytes).ok()?;
+    let hash = info.info_hash();
+    hash.v1().map(|h| h.iter().map(|b| format!("{b:02x}")).collect()).or_else(|| Some(hash.to_hex().to_lowercase()))
+}
+
 /// A magnet link's name ("dn"), decoded.
 pub fn magnet_name(link: &str) -> Option<String> {
     let query = link.split_once('?')?.1;

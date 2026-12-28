@@ -198,7 +198,8 @@ fn given_release(given: &Given) -> Result<(String, episodist::prowlarr::Release)
             let bytes = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
             let name = episodist::download::torrent_name(&bytes).or_else(|| p.file_stem().map(|s| s.to_string_lossy().into_owned())).unwrap_or_default();
             let kept = episodist::download::keep_torrent(&bytes).map_err(|_| format!("{} {}", file_name(p), tr("není soubor .torrent.", "is not a .torrent file.")))?;
-            let id = kept.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            // (its info hash: the same torrent as a magnet link of it, whatever its file is called)
+            let id = episodist::download::torrent_hash(&bytes).unwrap_or_else(|| kept.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
             Ok((id, release(name, None, Some(format!("file:{}", kept.display())))))
         }
         Given::Magnet(m) if !m.trim().starts_with("magnet:") => {
@@ -256,13 +257,16 @@ fn torrent_rows(plans: &mut [GroupPlan]) {
             item.note = Some(tr("Tento díl už máte.", "You have this episode already.").to_string());
         } else if let (Some(show), Some(e), Action::Rename(_), true) = (show, &item.episode, &item.action, is_video(&item.src)) {
             if !seen.insert((show, e.season, e.episodes.clone())) {
-                item.note = Some(if virtual_ {
-                    tr("Stejný díl je i v jiném torrentu nebo složce: tento dostane číslo v názvu. Zaškrtněte ho, chcete-li oba.", "The same episode is in another torrent or folder too: this one gets a number in its name. Check it to have both.")
-                } else {
-                    tr("Stejný díl je i v jiné složce: tento dostane číslo v názvu.", "The same episode is in another folder too: this one gets a number in its name.")
+                // (a torrent's: downloaded only when checked; a file moved elsewhere for it, too:
+                // renamed where it is, it is checked, so every file is named right)
+                let moved = matches!(&item.action, Action::Rename(d) if d.parent() != item.src.parent());
+                item.note = Some(match (virtual_, moved) {
+                    (true, _) => tr("Stejný díl je i v jiném torrentu nebo složce: tento dostane číslo v názvu. Zaškrtněte ho, chcete-li oba.", "The same episode is in another torrent or folder too: this one gets a number in its name. Check it to have both."),
+                    (false, true) => tr("Stejný díl je i v jiné složce: tento dostane číslo v názvu. Přesouval by se, proto není zaškrtnutý.", "The same episode is in another folder too: this one gets a number in its name. It would be moved, so it is not checked."),
+                    (false, false) => tr("Stejný díl je i v jiné složce: tento dostane číslo v názvu.", "The same episode is in another folder too: this one gets a number in its name."),
                 }
                 .to_string());
-                if virtual_ {
+                if virtual_ || moved {
                     item.checked = false;
                 }
             }
@@ -6756,12 +6760,12 @@ impl Component for RenameWindow {
                 ] as Vec<View>),
             )
             .placement(FlyoutPlacement::Bottom);
-            let icon = || StackPanel::new().orientation(Orientation::Horizontal).children((FontIcon::new().glyph("\u{E896}").font_size(14.0), TextBlock::new().text("")));
+            let icon = || FontIcon::new().glyph("\u{E896}").font_size(14.0);
             if self.torrents_on() {
                 header_parts.push(
                     SplitButton::new()
                         // (its arrow narrower than WinUI's 32 px)
-                        .resource_overrides(ResourceOverrides::new().set("SplitButtonSecondaryButtonSize", ResourceValue::Number(24.0)))
+                        .resource_overrides(ResourceOverrides::new().set("SplitButtonSecondaryButtonSize", ResourceValue::Number(28.0)))
                         .content(icon())
                         .on_click(context.callback(|()| Msg::NewShowOpen))
                         .is_enabled(!self.moving)
