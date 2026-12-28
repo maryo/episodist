@@ -1,6 +1,6 @@
 //! The downloading process's icon in the tray: there while something downloads (how far in its
-//! tooltip), a note when an episode is downloaded; its menu opens Episodist, pauses or goes on
-//! with all, cancels all.
+//! tooltip), a note when an episode is downloaded. A double click, or its menu, brings Episodist's
+//! window up (one open: to the front; else a new one); pausing and cancelling are in the window.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use crate::agent::Shared;
@@ -17,8 +17,6 @@ use windows::core::{PCWSTR, w};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const OPEN: usize = 1;
-const PAUSE: usize = 2;
-const CANCEL: usize = 3;
 
 struct Tray {
     shared: Arc<Mutex<Shared>>,
@@ -144,38 +142,50 @@ unsafe fn tick(t: &mut Tray) {
     let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) };
 }
 
-unsafe fn menu(shared: &Arc<Mutex<Shared>>, hwnd: HWND) {
-    let (paused, keys) = {
-        let s = shared.lock().unwrap();
-        let running: Vec<_> = s.states().into_iter().filter(|j| j.status.is_running()).collect();
-        (!running.is_empty() && running.iter().all(|j| j.paused), s.running_keys())
-    };
+/// Episodist's window to the front (restored when minimized); none open: a new one.
+fn open_window() {
+    unsafe extern "system" fn find(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
+        unsafe {
+            let mut title = [0u16; 64];
+            let n = GetWindowTextW(hwnd, &mut title) as usize;
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if IsWindowVisible(hwnd).as_bool() && pid != std::process::id() && String::from_utf16_lossy(&title[..n]) == "Episodist" {
+                *(found.0 as *mut HWND) = hwnd;
+                return false.into();
+            }
+        }
+        true.into()
+    }
+    let mut found = HWND::default();
+    unsafe {
+        let _ = EnumWindows(Some(find), LPARAM(&mut found as *mut HWND as isize));
+        if !found.is_invalid() {
+            if IsIconic(found).as_bool() {
+                let _ = ShowWindow(found, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(found);
+            return;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).spawn();
+    }
+}
+
+unsafe fn menu(hwnd: HWND) {
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
-        let item = |id: usize, text: &str| {
-            let w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-            let _ = AppendMenuW(m, MF_STRING, id, PCWSTR(w.as_ptr()));
-        };
-        item(OPEN, tr("Otevřít Episodist", "Open Episodist"));
-        if !keys.is_empty() {
-            item(PAUSE, if paused { tr("Pokračovat ve stahování", "Go on downloading") } else { tr("Pozastavit stahování", "Pause the downloads") });
-            item(CANCEL, tr("Zrušit stahování", "Cancel the downloads"));
-        }
+        let w: Vec<u16> = tr("Otevřít Episodist", "Open Episodist").encode_utf16().chain(std::iter::once(0)).collect();
+        let _ = AppendMenuW(m, MF_STRING | MF_DEFAULT, OPEN, PCWSTR(w.as_ptr()));
         let mut p = POINT::default();
         let _ = GetCursorPos(&mut p);
         // (the menu closes when clicked elsewhere only when its window is in front)
         let _ = SetForegroundWindow(hwnd);
         let chosen = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, Some(0), hwnd, None).0 as usize;
         let _ = DestroyMenu(m);
-        match chosen {
-            OPEN => {
-                if let Ok(exe) = std::env::current_exe() {
-                    let _ = std::process::Command::new(exe).spawn();
-                }
-            }
-            PAUSE => shared.lock().unwrap().pause(&keys, !paused),
-            CANCEL => shared.lock().unwrap().cancel(&keys),
-            _ => {}
+        if chosen == OPEN {
+            open_window();
         }
     }
 }
@@ -183,9 +193,13 @@ unsafe fn menu(shared: &Arc<Mutex<Shared>>, hwnd: HWND) {
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // the menu: its own loop of messages comes back here meanwhile (the timer), so the tray's
     // state is not held while it is open
-    if msg == WM_TRAY && matches!(lparam.0 as u32 & 0xffff, WM_RBUTTONUP | WM_LBUTTONUP) {
-        if let Some((shared, hwnd)) = TRAY.with(|cell| cell.borrow().as_ref().map(|t| (t.shared.clone(), t.hwnd))) {
-            unsafe { menu(&shared, hwnd) };
+    if msg == WM_TRAY && lparam.0 as u32 & 0xffff == WM_LBUTTONDBLCLK {
+        open_window();
+        return LRESULT(0);
+    }
+    if msg == WM_TRAY && lparam.0 as u32 & 0xffff == WM_RBUTTONUP {
+        if let Some(hwnd) = TRAY.with(|cell| cell.borrow().as_ref().map(|t| t.hwnd)) {
+            unsafe { menu(hwnd) };
         }
         return LRESULT(0);
     }

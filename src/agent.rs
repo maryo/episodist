@@ -82,11 +82,6 @@ impl Shared {
         self.save();
     }
 
-    /// All running ones' episodes.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub(crate) fn running_keys(&self) -> Vec<Key> {
-        self.entries.iter().filter(|e| e.state.status.is_running()).flat_map(|e| e.job.keys.clone()).collect()
-    }
 }
 
 /// Runs the process: None when another one runs already (this one then just ends).
