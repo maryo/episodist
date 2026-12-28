@@ -154,6 +154,29 @@ impl Prowlarr {
     /// Searches all of Prowlarr's indexers: `kind` "tvsearch" (with `query`'s IDs and numbers)
     /// or "search" (text). Torrents only (Usenet results left out), most seeders first.
     pub fn search(&self, query: &str, kind: &str) -> Result<Vec<Release>> {
+        // page after page while they come full (a source that gives more than a page), a few at most
+        const PAGE: usize = 100;
+        let mut list: Vec<Release> = Vec::new();
+        for page in 0..5 {
+            let got = self.search_page(query, kind, page * PAGE, PAGE)?;
+            let full = got.len() >= PAGE;
+            let before = list.len();
+            for r in got {
+                if !list.iter().any(|x| x.title == r.title && x.size == r.size) {
+                    list.push(r);
+                }
+            }
+            // (a source that ignores the offset gives the same page again: nothing new, so stop)
+            if !full || list.len() == before {
+                break;
+            }
+        }
+        list.retain(|x| x.protocol.is_empty() || x.protocol == "torrent");
+        list.sort_by_key(|x| std::cmp::Reverse(x.seeders.unwrap_or(-1)));
+        Ok(list)
+    }
+
+    fn search_page(&self, query: &str, kind: &str, offset: usize, limit: usize) -> Result<Vec<Release>> {
         let r = Self::agent()
             .get(&format!("{}/api/v1/search", self.url))
             .set("X-Api-Key", &self.key)
@@ -161,7 +184,8 @@ impl Prowlarr {
             .query("type", kind)
             // TV (5000 and its subcategories)
             .query("categories", "5000")
-            .query("limit", "100")
+            .query("limit", &limit.to_string())
+            .query("offset", &offset.to_string())
             .call();
         let r = match r {
             Ok(r) => r,
@@ -172,10 +196,7 @@ impl Prowlarr {
             }
             Err(e) => return Err(anyhow::Error::new(e)).with_context(|| format!("Prowlarr does not answer at {}", self.url)),
         };
-        let mut list: Vec<Release> = r.into_json().context("cannot read Prowlarr's answer")?;
-        list.retain(|x| x.protocol.is_empty() || x.protocol == "torrent");
-        list.sort_by_key(|x| std::cmp::Reverse(x.seeders.unwrap_or(-1)));
-        Ok(list)
+        r.into_json().context("cannot read Prowlarr's answer")
     }
 
     /// An episode (or a whole season): by name with IDs and numbers, and by text as well
