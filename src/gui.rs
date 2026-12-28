@@ -290,6 +290,14 @@ const SETTINGS_TABS: &[(&str, &str)] = &[("Obecné", "General"), ("Knihovna", "L
 const QUALITIES: &[&str] = &["2160p", "1080p", "720p", "480p"];
 
 /// The codec orders offered in Settings: (name, order).
+/// The orders of sources offered in Settings ("A / B": one place, the codec then decides).
+const SOURCE_ORDERS: &[(&str, &str, &[&str])] = &[
+    ("WEB-DL / BluRay, WEB, WEBRip", "WEB-DL / BluRay, WEB, WEBRip", &["WEB-DL / BluRay", "WEB", "WEBRip"]),
+    ("BluRay, WEB-DL, WEB, WEBRip", "BluRay, WEB-DL, WEB, WEBRip", &["BluRay", "WEB-DL", "WEB", "WEBRip"]),
+    ("WEB-DL / BluRay, WEB, WEBRip, HDTV", "WEB-DL / BluRay, WEB, WEBRip, HDTV", &["WEB-DL / BluRay", "WEB", "WEBRip", "HDTV"]),
+    ("Jakýkoli (rozhoduje kodek a seedy)", "Any (the codec and seeders decide)", &["WEB-DL / BluRay / WEB / WEBRip / HDTV / DVD"]),
+];
+
 const CODEC_ORDERS: &[(&str, &str, &[&str])] = &[
     ("H.265 nejdřív (menší soubory)", "H.265 first (smaller files)", &["H.265", "H.264", "AV1"]),
     ("H.264 nejdřív (každá televize)", "H.264 first (every TV)", &["H.264", "H.265 8bit", "H.265 10bit", "AV1"]),
@@ -1530,6 +1538,8 @@ enum Msg {
     Quality(&'static str, bool),
     Sound(Vec<String>),
     Codecs(usize),
+    /// A source order (of `SOURCE_ORDERS`)
+    Sources(usize),
     Groups(String, bool),
     /// The timing source chosen: subtitles (next to their videos) no longer the source, those
     /// that are now
@@ -3617,7 +3627,7 @@ impl RenameWindow {
             1 => vec![1, 2],
             2 => vec![4, 10, 11, 5, 6, 7],
             3 if !self.torrents_on() => vec![27],
-            3 => vec![27, 20, 26, 21, 22, 23, 24, 25],
+            3 => vec![27, 20, 26, 21, 22, 28, 23, 24, 25],
             _ => vec![0, 3, 8, 9],
         };
         let at = |n: i32| rows.iter().position(|r| *r == n).unwrap_or(0) as i32;
@@ -4058,6 +4068,32 @@ impl RenameWindow {
                                 .tip(wrap(tr(
                                     "Jaký zvuk musí stažené video mít. Pozná se z hlavičky videa, jakmile je stažený jeho začátek; špatné vydání se zahodí a zkusí se další.",
                                     "The sound a downloaded video must have. Told from the video's header as soon as its start is there; a wrong release is dropped and the next one tried.",
+                                ), 50))
+                                .into()
+                        }),
+                        (28, heading(tr("Zdroj", "Source")).grid_row(at(28)).vertical_alignment(VerticalAlignment::Center).into()),
+                        (28, {
+                            let now = &self.config.torrents.prefs.sources;
+                            let same = |o: &[&str]| o.iter().map(|x| x.to_lowercase().replace(' ', "")).eq(now.iter().map(|x| x.to_lowercase().replace(' ', "")));
+                            let at_now = SOURCE_ORDERS.iter().position(|(_, _, o)| same(o));
+                            let mut names: Vec<String> = SOURCE_ORDERS.iter().map(|(cs, en, _)| tr(cs, en).to_string()).collect();
+                            // set otherwise (by hand in config.json): shown as it is
+                            if at_now.is_none() {
+                                names.push(format!("{}: {}", tr("Vlastní", "Own"), now.join(", ")));
+                            }
+                            ComboBox::new()
+                                .grid_row(at(28))
+                                .grid_column(1)
+                                .horizontal_alignment(HorizontalAlignment::Stretch)
+                                .items_source(names)
+                                .selected_index(Some(at_now.unwrap_or(SOURCE_ORDERS.len())))
+                                .on_selection_changed(context.callback(|i: Option<usize>| match i.filter(|i| *i < SOURCE_ORDERS.len()) {
+                                    Some(i) => Msg::Sources(i),
+                                    None => Msg::Nothing,
+                                }))
+                                .tip(wrap(tr(
+                                    "Odkud vydání pochází, v pořadí přednosti (lomítko: stejné místo, rozhodne kodek). WEB-DL: stažené ze streamovací služby beze změny. BluRay: z disku Blu-ray, oficiální kvalita. WEB: obecné označení webového vydání, většinou WEB-DL. WEBRip: zachycené při přehrávání a znovu zakódované, o kousek horší. HDTV: záznam televizního vysílání. Zdroj, který v pořadí není, se nabídne s výstrahou.",
+                                    "Where a release comes from, in order of preference (a slash: one place, the codec decides). WEB-DL: downloaded from a streaming service as it is. BluRay: from a Blu-ray disc, the official quality. WEB: a web release in general, mostly WEB-DL. WEBRip: captured while playing and encoded again, a little worse. HDTV: recorded from TV. A source not in the order is offered with a warning.",
                                 ), 50))
                                 .into()
                         }),
@@ -5755,6 +5791,12 @@ impl Component for RenameWindow {
             Msg::Sound(v) => {
                 self.config.torrents.prefs.sounds = v;
                 let _ = self.config.save(&self.config_path);
+            }
+            Msg::Sources(i) => {
+                if let Some((_, _, order)) = SOURCE_ORDERS.get(i) {
+                    self.config.torrents.prefs.sources = order.iter().map(|x| x.to_string()).collect();
+                    let _ = self.config.save(&self.config_path);
+                }
             }
             Msg::Codecs(i) => {
                 if let Some((_, _, order)) = CODEC_ORDERS.get(i) {

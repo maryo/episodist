@@ -249,7 +249,8 @@ impl Default for Prefs {
             qualities: vec!["1080p".into()],
             groups: Vec::new(),
             avoided_groups: Vec::new(),
-            sources: vec!["WEB-DL".into(), "WEB".into(), "WEBRip".into(), "BluRay".into(), "HDTV".into()],
+            // (WEB-DL and BluRay one place: the codec decides between them)
+            sources: vec!["WEB-DL / BluRay".into(), "WEB".into(), "WEBRip".into()],
             // H.265 first (a smaller file for the same quality; TVs play it since about 2016),
             // H.264 (every TV), AV1 last (only newer TVs, about 2021 on, play it). An older TV
             // may want H.264 first. The bit depth told apart only when listed: "H.265 10bit"
