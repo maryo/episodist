@@ -4,7 +4,7 @@
     <string name="shows">Seriály</string>
     <string name="missing">Chybějící</string>
     <string name="pair_title">Spárování s PC</string>
-    <string name="pair_text">Na PC otevřete v Episodistu Nastavení → Telefon, zapněte ovládání z telefonu a stiskněte Spárovat telefon. QR kód naskenujte fotoaparátem telefonu, nebo vyberte počítač a zadejte kód.</string>
+    <string name="pair_text">Na PC otevřete v Episodistu Nastavení → Telefon, zapněte ovládání z telefonu a stiskněte Spárovat telefon. Pak naskenujte QR kód, nebo vyberte počítač a zadejte kód.</string>
     <string name="address">Adresa PC</string>
     <string name="port">Port</string>
     <string name="code">Kód</string>
@@ -71,4 +71,10 @@
     <string name="look_again">Hledat znovu</string>
     <string name="by_hand">Zadat adresu ručně</string>
     <string name="code_where">Šest číslic, které Episodist ukáže na PC (Nastavení → Telefon → Spárovat telefon)</string>
+    <string name="scan_qr">Naskenovat QR kód</string>
+    <string name="not_pairing_qr">Tohle není QR kód pro spárování s Episodistem.</string>
+    <string name="no_scanner">Skener QR kódů tu není k dispozici. Naskenujte kód aplikací Fotoaparát, Episodist se otevře sám.</string>
+    <string name="seasons">Řady</string>
+    <string name="episodes_of">%1$d z %2$d dílů</string>
+    <string name="more">Další možnosti</string>
 </resources>

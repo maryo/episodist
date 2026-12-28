@@ -4,7 +4,7 @@
     <string name="shows">Shows</string>
     <string name="missing">Missing</string>
     <string name="pair_title">Pair with your PC</string>
-    <string name="pair_text">On the PC, open Episodist\'s Settings → Phone, turn on control from a phone and press Pair a phone. Scan the QR code with the phone\'s camera, or pick the PC and type the code.</string>
+    <string name="pair_text">On the PC, open Episodist\'s Settings → Phone, turn on control from a phone and press Pair a phone. Then scan the QR code, or pick the PC and type the code.</string>
     <string name="address">PC\'s address</string>
     <string name="port">Port</string>
     <string name="code">Code</string>
@@ -71,4 +71,10 @@
     <string name="look_again">Look again</string>
     <string name="by_hand">Type the address by hand</string>
     <string name="code_where">Six digits Episodist shows on the PC (Settings → Phone → Pair a phone)</string>
+    <string name="scan_qr">Scan the QR code</string>
+    <string name="not_pairing_qr">This is not a QR code for pairing with Episodist.</string>
+    <string name="no_scanner">The QR code scanner is not available here. Scan the code with the Camera app, Episodist opens by itself.</string>
+    <string name="seasons">Seasons</string>
+    <string name="episodes_of">%1$d of %2$d episodes</string>
+    <string name="more">More options</string>
 </resources>

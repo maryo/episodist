@@ -15,6 +15,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.outlined.Download
@@ -103,6 +105,8 @@ fun Pairing(link: Uri?, done: (Pc?) -> Unit) {
     var found by remember { mutableStateOf<List<Triple<String, String, Int>>?>(null) }
     var byHand by rememberSaveable { mutableStateOf(false) }
     val unreachable = stringResource(R.string.unreachable)
+    val notOurs = stringResource(R.string.not_pairing_qr)
+    val noScanner = stringResource(R.string.no_scanner)
     fun go() {
         busy = true
         error = null
@@ -131,6 +135,31 @@ fun Pairing(link: Uri?, done: (Pc?) -> Unit) {
     Scaffold(topBar = { TopAppBar(title = { Text(stringResource(R.string.pair_title)) }) }) { pad ->
         Column(Modifier.padding(pad).padding(16.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(stringResource(R.string.pair_text), style = MaterialTheme.typography.bodyMedium)
+            // the QR code Episodist shows on the PC: everything at once, paired
+            FilledTonalButton({
+                val options = com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions.Builder()
+                    .setBarcodeFormats(com.google.mlkit.vision.barcode.common.Barcode.FORMAT_QR_CODE).build()
+                com.google.mlkit.vision.codescanner.GmsBarcodeScanning.getClient(context, options).startScan()
+                    .addOnSuccessListener { scanned ->
+                        val u = scanned.rawValue?.let(Uri::parse)
+                        if (u?.scheme == "episodist" && u.host == "pair" && u.getQueryParameter("h") != null) {
+                            host = u.getQueryParameter("h") ?: ""
+                            port = u.getQueryParameter("p") ?: "8471"
+                            code = u.getQueryParameter("c") ?: ""
+                            name = u.getQueryParameter("n") ?: host
+                            byHand = false
+                            go()
+                        } else {
+                            error = notOurs
+                        }
+                    }
+                    // (no Google Play services: the camera app opens the QR code's link in Episodist)
+                    .addOnFailureListener { error = noScanner }
+            }, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Filled.QrCodeScanner, null, Modifier.size(ButtonDefaults.IconSize))
+                Spacer(Modifier.width(ButtonDefaults.IconSpacing))
+                Text(stringResource(R.string.scan_qr))
+            }
             // the PCs found: one picked
             Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                 Text(stringResource(R.string.pcs_found), style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
@@ -181,6 +210,8 @@ fun Main(pc: Pc, unpair: () -> Unit) {
     val jobs by remember(pc) { Watcher.jobs(context, pc) }.collectAsState()
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+    // (the system's back: from a show to the list)
+    androidx.activity.compose.BackHandler(opened != null) { opened = null }
     Scaffold(
         topBar = {
             TopAppBar(
@@ -189,7 +220,18 @@ fun Main(pc: Pc, unpair: () -> Unit) {
                     if (opened != null) IconButton({ opened = null }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.back)) }
                 },
                 actions = {
-                    if (opened == null) IconButton({ asking = true }) { Icon(Icons.Outlined.LinkOff, stringResource(R.string.unpair)) }
+                    // (rarely wanted: in the overflow menu, as apps keep such)
+                    if (opened == null) {
+                        var menu by remember { mutableStateOf(false) }
+                        IconButton({ menu = true }) { Icon(Icons.Filled.MoreVert, stringResource(R.string.more)) }
+                        DropdownMenu(menu, { menu = false }) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.unpair)) },
+                                leadingIcon = { Icon(Icons.Outlined.LinkOff, null) },
+                                onClick = { menu = false; asking = true },
+                            )
+                        }
+                    }
                 },
             )
         },
@@ -204,7 +246,8 @@ fun Main(pc: Pc, unpair: () -> Unit) {
                     Triple(R.string.missing, Icons.Filled.Tv, Icons.Outlined.Tv),
                 ).forEachIndexed { i, (title, filled, outlined) ->
                     NavigationBarItem(
-                        selected = tab == i && opened == null,
+                        // (a show opened from a tab: still that tab's)
+                        selected = tab == i,
                         onClick = { tab = i; opened = null },
                         icon = { Icon(if (tab == i) filled else outlined, null) },
                         label = { Text(stringResource(title)) },

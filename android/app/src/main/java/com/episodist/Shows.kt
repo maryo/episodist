@@ -1,31 +1,43 @@
 package com.episodist
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.outlined.Tv
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /** Shows by name (TVmaze, asked on the PC), searched after a pause in typing. */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SearchScreen(pc: Pc, open: (Show) -> Unit) {
     var text by rememberSaveable { mutableStateOf("") }
     var found by remember { mutableStateOf<List<Show>?>(null) }
     var busy by remember { mutableStateOf(false) }
+    val focus = LocalFocusManager.current
     LaunchedEffect(text) {
         if (text.trim().length < 2) {
             found = null
@@ -36,30 +48,47 @@ fun SearchScreen(pc: Pc, open: (Show) -> Unit) {
         found = runCatching { Api.shows(pc, text.trim()) }.getOrNull()
         busy = false
     }
-    Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
-        OutlinedTextField(
-            text, { text = it },
-            placeholder = { Text(stringResource(R.string.search_hint)) },
-            leadingIcon = { Icon(Icons.Filled.Search, null) },
-            trailingIcon = { if (busy) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp) },
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
-        )
+    Column(Modifier.fillMaxSize()) {
+        // the system's search field (as the Play store's, Files'): a pill
+        Surface(
+            shape = SearchBarDefaults.inputFieldShape,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).fillMaxWidth(),
+        ) {
+            SearchBarDefaults.InputField(
+                query = text,
+                onQueryChange = { text = it },
+                onSearch = { focus.clearFocus() },
+                expanded = false,
+                onExpandedChange = {},
+                placeholder = { Text(stringResource(R.string.search_hint)) },
+                leadingIcon = { Icon(Icons.Filled.Search, null) },
+                trailingIcon = { if (busy) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp) },
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
         val list = found
-        if (list != null && list.isEmpty() && !busy) Text(stringResource(R.string.no_shows), Modifier.padding(8.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
-        LazyColumn {
-            items(list ?: emptyList(), key = { it.id }) { s ->
-                ListItem(headlineContent = { Text(s.label) }, modifier = Modifier.clickable { open(s) })
-                HorizontalDivider()
+        if (list != null && list.isEmpty() && !busy) Note(stringResource(R.string.no_shows))
+        LazyColumn(contentPadding = PaddingValues(bottom = 16.dp)) {
+            if (!list.isNullOrEmpty()) item {
+                Group(null) {
+                    for (s in list) {
+                        ListItem(
+                            headlineContent = { Text(s.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            supportingContent = s.label.removePrefix(s.name).trim().removeSurrounding("(", ")").takeIf { it.isNotEmpty() }?.let { { Text(it) } },
+                            leadingContent = { Icon(Icons.Outlined.Tv, null) },
+                            colors = rowColors(),
+                            modifier = Modifier.clickable { open(s) },
+                        )
+                    }
+                }
             }
         }
     }
 }
 
-/** A show: its seasons (episodes had, missing), for each checked the releases found (one chosen),
- * the subtitles; Download. As the PC's "Download a show". */
-@OptIn(ExperimentalMaterial3Api::class)
+/** A show: its seasons (episodes had, missing), for each checked the release chosen (of those
+ * found), the subtitles; Download. As the PC's "Download a show". */
 @Composable
 fun ShowScreen(pc: Pc, show: Show, checkedAtFirst: Set<Int>, snackbar: SnackbarHostState, done: (String?) -> Unit) {
     val scope = rememberCoroutineScope()
@@ -81,6 +110,11 @@ fun ShowScreen(pc: Pc, show: Show, checkedAtFirst: Set<Int>, snackbar: SnackbarH
             o.options.firstOrNull { it.chosen }?.let { picked[season] = it }
         }
     }
+    fun toggle(season: Int) {
+        val on = checked[season] != true
+        checked[season] = on
+        if (on && options[season] == null) look(season)
+    }
     LaunchedEffect(show.id) {
         try {
             settings = Api.settings(pc)
@@ -99,130 +133,168 @@ fun ShowScreen(pc: Pc, show: Show, checkedAtFirst: Set<Int>, snackbar: SnackbarH
     val list = seasons
     if (list == null) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(16.dp)) } ?: CircularProgressIndicator()
+            error?.let { Note(it, error = true) } ?: CircularProgressIndicator()
         }
         return
     }
     val wanted = list.filter { checked[it.number] == true }.mapNotNull { s -> picked[s.number]?.let { s.number to it } }
     val count = wanted.sumOf { (s, o) -> minOf(o.count, options[s]?.missing?.size ?: o.count) }
-    Column(Modifier.fillMaxSize()) {
-        LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(vertical = 4.dp)) {
-            settings?.let { st ->
-                if (!st.library) item { Text(stringResource(R.string.no_library), Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error) }
-                else if (!st.prowlarr) item { Text(stringResource(R.string.no_prowlarr), Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error) }
-            }
-            items(list, key = { it.number }) { s ->
-                val aired = s.episodes.count { it.aired }
-                val missing = s.missing.size
-                val can = missing > 0 && settings?.library == true && settings?.prowlarr == true
-                val state = when {
-                    aired == 0 -> stringResource(R.string.not_aired)
-                    missing == 0 -> stringResource(R.string.all_had)
-                    else -> stringResource(R.string.had_of, aired - missing, aired) + " · " + stringResource(R.string.missing_of, missing)
-                }
-                Column {
-                    ListItem(
-                        headlineContent = { Text(stringResource(R.string.season_n, s.number)) },
-                        supportingContent = { Text(state) },
-                        leadingContent = {
-                            Checkbox(checked[s.number] == true, { on ->
-                                checked[s.number] = on
-                                if (on && options[s.number] == null) look(s.number)
-                            }, enabled = can)
-                        },
-                        modifier = Modifier.clickable(enabled = can) {
-                            val on = checked[s.number] != true
-                            checked[s.number] = on
-                            if (on && options[s.number] == null) look(s.number)
-                        },
-                    )
-                    if (checked[s.number] == true) SeasonReleases(options[s.number], picked[s.number], { picked[s.number] = it }, { look(s.number) })
+    val st = settings
+    val can = st?.library == true && st.prowlarr
+    Box(Modifier.fillMaxSize()) {
+        LazyColumn(contentPadding = PaddingValues(bottom = 96.dp)) {
+            if (st != null && !st.library) item { Note(stringResource(R.string.no_library), error = true) }
+            else if (st != null && !st.prowlarr) item { Note(stringResource(R.string.no_prowlarr), error = true) }
+            item {
+                Group(stringResource(R.string.seasons)) {
+                    for (s in list) {
+                        val aired = s.episodes.count { it.aired }
+                        val missing = s.missing.size
+                        val enabled = can && missing > 0
+                        val state = when {
+                            aired == 0 -> stringResource(R.string.not_aired)
+                            missing == 0 -> stringResource(R.string.all_had)
+                            else -> stringResource(R.string.had_of, aired - missing, aired) + " · " + stringResource(R.string.missing_of, missing)
+                        }
+                        val on = checked[s.number] == true
+                        // (greyed when there is nothing to download, as a setting that changes nothing)
+                        val dim = Modifier.alpha(if (enabled) 1f else 0.38f)
+                        ListItem(
+                            headlineContent = { Text(stringResource(R.string.season_n, s.number), dim) },
+                            supportingContent = { Text(state, dim) },
+                            trailingContent = { Checkbox(on, null, enabled = enabled) },
+                            colors = rowColors(),
+                            modifier = Modifier.toggleable(on, enabled = enabled, role = Role.Checkbox) { toggle(s.number) },
+                        )
+                        if (on) Release(s.number, options[s.number], picked[s.number], { picked[s.number] = it }, { look(s.number) })
+                    }
                 }
             }
             // the subtitles fetched for what is downloaded (as each episode plays)
-            settings?.takeIf { it.subtitles && it.languages.isNotEmpty() }?.let { st ->
+            st?.takeIf { it.subtitles && it.languages.isNotEmpty() }?.let { sub ->
                 item {
-                    Text(stringResource(R.string.subtitles), style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(start = 16.dp, top = 16.dp, bottom = 4.dp))
-                }
-                items(st.languages, key = { "lang-$it" }) { l ->
-                    ListItem(
-                        headlineContent = { Text(language(l)) },
-                        leadingContent = { Checkbox(subtitles[l] == true, { subtitles[l] = it }) },
-                        modifier = Modifier.clickable { subtitles[l] = subtitles[l] != true },
-                    )
-                }
-            }
-        }
-        // Download (n): what is chosen
-        Surface(tonalElevation = 2.dp) {
-            Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.End) {
-                Button(
-                    {
-                        sending = true
-                        scope.launch {
-                            try {
-                                val n = Api.download(pc, show.id, wanted, subtitles.filterValues { it }.keys.toList())
-                                // (said by the screen it goes back to: this one leaves)
-                                done(sentText.format(n))
-                            } catch (e: Exception) {
-                                snackbar.showSnackbar(e.message ?: unreachable)
-                            }
-                            sending = false
-                        }
-                    },
-                    enabled = count > 0 && !sending,
-                ) { Text(if (count > 0) stringResource(R.string.download_n, count) else stringResource(R.string.download)) }
-            }
-        }
-    }
-}
-
-/** A season's releases: being looked for; none (why); the options, one chosen (a menu). */
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun SeasonReleases(o: Options?, picked: Option?, pick: (Option) -> Unit, again: () -> Unit) {
-    Column(Modifier.padding(start = 72.dp, end = 16.dp, bottom = 8.dp)) {
-        when {
-            o == null -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                Text(stringResource(R.string.searching), style = MaterialTheme.typography.bodySmall)
-            }
-            o.state == "failed" -> Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(o.why ?: "", Modifier.weight(1f), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-                IconButton(again) { Icon(Icons.Filled.Refresh, stringResource(R.string.refresh)) }
-            }
-            o.options.isEmpty() -> Text(stringResource(R.string.nothing_found), style = MaterialTheme.typography.bodySmall)
-            else -> {
-                var open by remember { mutableStateOf(false) }
-                ExposedDropdownMenuBox(open, { open = it }) {
-                    OutlinedTextField(
-                        picked?.let { optionLine(it, o.missing.size) } ?: "",
-                        {},
-                        readOnly = true,
-                        label = { Text(stringResource(R.string.release)) },
-                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(open) },
-                        textStyle = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.fillMaxWidth().menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable),
-                    )
-                    ExposedDropdownMenu(open, { open = false }) {
-                        for (x in o.options) {
-                            DropdownMenuItem(text = { Text(optionLine(x, o.missing.size), style = MaterialTheme.typography.bodySmall) }, onClick = { pick(x); open = false })
+                    Group(stringResource(R.string.subtitles)) {
+                        for (l in sub.languages) {
+                            val on = subtitles[l] == true
+                            ListItem(
+                                headlineContent = { Text(language(l)) },
+                                trailingContent = { Switch(on, null) },
+                                colors = rowColors(),
+                                modifier = Modifier.toggleable(on, role = Role.Switch) { subtitles[l] = it },
+                            )
                         }
                     }
                 }
             }
         }
+        // Download (n): shown when there is something to download
+        AnimatedVisibility(count > 0, Modifier.align(Alignment.BottomEnd).padding(16.dp), enter = scaleIn(), exit = scaleOut()) {
+            ExtendedFloatingActionButton(
+                text = { Text(stringResource(R.string.download_n, count)) },
+                icon = {
+                    if (sending) CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                    else Icon(Icons.Filled.Download, null)
+                },
+                onClick = {
+                    if (sending) return@ExtendedFloatingActionButton
+                    sending = true
+                    scope.launch {
+                        try {
+                            val n = Api.download(pc, show.id, wanted, subtitles.filterValues { it }.keys.toList())
+                            // (said by the screen it goes back to: this one leaves)
+                            done(sentText.format(n))
+                        } catch (e: Exception) {
+                            snackbar.showSnackbar(e.message ?: unreachable)
+                        }
+                        sending = false
+                    }
+                },
+            )
+        }
     }
 }
 
-/** "DEPTH (1080p BluRay H.264), 10 of 10, 17 seeders, ~3,5 GB an episode" */
+/** A checked season's release, under it: being looked for; none (why); the one chosen, others
+ * picked in a dialog (as a setting's choice). */
 @Composable
-private fun optionLine(o: Option, of: Int): String {
-    val group = if (o.group.startsWith("=")) o.group.removePrefix("=") else o.group
-    val parts = mutableListOf(stringResource(R.string.option_line, group, o.desc, o.count, of))
+private fun Release(season: Int, o: Options?, picked: Option?, pick: (Option) -> Unit, again: () -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    val indent = Modifier.padding(start = 16.dp)
+    when {
+        o == null -> ListItem(
+            headlineContent = { Text(stringResource(R.string.release)) },
+            supportingContent = { Text(stringResource(R.string.searching)) },
+            trailingContent = { CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp) },
+            colors = rowColors(),
+            modifier = indent,
+        )
+        o.state == "failed" -> ListItem(
+            headlineContent = { Text(stringResource(R.string.release)) },
+            supportingContent = { Text(o.why ?: "", color = MaterialTheme.colorScheme.error) },
+            trailingContent = { TextButton(again) { Text(stringResource(R.string.try_again)) } },
+            colors = rowColors(),
+            modifier = indent,
+        )
+        o.options.isEmpty() -> ListItem(
+            headlineContent = { Text(stringResource(R.string.release)) },
+            supportingContent = { Text(stringResource(R.string.nothing_found)) },
+            colors = rowColors(),
+            modifier = indent,
+        )
+        else -> ListItem(
+            headlineContent = { Text(stringResource(R.string.release)) },
+            supportingContent = {
+                picked?.let { p ->
+                    Column {
+                        Text(optionTitle(p), color = MaterialTheme.colorScheme.onSurface)
+                        Text(optionDetail(p, o.missing.size))
+                    }
+                }
+            },
+            colors = rowColors(),
+            modifier = indent.clickable { open = true },
+        )
+    }
+    if (open && o != null) {
+        AlertDialog(
+            onDismissRequest = { open = false },
+            title = { Text(stringResource(R.string.release) + " · " + stringResource(R.string.season_n, season)) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    for (x in o.options) {
+                        val selected = x == picked
+                        Row(
+                            Modifier.fillMaxWidth().selectable(selected, role = Role.RadioButton) { pick(x); open = false }.padding(vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(selected, null)
+                            Column(Modifier.padding(start = 16.dp)) {
+                                Text(optionTitle(x), style = MaterialTheme.typography.bodyLarge)
+                                Text(optionDetail(x, o.missing.size), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton({ open = false }) { Text(stringResource(R.string.cancel)) } },
+        )
+    }
+}
+
+/** "DEPTH · 1080p BluRay H.264" */
+private fun optionTitle(o: Option): String {
+    val group = o.group.removePrefix("=")
+    return if (o.desc.isEmpty()) group else "$group · ${o.desc}"
+}
+
+/** "10 of 10 episodes · 17 seeders · ~3.5 GB an episode" */
+@Composable
+private fun optionDetail(o: Option, of: Int): String {
+    val parts = mutableListOf(stringResource(R.string.episodes_of, o.count, of))
     o.seeders?.let { parts += stringResource(if (o.several) R.string.min_seeders_n else R.string.seeders_n, it.toInt()) }
     o.perEpisode?.let { parts += stringResource(R.string.per_episode, size(it)) }
-    return parts.joinToString(", ")
+    return parts.joinToString(" · ")
 }
 
 @Composable
@@ -232,8 +304,9 @@ private fun language(code: String): String = when (code) {
     else -> java.util.Locale.forLanguageTag(code).displayLanguage.replaceFirstChar { it.uppercase() }
 }
 
-/** The library's shows missing aired episodes (looked through on the PC); one opened with its
- * seasons checked. */
+/** The library's shows missing aired episodes (looked through on the PC; again by pulling
+ * down); one opened with its seasons checked. */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MissingScreen(pc: Pc, open: (Show, Set<Int>) -> Unit) {
     var looking by remember { mutableStateOf(true) }
@@ -253,38 +326,36 @@ fun MissingScreen(pc: Pc, open: (Show, Set<Int>) -> Unit) {
                 if (!l) break
             } catch (e: Exception) {
                 error = (e as? ApiError)?.message ?: unreachable
+                looking = false
                 break
             }
             delay(2_000)
         }
     }
-    Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(if (looking) stringResource(R.string.looking_library) else "", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (looking) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-            else IconButton({ refresh++ }) { Icon(Icons.Filled.Refresh, stringResource(R.string.refresh)) }
-        }
-        error?.let { Text(it, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error) }
+    val season = stringResource(R.string.season_n)
+    val new = stringResource(R.string.new_season)
+    PullToRefreshBox(isRefreshing = looking, onRefresh = { looking = true; refresh++ }, modifier = Modifier.fillMaxSize()) {
         val list = shows
-        if (list != null && list.isEmpty() && !looking) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(stringResource(R.string.nothing_missing), color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        }
-        LazyColumn {
-            items(list ?: emptyList(), key = { it.show.id }) { m ->
-                ListItem(
-                    headlineContent = { Text(m.show.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    supportingContent = {
-                        val season = stringResource(R.string.season_n)
-                        val new = stringResource(R.string.new_season)
-                        Text(m.seasons.joinToString("\n") { (s, eps, isNew) ->
-                            season.format(s) + (if (isNew) " ($new)" else "") + ": " + episodes(eps)
-                        })
-                    },
-                    modifier = Modifier.clickable { open(m.show, m.seasons.map { it.first }.toSet()) },
-                )
-                HorizontalDivider()
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp)) {
+            error?.let { item { Note(it, error = true) } }
+            if (looking && list.isNullOrEmpty()) item { Note(stringResource(R.string.looking_library)) }
+            if (list != null && list.isEmpty() && !looking) item { Note(stringResource(R.string.nothing_missing)) }
+            if (!list.isNullOrEmpty()) item {
+                Group(null) {
+                    for (m in list) {
+                        ListItem(
+                            headlineContent = { Text(m.show.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            supportingContent = {
+                                Text(m.seasons.joinToString("\n") { (s, eps, isNew) ->
+                                    season.format(s) + (if (isNew) " ($new)" else "") + ": " + episodes(eps)
+                                })
+                            },
+                            leadingContent = { Icon(Icons.Outlined.Tv, null) },
+                            colors = rowColors(),
+                            modifier = Modifier.clickable { open(m.show, m.seasons.map { it.first }.toSet()) },
+                        )
+                    }
+                }
             }
         }
     }
