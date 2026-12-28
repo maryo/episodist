@@ -9,6 +9,7 @@ use episodist::config::Config;
 use episodist::naming::{PRESETS, SubtitleLanguage, Vars, has_language_code, norm, render, validate};
 use episodist::parse::{Rules, ShowHint};
 use episodist::plan::{Action, Clash, Group, GroupPlan, MediaKind, OnConflict, Options, Outcome, apply_ops, collect, operations, plan_group};
+use episodist::missing::{SeasonOption, SeasonSearch, option_releases, search_prefs, search_seasons, season_groups, season_option, season_options};
 use episodist::tvmaze::{Client, Show};
 use windows_reactor::*;
 
@@ -711,39 +712,6 @@ fn chooser(text: &str, menu: Menu) -> View {
         .menu(menu)
 }
 
-/// The groups releases of a season are from: (group, "1080p WEB-DL H.264", how many of
-/// `episodes` it has), most episodes first, then as `ranked` has them.
-fn season_groups(ranked: &[episodist::release::Candidate], episodes: &[u32]) -> Vec<(String, String, usize)> {
-    let mut out: Vec<(String, String, usize)> = Vec::new();
-    for c in ranked {
-        let Some(g) = c.info.group.clone() else { continue };
-        if out.iter().any(|(x, ..)| x.eq_ignore_ascii_case(&g)) {
-            continue;
-        }
-        let n = episodes.iter().filter(|e| ranked.iter().any(|d| (d.info.is_season_pack() || d.info.episodes.contains(e)) && d.info.group.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(&g)))).count();
-        let desc = [c.info.quality, c.info.source, c.info.codec].into_iter().flatten().collect::<Vec<_>>().join(" ");
-        out.push((g, desc, n));
-    }
-    out.sort_by_key(|(_, _, n)| std::cmp::Reverse(*n));
-    out
-}
-
-/// A release to choose for a season in the "Download a show" dialog: a group in a quality.
-#[derive(Clone, Debug, PartialEq)]
-struct SeasonOption {
-    group: String,
-    /// What it is besides its group: quality, source, codec ("1080p|WEB-DL|H.264")
-    quality: String,
-    /// "1080p WEB-DL H.264"
-    desc: String,
-    /// How many of the episodes it has
-    count: usize,
-    /// Its average size an episode (bytes; None: not known)
-    per_episode: Option<i64>,
-    /// The fewest seeders of its releases (None: not known), and whether it is several releases
-    seeders: Option<i64>,
-    several: bool,
-}
 
 /// "3,5 GB", "850 MB".
 fn size_text(bytes: i64) -> String {
@@ -761,103 +729,6 @@ fn seeders_text(n: i64, several: bool) -> String {
         (false, _) => "seeders",
     };
     if several { format!("min. {n} {word}") } else { format!("{n} {word}") }
-}
-
-/// The releases of a season to choose from (any quality), best first; and every candidate.
-/// The preferences with the season's episode titles (cut out of names before a known group is
-/// looked for in them).
-fn hunt_prefs(prefs: &episodist::release::Prefs, hunt: &Hunt) -> episodist::release::Prefs {
-    let mut p = prefs.clone();
-    if let Hunt::Done { missing, .. } = hunt {
-        p.titles = missing.iter().map(|m| m.title.clone()).filter(|t| !t.trim().is_empty()).collect();
-        p.runtime = usual_runtime(missing);
-    }
-    p
-}
-
-fn season_options(hunt: &Hunt, season: u32, prefs: &episodist::release::Prefs) -> (Vec<SeasonOption>, Vec<episodist::release::Candidate>) {
-    let prefs = &hunt_prefs(prefs, hunt);
-    let Hunt::Done { found, missing, show, language, .. } = hunt else { return (Vec::new(), Vec::new()) };
-    let numbers: Vec<u32> = missing.iter().map(|m| m.episode).collect();
-    let ranked = episodist::release::ranked(found, show, language.as_deref(), season, &numbers, &episodist::release::any_quality(prefs));
-    let mut out: Vec<SeasonOption> = Vec::new();
-    for c in &ranked {
-        // (a release without a group in its name: an option of its own, not lumped with other
-        // such ones: "=" and its name for the group)
-        let Some(q) = c.info.quality else { continue };
-        let g = c.info.group.clone().unwrap_or_else(|| format!("={}", c.release.title));
-        // (one group's releases of another source or codec: another option)
-        let kind = kind_of(c);
-        if out.iter().any(|o| o.group.eq_ignore_ascii_case(&g) && o.quality == kind) {
-            continue;
-        }
-        let count = numbers.iter().filter(|&&e| option_has(c, e) || ranked.iter().any(|d| same_option(d, &g, &kind) && option_has(d, e))).count();
-        // (no quality said: nothing written, its absence says it)
-        let shown_quality = (q != "?").then_some(q);
-        let desc = [shown_quality, c.info.source, c.info.codec].into_iter().flatten().collect::<Vec<_>>().join(" ");
-        // its releases (the best of each episode): an average size an episode, the fewest seeders
-        let mut taken: Vec<&episodist::release::Candidate> = Vec::new();
-        for &e in &numbers {
-            if let Some(d) = ranked.iter().find(|d| same_option(d, &g, &kind) && option_has(d, e))
-                && !taken.iter().any(|t| std::ptr::eq(*t, d))
-            {
-                taken.push(d);
-            }
-        }
-        let sizes_known = !taken.is_empty() && taken.iter().all(|t| t.release.size > 0);
-        let per_episode = (sizes_known && count > 0).then(|| taken.iter().map(|t| t.release.size).sum::<i64>() / count as i64);
-        let seeders = taken.iter().filter_map(|t| t.release.seeders).min();
-        out.push(SeasonOption { group: g, quality: kind, desc, count, per_episode, seeders, several: taken.len() > 1 });
-    }
-    // more episodes first, then as ranked (an allowed quality, the preferences)
-    out.sort_by_key(|o| std::cmp::Reverse(o.count));
-    (out, ranked)
-}
-
-fn same_option(c: &episodist::release::Candidate, group: &str, kind: &str) -> bool {
-    match group.strip_prefix('=') {
-        // a release without a group: itself
-        Some(title) => c.info.group.is_none() && c.release.title == title,
-        None => kind_of(c) == kind && c.info.group.as_deref().is_some_and(|g| g.eq_ignore_ascii_case(group)),
-    }
-}
-
-/// A candidate's quality, source and codec ("1080p|WEB-DL|H.264"): with its group, an option.
-fn kind_of(c: &episodist::release::Candidate) -> String {
-    format!("{}|{}|{}", c.info.quality.unwrap_or(""), c.info.source.unwrap_or(""), c.info.codec.unwrap_or(""))
-}
-
-fn option_has(c: &episodist::release::Candidate, episode: u32) -> bool {
-    c.info.is_season_pack() || c.info.episodes.contains(&episode)
-}
-
-/// The option taken for a season: chosen by hand, else what the choice took (its group and
-/// quality), else the first.
-fn season_option(hunt: &Hunt, options: &[SeasonOption], picked: Option<&(String, String)>) -> Option<SeasonOption> {
-    use episodist::release::Choice;
-    if let Some((g, q)) = picked
-        && let Some(o) = options.iter().find(|o| o.group == *g && o.quality == *q)
-    {
-        return Some(o.clone());
-    }
-    if let Hunt::Done { choice: Choice::Picked { pack, episodes, .. }, .. } = hunt {
-        let c = pack.as_ref().or(episodes.first().map(|(_, c)| c));
-        if let Some(c) = c
-            && let Some(o) = options.iter().find(|o| same_option(c, &o.group, &o.quality))
-        {
-            return Some(o.clone());
-        }
-    }
-    options.first().cloned()
-}
-
-/// What an option gives the season's missing episodes: (episode, its release), the best of each.
-fn option_releases(hunt: &Hunt, ranked: &[episodist::release::Candidate], option: &SeasonOption) -> Vec<(u32, episodist::release::Candidate)> {
-    let Hunt::Done { missing, .. } = hunt else { return Vec::new() };
-    missing
-        .iter()
-        .filter_map(|m| ranked.iter().find(|c| same_option(c, &option.group, &option.quality) && option_has(c, m.episode)).map(|c| (m.episode, c.clone())))
-        .collect()
 }
 
 /// A doubt in words.
@@ -1047,106 +918,6 @@ impl RenameWindow {
     }
 }
 
-/// Looks for the missing episodes of `seasons` of `show` (those aired that `present` lacks),
-/// each season's releases through Prowlarr and what to take of them; told season by season.
-#[allow(clippy::too_many_arguments)]
-fn hunt_seasons(
-    engine: &Engine,
-    show: &episodist::tvmaze::Show,
-    seasons: &[u32],
-    present: &HashMap<u32, Vec<u32>>,
-    groups: &HashMap<u32, String>,
-    prowlarr: Option<&episodist::prowlarr::Prowlarr>,
-    prefs: &episodist::release::Prefs,
-    tell: &dyn Fn(u32, Hunt),
-) {
-        let episodes = match engine.client.episodes(show.id) {
-            Ok(e) => e,
-            Err(e) => {
-                for &s in seasons {
-                    tell(s, Hunt::Failed(format!("TVmaze: {e:#}")));
-                }
-                return;
-            }
-        };
-        let today = episodist::plan::days_ago(0);
-        let mut sources: Option<Result<usize, String>> = None;
-        for &season in seasons {
-            let have = present.get(&season).cloned().unwrap_or_default();
-            let missing: Vec<MissingEpisode> = episodes
-                .iter()
-                .filter(|e| e.season == season && e.airdate.as_deref().is_some_and(|d| d <= today.as_str()))
-                // (an episode without its length: the show's usual one)
-                .filter_map(|e| Some(MissingEpisode { episode: e.number?, title: e.name.clone(), runtime: e.runtime.or(show.average_runtime) }))
-                .filter(|m| !have.contains(&m.episode))
-                .collect();
-            if missing.is_empty() {
-                tell(season, Hunt::Complete);
-                continue;
-            }
-            let Some(p) = &prowlarr else {
-                tell(
-                    season,
-                    Hunt::Failed(
-                        tr(
-                            "Prowlarr nenalezen. Nainstalujte ho (prowlarr.com) a přidejte v něm zdroje, nebo zadejte jeho adresu v Nastavení → Torrenty.",
-                            "Prowlarr was not found. Install it (prowlarr.com) and add sources in it, or give its address in Settings (Torrents).",
-                        )
-                        .into(),
-                    ),
-                );
-                continue;
-            };
-            // its sources: none set up, nothing can be found (said once, the first season)
-            match sources.get_or_insert_with(|| p.indexers().map_err(|e| format!("{e:#}"))) {
-                Ok(0) => {
-                    tell(season, Hunt::Failed(tr("V Prowlarru nejsou zapnuté žádné zdroje (Indexers). Přidejte je v rozhraní Prowlarru.", "Prowlarr has no sources (Indexers) on: add them in its window.").into()));
-                    continue;
-                }
-                Err(e) => {
-                    tell(season, Hunt::Failed(e.clone()));
-                    continue;
-                }
-                Ok(_) => {}
-            }
-            let numbers: Vec<u32> = missing.iter().map(|m| m.episode).collect();
-            let w = episodist::prowlarr::Wanted {
-                show: &show.name,
-                imdb: show.externals.imdb.as_deref(),
-                tvdb: show.externals.thetvdb,
-                tvmaze: Some(show.id),
-                season,
-                episode: (numbers.len() == 1).then(|| numbers[0]),
-                qualities: &prefs.qualities,
-            };
-            match p.find_episode(&w) {
-                Ok(found) => {
-                    // (the season's episode titles: cut out of names before a known group is looked for)
-                    let mut titled = prefs.clone();
-                    titled.titles = missing.iter().map(|m| m.title.clone()).filter(|t| !t.trim().is_empty()).collect();
-                    titled.runtime = usual_runtime(&missing);
-                    let prefs = &titled;
-                    // in the log: what the sources gave, and why each is left out (any quality)
-                    let loose = episodist::release::any_quality(prefs);
-                    crate::log(&format!("hunt {} S{season:02}: {} found", show.name, found.len()));
-                    for r in &found {
-                        let why = episodist::release::why_not(r, &show.name, show.language.as_deref(), season, &numbers, &loose).unwrap_or_else(|| "candidate".into());
-                        crate::log(&format!("  {} [{} MB, {} seeders, hash {:?}] {why}", r.title, r.size / 1_000_000, r.seeders.unwrap_or(-1), r.info_hash));
-                    }
-                    let mut choice = episodist::release::choose(&found, &show.name, show.language.as_deref(), season, &numbers, &prefs, groups.get(&season).map(String::as_str));
-                    // nothing whole in an allowed quality: the best there is (said as a doubt)
-                    if matches!(choice, episodist::release::Choice::Incomplete { .. }) {
-                        let any = episodist::release::choose(&found, &show.name, show.language.as_deref(), season, &numbers, &episodist::release::any_quality(prefs), groups.get(&season).map(String::as_str));
-                        if matches!(any, episodist::release::Choice::Picked { .. }) {
-                            choice = any;
-                        }
-                    }
-                    tell(season, Hunt::Done { missing, found, choice, show: show.name.clone(), language: show.language.clone() });
-                }
-                Err(e) => tell(season, Hunt::Failed(format!("{e:#}"))),
-            }
-        }
-}
 
 /// ⟳ by a show's name: its episodes and missing subtitles asked for again.
 fn look_again_button(g: usize, column: i32, enabled: bool, context: &ViewContext<RenameWindow>) -> View {
@@ -1251,6 +1022,8 @@ fn note_text(text: &str) -> String {
             (r"^(S\d+E\d+) is not on TVmaze$", "$1 na TVmaze není"),
             (r"^the template produced an empty name$", "ze šablony vyšel prázdný název"),
             (r"^Prowlarr does not answer: .*$", "Prowlarr neodpovídá"),
+            (r"^Prowlarr was not found\. .*$", "Prowlarr nenalezen. Nainstalujte ho (prowlarr.com) a přidejte v něm zdroje, nebo zadejte jeho adresu v Nastavení → Torrenty."),
+            (r"^Prowlarr has no sources .*$", "V Prowlarru nejsou zapnuté žádné zdroje (Indexers). Přidejte je v rozhraní Prowlarru."),
             (r"^the source does not answer: .*$", "zdroj neodpovídá"),
             (r"^the path would be too long for Windows \(move the library higher up\)$", "cesta by byla na Windows příliš dlouhá (přesuň knihovnu výš)"),
             (r"^template: (.*)$", "šablona: $1"),
@@ -1442,22 +1215,6 @@ fn hide_console() {
 // ------------------------------------------------------------------ planning (background)
 
 /// Everything the background planning needs; shared with the UI thread.
-/// An episode the library lacks (aired, by TVmaze): its number and title.
-#[derive(Clone, Debug)]
-struct MissingEpisode {
-    episode: u32,
-    title: String,
-    /// Minutes (TVmaze; None: not known)
-    runtime: Option<u32>,
-}
-
-/// The episodes' usual length (minutes): what most of them run.
-fn usual_runtime(missing: &[MissingEpisode]) -> Option<u32> {
-    let mut r: Vec<u32> = missing.iter().filter_map(|m| m.runtime).filter(|m| *m > 0).collect();
-    r.sort_unstable();
-    r.get(r.len() / 2).copied()
-}
-
 use episodist::queue::Job;
 
 /// How an episode's download goes (as the downloading process tells it).
@@ -1499,7 +1256,7 @@ struct NewShow {
     have: HashMap<u32, Vec<u32>>,
     /// The release chosen by hand for a season (group, quality)
     pick: HashMap<u32, (String, String)>,
-    hunts: HashMap<u32, Hunt>,
+    hunts: HashMap<u32, SeasonSearch>,
     busy: bool,
     error: Option<String>,
     /// Subtitle languages checked or unchecked by hand (else: checked when some are found)
@@ -1521,19 +1278,6 @@ enum Brought {
     Looking,
     Found(Vec<(String, bool)>),
     Unknown,
-}
-
-/// Looking for a season's missing episodes (key: the show's TVmaze id and the season).
-#[derive(Clone, Debug)]
-enum Hunt {
-    Searching,
-    /// Done: the missing episodes, all releases found, what is chosen of them
-    /// Done: the missing episodes, all releases found, what is chosen of them; the show's
-    /// name and language (to rank them again)
-    Done { missing: Vec<MissingEpisode>, found: Vec<episodist::prowlarr::Release>, choice: episodist::release::Choice, show: String, language: Option<String> },
-    /// Nothing missing
-    Complete,
-    Failed(String),
 }
 
 struct Engine {
@@ -1908,7 +1652,7 @@ enum Msg {
     NewShowPickRelease(u32, String, String),
     /// What the dialog's show has already looked up (the window, the library)
     NewShowHave,
-    NewShowHunted(u64, Slot<(u32, Hunt)>),
+    NewShowHunted(u64, Slot<(u32, SeasonSearch)>),
     NewShowDownload,
     /// Settings: downloads start after logging in, or not
     Autostart(bool),
@@ -2004,7 +1748,7 @@ enum Msg {
     /// Look for these sections' missing episodes (TVmaze, then Prowlarr)
     FindMissing(Vec<usize>),
     /// What was found for a season (show id, season)
-    Hunted(Slot<((u64, u32), Hunt)>),
+    Hunted(Slot<((u64, u32), SeasonSearch)>),
     /// A missing episode (show, season, episode) checked or not
     HuntCheck((u64, u32, u32), bool),
     /// The dialog's "with subtitles" checked or not
@@ -2200,7 +1944,7 @@ struct RenameWindow {
     fetch_unchecked: std::collections::HashSet<(PathBuf, &'static str)>,
     fetch_task: Option<ComponentTask>,
     /// The seasons whose missing episodes are looked for (by show id and season)
-    hunts: HashMap<(u64, u32), Hunt>,
+    hunts: HashMap<(u64, u32), SeasonSearch>,
     hunt_tasks: Vec<ComponentTask>,
     /// Missing episodes (show, season, episode) checked to be downloaded
     hunt_on: HashSet<(u64, u32, u32)>,
@@ -3037,9 +2781,9 @@ impl RenameWindow {
     /// another for them all: in the season's header, when there is a choice for several.
     fn season_release(&self, show: u64, season: u32, context: &ViewContext<RenameWindow>) -> Option<View> {
         let hunt = self.hunts.get(&(show, season))?;
-        let Hunt::Done { missing, found, show: show_name, language, .. } = hunt else { return None };
+        let SeasonSearch::Done { missing, found, show: show_name, language, .. } = hunt else { return None };
         let numbers: Vec<u32> = missing.iter().map(|m| m.episode).collect();
-        let ranked = episodist::release::ranked(found, show_name, language.as_deref(), season, &numbers, &hunt_prefs(&self.config.torrents.prefs, hunt));
+        let ranked = episodist::release::ranked(found, show_name, language.as_deref(), season, &numbers, &search_prefs(&self.config.torrents.prefs, hunt));
         let groups = season_groups(&ranked, &numbers);
         let open: Vec<u32> = numbers.iter().copied().filter(|e| !self.downloads.contains_key(&(show, season, *e))).collect();
         if open.len() < 2 || groups.len() < 2 {
@@ -3091,9 +2835,9 @@ impl RenameWindow {
 
     /// The release taken for a missing episode (chosen by hand, else by the preferences), and
     /// its doubts (none when chosen by hand: the user decided).
-    fn hunt_taken(&self, hunt: &Hunt, k: (u64, u32, u32)) -> Option<(episodist::prowlarr::Release, Vec<episodist::release::Doubt>)> {
+    fn hunt_taken(&self, hunt: &SeasonSearch, k: (u64, u32, u32)) -> Option<(episodist::prowlarr::Release, Vec<episodist::release::Doubt>)> {
         use episodist::release::Choice;
-        let Hunt::Done { found, choice, language, .. } = hunt else { return None };
+        let SeasonSearch::Done { found, choice, language, .. } = hunt else { return None };
         if let Some(t) = self.hunt_pick.get(&k) {
             return found.iter().find(|r| &r.title == t).map(|r| (r.clone(), Vec::new()));
         }
@@ -3138,7 +2882,7 @@ impl RenameWindow {
             };
             // the releases to try instead (sound not the one wanted): the others with its episode
             let alternatives: Vec<episodist::prowlarr::Release> = match self.hunts.get(&(k.0, k.1)) {
-                Some(hunt @ Hunt::Done { found, show: name, language, .. }) => episodist::release::ranked(found, name, language.as_deref(), k.1, &[k.2], &hunt_prefs(&self.config.torrents.prefs, hunt))
+                Some(hunt @ SeasonSearch::Done { found, show: name, language, .. }) => episodist::release::ranked(found, name, language.as_deref(), k.1, &[k.2], &search_prefs(&self.config.torrents.prefs, hunt))
                     .into_iter()
                     .filter(|c| c.release.title != release.title && (c.info.is_season_pack() || c.info.episodes.contains(&k.2)))
                     .map(|c| c.release)
@@ -3252,14 +2996,14 @@ impl RenameWindow {
         let prowlarr = episodist::prowlarr::find(self.config.torrents.prowlarr_url.as_deref(), self.config.torrents.prowlarr_key.as_deref());
         let prefs = self.config.torrents.prefs.clone();
         for &s in &seasons {
-            self.hunts.insert((show.id, s), Hunt::Searching);
+            self.hunts.insert((show.id, s), SeasonSearch::Searching);
         }
         let report = context.completion();
         self.hunt_tasks.push(context.spawn_background(move |_| {
-            let tell = |season: u32, h: Hunt| {
+            let tell = |season: u32, h: SeasonSearch| {
                 let _ = report.clone().complete(Msg::Hunted(Arc::new(Mutex::new(Some(((show.id, season), h))))));
             };
-            hunt_seasons(&engine, &show, &seasons, &present, &groups, prowlarr.as_ref(), &prefs, &tell);
+            search_seasons(&engine.client, &show, &seasons, &present, &groups, prowlarr.as_ref(), &prefs, &tell);
             Msg::Nothing
         }));
     }
@@ -4824,7 +4568,7 @@ impl RenameWindow {
         seasons.sort_unstable();
         let show_id = show.id;
         for s in &seasons {
-            n.hunts.insert(*s, Hunt::Searching);
+            n.hunts.insert(*s, SeasonSearch::Searching);
         }
         // what is had already (the window, the library's season folders): not again
         let present: HashMap<u32, Vec<u32>> = n.have.clone();
@@ -4849,10 +4593,10 @@ impl RenameWindow {
         }
         let report = context.completion();
         std::thread::spawn(move || {
-            let tell = |season: u32, h: Hunt| {
+            let tell = |season: u32, h: SeasonSearch| {
                 let _ = report.clone().complete(Msg::NewShowHunted(show_id, Arc::new(Mutex::new(Some((season, h))))));
             };
-            hunt_seasons(&engine, &show, &seasons, &present, &HashMap::new(), prowlarr.as_ref(), &prefs, &tell);
+            search_seasons(&engine.client, &show, &seasons, &present, &HashMap::new(), prowlarr.as_ref(), &prefs, &tell);
         });
     }
 
@@ -4928,14 +4672,14 @@ impl RenameWindow {
         };
         let mut chosen: Vec<(episodist::prowlarr::Release, AutoDownload)> = Vec::new();
         // (the seasons checked only; lowest season and episode first)
-        let mut seasons: Vec<(&u32, &Hunt)> = n.hunts.iter().filter(|(s, _)| n.chosen.contains(s)).collect();
+        let mut seasons: Vec<(&u32, &SeasonSearch)> = n.hunts.iter().filter(|(s, _)| n.chosen.contains(s)).collect();
         seasons.sort_by_key(|(s, _)| **s);
         for (&season, hunt) in seasons {
             // the release taken for the season (chosen, else what was found best), episode by episode
             let (options, ranked) = season_options(hunt, season, &self.config.torrents.prefs);
             let Some(option) = season_option(hunt, &options, n.pick.get(&season)) else { continue };
             let taken = option_releases(hunt, &ranked, &option);
-            let Hunt::Done { missing, .. } = hunt else { continue };
+            let SeasonSearch::Done { missing, .. } = hunt else { continue };
             for m in missing {
                 let Some((_, c)) = taken.iter().find(|(e, _)| *e == m.episode) else { continue };
                 let k = (show.id, season, m.episode);
@@ -5303,7 +5047,7 @@ impl RenameWindow {
             let note: Option<(String, Level)> = match n.hunts.get(&season) {
                 None => None,
                 // ◌ and the text
-                Some(Hunt::Searching) => {
+                Some(SeasonSearch::Searching) => {
                     parts.push(
                         StackPanel::new()
                             .orientation(Orientation::Horizontal)
@@ -5317,9 +5061,9 @@ impl RenameWindow {
                     );
                     None
                 }
-                Some(Hunt::Complete) => Some((tr("Nic nechybí.", "Nothing is missing.").to_string(), Level::Info)),
-                Some(Hunt::Failed(why)) => Some((note_text(why), Level::Warning)),
-                Some(hunt @ Hunt::Done { missing, language, .. }) => {
+                Some(SeasonSearch::Complete) => Some((tr("Nic nechybí.", "Nothing is missing.").to_string(), Level::Info)),
+                Some(SeasonSearch::Failed(why)) => Some((note_text(why), Level::Warning)),
+                Some(hunt @ SeasonSearch::Done { missing, language, .. }) => {
                     let (options, ranked) = season_options(hunt, season, &self.config.torrents.prefs);
                     match season_option(hunt, &options, n.pick.get(&season)) {
                         None => Some((tr("Nenalezeno", "Not found").to_string(), Level::Warning)),
@@ -6402,7 +6146,7 @@ impl Component for RenameWindow {
             Msg::Hunted(slot) => {
                 if let Some(((show, season), hunt)) = take(&slot) {
                     // episodes found without a warning are checked; those with one wait for the user
-                    if let Hunt::Done { missing, .. } = &hunt {
+                    if let SeasonSearch::Done { missing, .. } = &hunt {
                         for m in missing {
                             let k = (show, season, m.episode);
                             self.hunt_pick.remove(&k);
@@ -6602,7 +6346,7 @@ impl Component for RenameWindow {
                         Downloading::Done => {
                             done = true;
                             self.hunt_on.remove(&k);
-                            if let Some(Hunt::Done { missing, .. }) = self.hunts.get_mut(&(k.0, k.1)) {
+                            if let Some(SeasonSearch::Done { missing, .. }) = self.hunts.get_mut(&(k.0, k.1)) {
                                 missing.retain(|m| m.episode != k.2);
                             }
                         }
@@ -8246,7 +7990,7 @@ impl Component for RenameWindow {
                     // episodes being downloaded without a search here (sent from another window,
                     // or before this one opened): rows of how they go
                     let listed: Vec<u32> = match self.hunts.get(&(show, season)) {
-                        Some(Hunt::Done { missing, .. }) => missing.iter().map(|m| m.episode).collect(),
+                        Some(SeasonSearch::Done { missing, .. }) => missing.iter().map(|m| m.episode).collect(),
                         _ => Vec::new(),
                     };
                     let mut others: Vec<((u64, u32, u32), &Downloading)> =
@@ -8296,13 +8040,13 @@ impl Component for RenameWindow {
                         cells.push(details(*row, &[], None, None, icon));
                     };
                     match hunt {
-                        Hunt::Searching => note_row(tr("Hledání chybějících dílů…", "Looking for missing episodes…").into(), true, false, &mut cells, &mut row),
-                        Hunt::Complete => note_row(tr("Žádný odvysílaný díl nechybí.", "No aired episode is missing.").into(), false, false, &mut cells, &mut row),
-                        Hunt::Failed(why) => note_row(note_text(why), false, true, &mut cells, &mut row),
-                        Hunt::Done { missing, found, show: show_name, language, .. } => {
+                        SeasonSearch::Searching => note_row(tr("Hledání chybějících dílů…", "Looking for missing episodes…").into(), true, false, &mut cells, &mut row),
+                        SeasonSearch::Complete => note_row(tr("Žádný odvysílaný díl nechybí.", "No aired episode is missing.").into(), false, false, &mut cells, &mut row),
+                        SeasonSearch::Failed(why) => note_row(note_text(why), false, true, &mut cells, &mut row),
+                        SeasonSearch::Done { missing, found, show: show_name, language, .. } => {
                             let numbers: Vec<u32> = missing.iter().map(|m| m.episode).collect();
                             // the releases to choose from, best first (with what speaks against each)
-                            let ranked = episodist::release::ranked(found, show_name, language.as_deref(), season, &numbers, &hunt_prefs(&self.config.torrents.prefs, hunt));
+                            let ranked = episodist::release::ranked(found, show_name, language.as_deref(), season, &numbers, &search_prefs(&self.config.torrents.prefs, hunt));
                             for m in missing {
                                 let k = (show, season, m.episode);
                                 row += 1;

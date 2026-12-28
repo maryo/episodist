@@ -17,6 +17,7 @@ pub mod origins;
 pub mod opensubtitles;
 pub mod prowlarr;
 pub mod release;
+pub mod missing;
 pub mod download;
 pub mod queue;
 pub mod remote;

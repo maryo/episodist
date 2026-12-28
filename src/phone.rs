@@ -1,0 +1,274 @@
+//! What the phone app asks the downloading process (besides the downloads' state, which the
+//! windows ask too): a show found on TVmaze, its seasons with the episodes had and missing, the
+//! releases offered for a season, downloading the chosen ones; the library's shows that miss
+//! aired episodes.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use episodist::config::Config;
+use episodist::missing::{SeasonOption, SeasonSearch, option_releases, search_seasons, season_option, season_options};
+use episodist::queue::Job;
+use episodist::tvmaze::Show;
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+/// The searches done for a season (show id, season): the phone chose from them, its download
+/// takes from them.
+static SEARCHES: Mutex<Option<HashMap<(u64, u32), SeasonSearch>>> = Mutex::new(None);
+
+/// The library's shows missing aired episodes, as last looked (and whether it is looked at now).
+static LIBRARY: Mutex<(Option<Vec<serde_json::Value>>, bool)> = Mutex::new((None, false));
+
+fn config() -> Config {
+    Config::default_path().and_then(|p| Config::load(&p).ok()).unwrap_or_default()
+}
+
+fn rules(c: &Config) -> Result<episodist::parse::Rules, String> {
+    episodist::parse::Rules::new(&c.advanced.episode_patterns, &c.folders.season_patterns).map_err(|e| format!("{e:#}"))
+}
+
+fn query(path_and_query: &str, name: &str) -> Option<String> {
+    let q = path_and_query.split_once('?')?.1;
+    q.split('&').find_map(|p| p.strip_prefix(&format!("{name}="))).map(|v| episodist::download::percent_decode(&v.replace('+', " ")))
+}
+
+fn show_json(s: &Show) -> serde_json::Value {
+    serde_json::json!({ "id": s.id, "name": s.name, "label": s.label(), "year": s.year(), "imdb": s.externals.imdb })
+}
+
+/// The sound's languages a show's video may have (as the window has them).
+fn sound_for(c: &Config, show: &Show) -> Vec<String> {
+    let original = show.language.as_deref().and_then(episodist::sync::language_code).map(str::to_string);
+    let sounds = &c.torrents.prefs.sounds;
+    if sounds.iter().any(|x| x.eq_ignore_ascii_case("any")) {
+        return Vec::new();
+    }
+    sounds.iter().filter_map(|x| if x.eq_ignore_ascii_case("original") { original.clone() } else { episodist::sync::language_code(x).map(str::to_string) }).chain(original.clone()).collect()
+}
+
+fn library(c: &Config) -> Option<episodist::plan::Library> {
+    c.library.root.clone().map(|root| episodist::plan::Library { root, structure: c.library.structure.clone(), move_files: true })
+}
+
+/// The episodes had of a show's seasons: in the library, and those on the downloads' queue.
+fn had(c: &Config, show: &Show, seasons: &[u32], queued: &[(u64, u32, u32)]) -> HashMap<u32, Vec<u32>> {
+    let mut out: HashMap<u32, Vec<u32>> = HashMap::new();
+    let (Some(lib), Ok(rules)) = (library(c), rules(c)) else { return out };
+    for &s in seasons {
+        let mut v = episodist::missing::library_had(&lib, show, s, &rules, c.naming.windows_compatible);
+        v.extend(queued.iter().filter(|k| k.0 == show.id && k.1 == s).map(|k| k.2));
+        v.sort_unstable();
+        v.dedup();
+        out.insert(s, v);
+    }
+    out
+}
+
+/// A phone's question: Some(answer, or why not) when it is one of these.
+pub fn answer(method: &str, path: &str, body: &[u8], queued: &[(u64, u32, u32)]) -> Option<Result<serde_json::Value, String>> {
+    let route = path.split('?').next().unwrap_or("");
+    let c = config();
+    let client = || episodist::tvmaze::new_client(false);
+    Some(match (method, route) {
+        // what the phone needs to know of the settings
+        ("GET", "/api/settings") => Ok(serde_json::json!({
+            "library": c.library.root.is_some(),
+            "prowlarr": episodist::prowlarr::find(c.torrents.prowlarr_url.as_deref(), c.torrents.prowlarr_key.as_deref()).is_some(),
+            "subtitles": c.subtitles.download,
+            "languages": if c.subtitles.languages.is_empty() { vec!["cs".to_string()] } else { c.subtitles.languages.clone() },
+        })),
+        // shows by name
+        ("GET", "/api/shows") => {
+            let q = query(path, "q").unwrap_or_default();
+            if q.trim().chars().count() < 2 {
+                return Some(Ok(serde_json::json!([])));
+            }
+            client().search(q.trim()).map(|found| serde_json::Value::Array(found.iter().map(show_json).collect())).map_err(|e| format!("{e:#}"))
+        }
+        // a show's seasons: their episodes (aired or not), those had, those missing
+        ("GET", "/api/show") => (|| {
+            let id: u64 = query(path, "id").and_then(|v| v.parse().ok()).ok_or("no show id")?;
+            let client = client();
+            let show = client.show(id).map_err(|e| format!("{e:#}"))?;
+            let episodes = client.episodes(id).map_err(|e| format!("{e:#}"))?;
+            let today = episodist::plan::days_ago(0);
+            let mut seasons: Vec<u32> = episodes.iter().filter(|e| e.season > 0 && e.number.is_some()).map(|e| e.season).collect();
+            seasons.sort_unstable();
+            seasons.dedup();
+            let had = had(&c, &show, &seasons, queued);
+            let list: Vec<serde_json::Value> = seasons
+                .iter()
+                .map(|&s| {
+                    let eps: Vec<serde_json::Value> = episodes
+                        .iter()
+                        .filter(|e| e.season == s)
+                        .filter_map(|e| {
+                            let n = e.number?;
+                            let aired = e.airdate.as_deref().is_some_and(|d| !d.is_empty() && d <= today.as_str());
+                            Some(serde_json::json!({ "episode": n, "title": e.name, "aired": aired, "had": had.get(&s).is_some_and(|h| h.contains(&n)) }))
+                        })
+                        .collect();
+                    serde_json::json!({ "season": s, "episodes": eps })
+                })
+                .collect();
+            Ok(serde_json::json!({ "show": show_json(&show), "seasons": list }))
+        })(),
+        // a season's releases (searched through Prowlarr now): the options, the one chosen
+        ("GET", "/api/options") => (|| {
+            let id: u64 = query(path, "id").and_then(|v| v.parse().ok()).ok_or("no show id")?;
+            let season: u32 = query(path, "season").and_then(|v| v.parse().ok()).ok_or("no season")?;
+            let client = client();
+            let show = client.show(id).map_err(|e| format!("{e:#}"))?;
+            let present = had(&c, &show, &[season], queued);
+            let prowlarr = episodist::prowlarr::find(c.torrents.prowlarr_url.as_deref(), c.torrents.prowlarr_key.as_deref());
+            let found: Mutex<Option<SeasonSearch>> = Mutex::new(None);
+            search_seasons(&client, &show, &[season], &present, &HashMap::new(), prowlarr.as_ref(), &c.torrents.prefs, &|_, s| *found.lock().unwrap() = Some(s));
+            let search = found.into_inner().unwrap().ok_or("nothing searched")?;
+            let reply = match &search {
+                SeasonSearch::Done { missing, .. } => {
+                    let (options, _) = season_options(&search, season, &c.torrents.prefs);
+                    let chosen = season_option(&search, &options, None);
+                    serde_json::json!({
+                        "state": "done",
+                        "missing": missing.iter().map(|m| serde_json::json!({ "episode": m.episode, "title": m.title })).collect::<Vec<_>>(),
+                        "options": options.iter().map(|o| option_json(o, chosen.as_ref() == Some(o))).collect::<Vec<_>>(),
+                    })
+                }
+                SeasonSearch::Complete => serde_json::json!({ "state": "complete" }),
+                SeasonSearch::Failed(why) => serde_json::json!({ "state": "failed", "why": why }),
+                SeasonSearch::Searching => serde_json::json!({ "state": "searching" }),
+            };
+            SEARCHES.lock().unwrap().get_or_insert_with(HashMap::new).insert((id, season), search);
+            Ok(reply)
+        })(),
+        // the chosen seasons' episodes downloaded (each its option: group and quality)
+        ("POST", "/api/download") => return Some(download(&c, body)),
+        // the library's shows missing aired episodes (looked at in the background; `refresh`
+        // looks again)
+        ("GET", "/api/missing") => {
+            let refresh = query(path, "refresh").is_some();
+            let mut l = LIBRARY.lock().unwrap();
+            if (l.0.is_none() || refresh) && !l.1 {
+                l.1 = true;
+                let queued = queued.to_vec();
+                std::thread::spawn(move || {
+                    let found = library_missing(&config(), &queued);
+                    *LIBRARY.lock().unwrap() = (Some(found), false);
+                });
+            }
+            Ok(serde_json::json!({ "looking": l.1, "shows": l.0.clone().unwrap_or_default() }))
+        }
+        _ => return None,
+    })
+}
+
+fn option_json(o: &SeasonOption, chosen: bool) -> serde_json::Value {
+    serde_json::json!({ "group": o.group, "quality": o.quality, "desc": o.desc, "count": o.count, "per_episode": o.per_episode, "seeders": o.seeders, "several": o.several, "chosen": chosen })
+}
+
+/// Downloads what the phone chose: for each season its option's releases, each episode to its
+/// place in the library by the format (as the window would name it).
+fn download(c: &Config, body: &[u8]) -> Result<serde_json::Value, String> {
+    #[derive(serde::Deserialize)]
+    struct Season {
+        season: u32,
+        group: String,
+        quality: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Ask {
+        id: u64,
+        seasons: Vec<Season>,
+        #[serde(default)]
+        subtitles: Vec<String>,
+    }
+    let ask: Ask = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    let lib = library(c).ok_or("no library set (Settings → Library)")?;
+    let rules = rules(c)?;
+    let client = episodist::tvmaze::new_client(false);
+    let show = client.show(ask.id).map_err(|e| format!("{e:#}"))?;
+    let searches = SEARCHES.lock().unwrap().clone().unwrap_or_default();
+    let languages = if c.subtitles.languages.is_empty() { vec!["cs".to_string()] } else { c.subtitles.languages.clone() };
+    let mut jobs: Vec<Job> = Vec::new();
+    for s in &ask.seasons {
+        let Some(search @ SeasonSearch::Done { missing, .. }) = searches.get(&(ask.id, s.season)) else { continue };
+        let (options, ranked) = season_options(search, s.season, &c.torrents.prefs);
+        let Some(option) = season_option(search, &options, Some(&(s.group.clone(), s.quality.clone()))) else { continue };
+        let Some(dir) = episodist::plan::library_dir(&lib, &show, s.season, &rules, c.naming.windows_compatible) else { continue };
+        for (episode, cand) in option_releases(search, &ranked, &option) {
+            let title = missing.iter().find(|m| m.episode == episode).map(|m| m.title.clone()).unwrap_or_default();
+            let part = episodist::naming::release_part(&cand.release.title, "").to_string();
+            let t = if episodist::naming::is_placeholder(&title) { "" } else { title.as_str() };
+            let vars = episodist::naming::Vars { show: &show.name, year: show.year(), season: s.season, episodes: &[episode], title: t, airdate: None, release: &part };
+            let Ok(stem) = episodist::naming::render(&c.naming.template, &vars, c.naming.windows_compatible) else { continue };
+            let k = (show.id, s.season, episode);
+            let target = episodist::download::Wanted { season: s.season, episode, stem: dir.join(stem) };
+            let subtitles: Vec<(u32, u32, String)> = ask.subtitles.iter().filter(|l| languages.contains(l)).map(|l| (s.season, episode, l.clone())).collect();
+            match jobs.iter_mut().find(|j| j.release.title == cand.release.title) {
+                Some(j) => {
+                    j.keys.push(k);
+                    j.targets.push(target);
+                    j.subtitles.extend(subtitles);
+                }
+                None => jobs.push(Job {
+                    release: cand.release.clone(),
+                    alternatives: Vec::new(),
+                    show: show.name.clone(),
+                    keys: vec![k],
+                    targets: vec![target],
+                    sound: sound_for(c, &show),
+                    languages: languages.clone(),
+                    imdb: show.externals.imdb.clone().unwrap_or_default(),
+                    subtitles,
+                }),
+            }
+        }
+    }
+    if jobs.is_empty() {
+        return Err("nothing to download (search the seasons first)".into());
+    }
+    let n: usize = jobs.iter().map(|j| j.keys.len()).sum();
+    Ok(serde_json::json!({ "jobs": jobs, "episodes": n }))
+}
+
+/// The library's shows (its show folders, told as the window tells them: a show remembered, else
+/// TVmaze by the folder's name) with the aired episodes their seasons lack, and the aired
+/// seasons after the last one there.
+fn library_missing(c: &Config, queued: &[(u64, u32, u32)]) -> Vec<serde_json::Value> {
+    let (Some(lib), Ok(_)) = (library(c), rules(c)) else { return Vec::new() };
+    let client = episodist::tvmaze::new_client(false);
+    let today = episodist::plan::days_ago(0);
+    let mut out = Vec::new();
+    let mut folders: Vec<std::path::PathBuf> = std::fs::read_dir(&lib.root).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    folders.sort();
+    for folder in folders {
+        let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let hint = episodist::parse::parse_show_dir(&name);
+        let remembered = c.shows.get(&episodist::naming::norm(&hint.name)).map(|s| s.id);
+        let show = match remembered {
+            Some(id) => client.show(id).ok(),
+            None => client.search(&hint.name).ok().and_then(|f| f.into_iter().find(|s| episodist::naming::norm(&s.name) == episodist::naming::norm(&hint.name) && hint.year.is_none_or(|y| s.year() == Some(y)))),
+        };
+        let Some(show) = show else { continue };
+        let Ok(episodes) = client.episodes(show.id) else { continue };
+        let aired: Vec<(u32, u32)> = episodes.iter().filter(|e| e.season > 0 && e.airdate.as_deref().is_some_and(|d| !d.is_empty() && d <= today.as_str())).filter_map(|e| Some((e.season, e.number?))).collect();
+        let mut seasons: Vec<u32> = aired.iter().map(|(s, _)| *s).collect();
+        seasons.sort_unstable();
+        seasons.dedup();
+        let had = had(c, &show, &seasons, queued);
+        let there: Vec<u32> = seasons.iter().copied().filter(|s| had.get(s).is_some_and(|h| !h.is_empty())).collect();
+        let Some(&last) = there.iter().max() else { continue };
+        let mut missing = Vec::new();
+        for &s in &seasons {
+            let lacks: Vec<u32> = aired.iter().filter(|(x, _)| *x == s).map(|(_, n)| *n).filter(|n| !had.get(&s).is_some_and(|h| h.contains(n))).collect();
+            // (a season before the last one there, missing whole: left out on purpose, likely)
+            if lacks.is_empty() || (!there.contains(&s) && s < last) {
+                continue;
+            }
+            missing.push(serde_json::json!({ "season": s, "episodes": lacks, "new": !there.contains(&s) }));
+        }
+        if !missing.is_empty() {
+            out.push(serde_json::json!({ "show": show_json(&show), "missing": missing }));
+        }
+    }
+    out
+}

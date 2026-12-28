@@ -1,0 +1,292 @@
+//! A season's missing episodes (aired, by TVmaze, not in the library), looked for: their
+//! releases through Prowlarr, what to take of them; the releases offered for a season (a group
+//! in a quality). Used by the window and by the downloading process (for the phones).
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::collections::HashMap;
+
+/// The groups releases of a season are from: (group, "1080p WEB-DL H.264", how many of
+/// `episodes` it has), most episodes first, then as `ranked` has them.
+pub fn season_groups(ranked: &[crate::release::Candidate], episodes: &[u32]) -> Vec<(String, String, usize)> {
+    let mut out: Vec<(String, String, usize)> = Vec::new();
+    for c in ranked {
+        let Some(g) = c.info.group.clone() else { continue };
+        if out.iter().any(|(x, ..)| x.eq_ignore_ascii_case(&g)) {
+            continue;
+        }
+        let n = episodes.iter().filter(|e| ranked.iter().any(|d| (d.info.is_season_pack() || d.info.episodes.contains(e)) && d.info.group.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(&g)))).count();
+        let desc = [c.info.quality, c.info.source, c.info.codec].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        out.push((g, desc, n));
+    }
+    out.sort_by_key(|(_, _, n)| std::cmp::Reverse(*n));
+    out
+}
+
+/// A release to choose for a season in the "Download a show" dialog: a group in a quality.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct SeasonOption {
+    pub group: String,
+    /// What it is besides its group: quality, source, codec ("1080p|WEB-DL|H.264")
+    pub quality: String,
+    /// "1080p WEB-DL H.264"
+    pub desc: String,
+    /// How many of the episodes it has
+    pub count: usize,
+    /// Its average size an episode (bytes; None: not known)
+    pub per_episode: Option<i64>,
+    /// The fewest seeders of its releases (None: not known), and whether it is several releases
+    pub seeders: Option<i64>,
+    pub several: bool,
+}
+
+
+/// The releases of a season to choose from (any quality), best first; and every candidate.
+/// The preferences with the season's episode titles (cut out of names before a known group is
+/// looked for in them).
+pub fn search_prefs(prefs: &crate::release::Prefs, hunt: &SeasonSearch) -> crate::release::Prefs {
+    let mut p = prefs.clone();
+    if let SeasonSearch::Done { missing, .. } = hunt {
+        p.titles = missing.iter().map(|m| m.title.clone()).filter(|t| !t.trim().is_empty()).collect();
+        p.runtime = usual_runtime(missing);
+    }
+    p
+}
+
+pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::Prefs) -> (Vec<SeasonOption>, Vec<crate::release::Candidate>) {
+    let prefs = &search_prefs(prefs, hunt);
+    let SeasonSearch::Done { found, missing, show, language, .. } = hunt else { return (Vec::new(), Vec::new()) };
+    let numbers: Vec<u32> = missing.iter().map(|m| m.episode).collect();
+    let ranked = crate::release::ranked(found, show, language.as_deref(), season, &numbers, &crate::release::any_quality(prefs));
+    let mut out: Vec<SeasonOption> = Vec::new();
+    for c in &ranked {
+        // (a release without a group in its name: an option of its own, not lumped with other
+        // such ones: "=" and its name for the group)
+        let Some(q) = c.info.quality else { continue };
+        let g = c.info.group.clone().unwrap_or_else(|| format!("={}", c.release.title));
+        // (one group's releases of another source or codec: another option)
+        let kind = kind_of(c);
+        if out.iter().any(|o| o.group.eq_ignore_ascii_case(&g) && o.quality == kind) {
+            continue;
+        }
+        let count = numbers.iter().filter(|&&e| option_has(c, e) || ranked.iter().any(|d| same_option(d, &g, &kind) && option_has(d, e))).count();
+        // (no quality said: nothing written, its absence says it)
+        let shown_quality = (q != "?").then_some(q);
+        let desc = [shown_quality, c.info.source, c.info.codec].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        // its releases (the best of each episode): an average size an episode, the fewest seeders
+        let mut taken: Vec<&crate::release::Candidate> = Vec::new();
+        for &e in &numbers {
+            if let Some(d) = ranked.iter().find(|d| same_option(d, &g, &kind) && option_has(d, e))
+                && !taken.iter().any(|t| std::ptr::eq(*t, d))
+            {
+                taken.push(d);
+            }
+        }
+        let sizes_known = !taken.is_empty() && taken.iter().all(|t| t.release.size > 0);
+        let per_episode = (sizes_known && count > 0).then(|| taken.iter().map(|t| t.release.size).sum::<i64>() / count as i64);
+        let seeders = taken.iter().filter_map(|t| t.release.seeders).min();
+        out.push(SeasonOption { group: g, quality: kind, desc, count, per_episode, seeders, several: taken.len() > 1 });
+    }
+    // more episodes first, then as ranked (an allowed quality, the preferences)
+    out.sort_by_key(|o| std::cmp::Reverse(o.count));
+    (out, ranked)
+}
+
+pub fn same_option(c: &crate::release::Candidate, group: &str, kind: &str) -> bool {
+    match group.strip_prefix('=') {
+        // a release without a group: itself
+        Some(title) => c.info.group.is_none() && c.release.title == title,
+        None => kind_of(c) == kind && c.info.group.as_deref().is_some_and(|g| g.eq_ignore_ascii_case(group)),
+    }
+}
+
+/// A candidate's quality, source and codec ("1080p|WEB-DL|H.264"): with its group, an option.
+pub fn kind_of(c: &crate::release::Candidate) -> String {
+    format!("{}|{}|{}", c.info.quality.unwrap_or(""), c.info.source.unwrap_or(""), c.info.codec.unwrap_or(""))
+}
+
+pub fn option_has(c: &crate::release::Candidate, episode: u32) -> bool {
+    c.info.is_season_pack() || c.info.episodes.contains(&episode)
+}
+
+/// The option taken for a season: chosen by hand, else what the choice took (its group and
+/// quality), else the first.
+pub fn season_option(hunt: &SeasonSearch, options: &[SeasonOption], picked: Option<&(String, String)>) -> Option<SeasonOption> {
+    use crate::release::Choice;
+    if let Some((g, q)) = picked
+        && let Some(o) = options.iter().find(|o| o.group == *g && o.quality == *q)
+    {
+        return Some(o.clone());
+    }
+    if let SeasonSearch::Done { choice: Choice::Picked { pack, episodes, .. }, .. } = hunt {
+        let c = pack.as_ref().or(episodes.first().map(|(_, c)| c));
+        if let Some(c) = c
+            && let Some(o) = options.iter().find(|o| same_option(c, &o.group, &o.quality))
+        {
+            return Some(o.clone());
+        }
+    }
+    options.first().cloned()
+}
+
+/// What an option gives the season's missing episodes: (episode, its release), the best of each.
+pub fn option_releases(hunt: &SeasonSearch, ranked: &[crate::release::Candidate], option: &SeasonOption) -> Vec<(u32, crate::release::Candidate)> {
+    let SeasonSearch::Done { missing, .. } = hunt else { return Vec::new() };
+    missing
+        .iter()
+        .filter_map(|m| ranked.iter().find(|c| same_option(c, &option.group, &option.quality) && option_has(c, m.episode)).map(|c| (m.episode, c.clone())))
+        .collect()
+}
+
+
+/// Looks for the missing episodes of `seasons` of `show` (those aired that `present` lacks),
+/// each season's releases through Prowlarr and what to take of them; told season by season.
+#[allow(clippy::too_many_arguments)]
+pub fn search_seasons(
+    client: &crate::tvmaze::Client,
+    show: &crate::tvmaze::Show,
+    seasons: &[u32],
+    present: &HashMap<u32, Vec<u32>>,
+    groups: &HashMap<u32, String>,
+    prowlarr: Option<&crate::prowlarr::Prowlarr>,
+    prefs: &crate::release::Prefs,
+    tell: &dyn Fn(u32, SeasonSearch),
+) {
+        let episodes = match client.episodes(show.id) {
+            Ok(e) => e,
+            Err(e) => {
+                for &s in seasons {
+                    tell(s, SeasonSearch::Failed(format!("TVmaze: {e:#}")));
+                }
+                return;
+            }
+        };
+        let today = crate::plan::days_ago(0);
+        let mut sources: Option<Result<usize, String>> = None;
+        for &season in seasons {
+            let have = present.get(&season).cloned().unwrap_or_default();
+            let missing: Vec<MissingEpisode> = episodes
+                .iter()
+                .filter(|e| e.season == season && e.airdate.as_deref().is_some_and(|d| d <= today.as_str()))
+                // (an episode without its length: the show's usual one)
+                .filter_map(|e| Some(MissingEpisode { episode: e.number?, title: e.name.clone(), runtime: e.runtime.or(show.average_runtime) }))
+                .filter(|m| !have.contains(&m.episode))
+                .collect();
+            if missing.is_empty() {
+                tell(season, SeasonSearch::Complete);
+                continue;
+            }
+            let Some(p) = &prowlarr else {
+                tell(
+                    season,
+                    SeasonSearch::Failed(
+                        "Prowlarr was not found. Install it (prowlarr.com) and add sources in it, or give its address in Settings (Torrents)."
+                        .into(),
+                    ),
+                );
+                continue;
+            };
+            // its sources: none set up, nothing can be found (said once, the first season)
+            match sources.get_or_insert_with(|| p.indexers().map_err(|e| format!("{e:#}"))) {
+                Ok(0) => {
+                    tell(season, SeasonSearch::Failed("Prowlarr has no sources (Indexers) on: add them in its window.".into()));
+                    continue;
+                }
+                Err(e) => {
+                    tell(season, SeasonSearch::Failed(e.clone()));
+                    continue;
+                }
+                Ok(_) => {}
+            }
+            let numbers: Vec<u32> = missing.iter().map(|m| m.episode).collect();
+            let w = crate::prowlarr::Wanted {
+                show: &show.name,
+                imdb: show.externals.imdb.as_deref(),
+                tvdb: show.externals.thetvdb,
+                tvmaze: Some(show.id),
+                season,
+                episode: (numbers.len() == 1).then(|| numbers[0]),
+                qualities: &prefs.qualities,
+            };
+            match p.find_episode(&w) {
+                Ok(found) => {
+                    // (the season's episode titles: cut out of names before a known group is looked for)
+                    let mut titled = prefs.clone();
+                    titled.titles = missing.iter().map(|m| m.title.clone()).filter(|t| !t.trim().is_empty()).collect();
+                    titled.runtime = usual_runtime(&missing);
+                    let prefs = &titled;
+                    // in the log: what the sources gave, and why each is left out (any quality)
+                    let loose = crate::release::any_quality(prefs);
+                    crate::log(&format!("hunt {} S{season:02}: {} found", show.name, found.len()));
+                    for r in &found {
+                        let why = crate::release::why_not(r, &show.name, show.language.as_deref(), season, &numbers, &loose).unwrap_or_else(|| "candidate".into());
+                        crate::log(&format!("  {} [{} MB, {} seeders, hash {:?}] {why}", r.title, r.size / 1_000_000, r.seeders.unwrap_or(-1), r.info_hash));
+                    }
+                    let mut choice = crate::release::choose(&found, &show.name, show.language.as_deref(), season, &numbers, prefs, groups.get(&season).map(String::as_str));
+                    // nothing whole in an allowed quality: the best there is (said as a doubt)
+                    if matches!(choice, crate::release::Choice::Incomplete { .. }) {
+                        let any = crate::release::choose(&found, &show.name, show.language.as_deref(), season, &numbers, &crate::release::any_quality(prefs), groups.get(&season).map(String::as_str));
+                        if matches!(any, crate::release::Choice::Picked { .. }) {
+                            choice = any;
+                        }
+                    }
+                    tell(season, SeasonSearch::Done { missing, found, choice, show: show.name.clone(), language: show.language.clone() });
+                }
+                Err(e) => tell(season, SeasonSearch::Failed(format!("{e:#}"))),
+            }
+        }
+}
+
+/// An episode the library lacks (aired, by TVmaze): its number and title.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct MissingEpisode {
+    pub episode: u32,
+    pub title: String,
+    /// Minutes (TVmaze; None: not known)
+    pub runtime: Option<u32>,
+}
+
+/// The episodes' usual length (minutes): what most of them run.
+pub fn usual_runtime(missing: &[MissingEpisode]) -> Option<u32> {
+    let mut r: Vec<u32> = missing.iter().filter_map(|m| m.runtime).filter(|m| *m > 0).collect();
+    r.sort_unstable();
+    r.get(r.len() / 2).copied()
+}
+
+
+/// Looking for a season's missing episodes (key: the show's TVmaze id and the season).
+#[derive(Clone, Debug)]
+pub enum SeasonSearch {
+    Searching,
+    /// Done: the missing episodes, all releases found, what is chosen of them
+    /// Done: the missing episodes, all releases found, what is chosen of them; the show's
+    /// name and language (to rank them again)
+    Done { missing: Vec<MissingEpisode>, found: Vec<crate::prowlarr::Release>, choice: crate::release::Choice, show: String, language: Option<String> },
+    /// Nothing missing
+    Complete,
+    Failed(String),
+}
+
+
+
+/// The episodes of a season had in the library (its season folder's videos, by their names;
+/// one still downloading, played already, not).
+pub fn library_had(library: &crate::plan::Library, show: &crate::tvmaze::Show, season: u32, rules: &crate::parse::Rules, windows_compatible: bool) -> Vec<u32> {
+    let Some(dir) = crate::plan::library_dir(library, show, season, rules, windows_compatible) else { return Vec::new() };
+    let mut had = Vec::new();
+    for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        let video = p.extension().is_some_and(|x| ["mkv", "mp4", "avi", "m4v", "ts", "mov", "wmv", "webm", "mpg"].contains(&x.to_string_lossy().to_lowercase().as_str()));
+        if !video || crate::download::playable_kept(&p) {
+            continue;
+        }
+        let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        if let Some(ep) = rules.parse_episode(&stem, Some(season), Some(&show.name))
+            && ep.season.is_none_or(|s| s == season)
+        {
+            had.extend(ep.episodes);
+        }
+    }
+    had.sort_unstable();
+    had.dedup();
+    had
+}

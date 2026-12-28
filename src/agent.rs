@@ -692,6 +692,8 @@ fn serve(stream: std::net::TcpStream, shared: &Arc<Mutex<Shared>>, remote: bool)
     }
     let mut body = vec![0u8; length.min(if remote { 1 << 20 } else { 16 << 20 })];
     reader.read_exact(&mut body)?;
+    // (the address without its query: what is asked; the whole one: for the phone's questions)
+    let full = path.clone();
     let path = path.split('?').next().unwrap_or("").to_string();
     // a phone: pairing with the code a window shows; else only with its key, and not what is the
     // windows' alone
@@ -728,7 +730,7 @@ fn serve(stream: std::net::TcpStream, shared: &Arc<Mutex<Shared>>, remote: bool)
         if path.starts_with("/local/") {
             return reply(&mut out, "403 Forbidden", serde_json::json!({ "error": "not for phones" }).to_string());
         }
-        return serve_request(out, shared, &method, &path, &body);
+        return serve_request(out, shared, &method, &full, &body);
     }
     // a window's own: a pairing code to show; the settings for the phones changed
     if method == "POST" && path == "/local/pairing" {
@@ -745,15 +747,43 @@ fn serve(stream: std::net::TcpStream, shared: &Arc<Mutex<Shared>>, remote: bool)
         write!(out, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}")?;
         return out.flush();
     }
-    serve_request(stream, shared, &method, &path, &body)
+    serve_request(stream, shared, &method, &full, &body)
 }
 
 /// What the windows and the phones both ask.
-fn serve_request(stream: std::net::TcpStream, shared: &Arc<Mutex<Shared>>, method: &str, path: &str, body: &[u8]) -> std::io::Result<()> {
-    let (method, path) = (method.to_string(), path.to_string());
+fn serve_request(stream: std::net::TcpStream, shared: &Arc<Mutex<Shared>>, method: &str, full: &str, body: &[u8]) -> std::io::Result<()> {
+    let (method, path) = (method.to_string(), full.split('?').next().unwrap_or("").to_string());
     // listened to: the states as they change, for as long as the window stays
     if method == "GET" && path == "/events" {
         return events(stream, shared);
+    }
+    // what the phones ask (the windows may too): shows, seasons, releases, downloading them
+    if path.starts_with("/api/") {
+        let queued: Vec<Key> = shared.lock().unwrap().entries.iter().filter(|e| e.state.status.is_running() || matches!(e.state.status, Status::Failed(_))).flat_map(|e| e.job.keys.clone()).collect();
+        let answer = match crate::phone::answer(&method, full, body, &queued) {
+            // (a download: its jobs to the queue)
+            Some(Ok(v)) if path.starts_with("/api/download") => {
+                let jobs: Vec<Job> = serde_json::from_value(v["jobs"].clone()).unwrap_or_default();
+                let mut s = shared.lock().unwrap();
+                for j in jobs {
+                    s.add(j);
+                }
+                s.save();
+                drop(s);
+                changed();
+                Ok(serde_json::json!({ "episodes": v["episodes"] }).to_string())
+            }
+            Some(Ok(v)) => Ok(v.to_string()),
+            Some(Err(e)) => Err(e),
+            None => Err("not found".into()),
+        };
+        let (status, text) = match answer {
+            Ok(t) => ("200 OK", t),
+            Err(e) => ("400 Bad Request", serde_json::json!({ "error": e }).to_string()),
+        };
+        let mut out = stream;
+        write!(out, "HTTP/1.1 {status}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len())?;
+        return out.flush();
     }
     let answer: Result<String, String> = (|| {
         let mut s = shared.lock().unwrap();

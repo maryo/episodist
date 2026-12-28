@@ -205,6 +205,7 @@ enum Command {
 }
 
 mod agent;
+mod phone;
 #[cfg(windows)]
 mod agent_tray;
 #[cfg(windows)]
