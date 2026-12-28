@@ -504,14 +504,13 @@ fn option_releases(hunt: &Hunt, ranked: &[episodist::release::Candidate], option
 fn doubt_text(d: &episodist::release::Doubt) -> String {
     use episodist::release::Doubt;
     match d {
-        Doubt::FewSeeders { seeders, .. } if *seeders < 0 => tr("počet seedů neznámý", "seeders unknown").to_string(),
-        Doubt::FewSeeders { seeders, .. } => format!("{} {seeders}", tr("jen seedů:", "only seeders:")),
-        Doubt::Codec { codec, .. } => format!("{} {codec}", tr("kodek", "codec")),
-        Doubt::Source { source, .. } => format!("{} {source}", tr("zdroj", "source")),
-        Doubt::Sound { .. } => tr("zvuk není v prvním jazyce, který chceš", "the sound is not in the first language you want").to_string(),
-        Doubt::Quality { quality, .. } if quality == "?" => tr("kvalita neuvedená (v názvu není rozlišení)", "quality not said (no resolution in the name)").to_string(),
-        Doubt::Quality { quality, higher: true, .. } => format!("{quality}, {}", tr("vyšší než povolená kvalita (větší soubory)", "better than the quality allowed (bigger files)")),
-        Doubt::Quality { quality, .. } => format!("{} {quality}, {}", tr("jen", "only"), tr("nižší než povolená kvalita", "lower than the quality allowed")),
+        Doubt::FewSeeders { seeders, .. } if *seeders < 0 => tr("Neznámý počet seedů", "Seeders unknown").to_string(),
+        Doubt::FewSeeders { seeders, .. } => format!("{} ({seeders})", tr("Málo seedů", "Few seeders")),
+        Doubt::Codec { codec, .. } => format!("{} {codec}", tr("Nepreferovaný kodek", "Codec not preferred:")),
+        Doubt::Source { source, .. } => format!("{} {source}", tr("Nepreferovaný zdroj", "Source not preferred:")),
+        Doubt::Sound { .. } => tr("Nepreferovaný zvuk", "Sound not preferred").to_string(),
+        Doubt::Quality { quality, .. } if quality == "?" => tr("Neuvedená kvalita", "Quality not said").to_string(),
+        Doubt::Quality { quality, .. } => format!("{} {quality}", tr("Nepreferovaná kvalita", "Quality not preferred:")),
     }
 }
 
@@ -4282,7 +4281,7 @@ impl RenameWindow {
                             let lacking: Vec<String> = missing.iter().map(|m| m.episode).filter(|e| !taken.iter().any(|(t, _)| t == e)).map(|e| e.to_string()).collect();
                             let mut notes: Vec<String> = Vec::new();
                             if !lacking.is_empty() {
-                                notes.push(format!("{} {}", tr("chybí díly", "missing episodes"), lacking.join(", ")));
+                                notes.push(format!("{} {}", if lacking.len() == 1 { tr("Chybí díl", "Missing episode") } else { tr("Chybí díly", "Missing episodes") }, lacking.join(", ")));
                             }
                             let doubts = taken.first().map(|(_, c)| episodist::release::doubts_of(c, &self.config.torrents.prefs, language.as_deref())).unwrap_or_default();
                             notes.extend(doubts.iter().map(doubt_text));
@@ -4292,10 +4291,19 @@ impl RenameWindow {
                 }
             };
             if let Some((t, level)) = note {
-                let tb = TextBlock::new().text(t).text_wrapping(TextWrapping::Wrap).margin(Thickness::new(28.0, -4.0, 0.0, 4.0));
+                let tb = TextBlock::new().text(t).text_wrapping(TextWrapping::Wrap).vertical_alignment(VerticalAlignment::Center);
                 parts.push(match level {
-                    Level::Warning => tb.foreground(Color::rgb(0xB8, 0x7A, 0x00)).into(),
-                    _ => tb.opacity(0.8).into(),
+                    // ⚠ and the notes, short
+                    Level::Warning => Grid::new()
+                        .columns([GridLength::Auto, GridLength::STAR])
+                        .column_spacing(6.0)
+                        .margin(Thickness::new(28.0, -4.0, 0.0, 4.0))
+                        .children((
+                            glyph_text("\u{E7BA}", 13.0, Color::rgb(0xD2, 0x92, 0x00).into()).vertical_alignment(VerticalAlignment::Center),
+                            tb.grid_column(1).foreground(Color::rgb(0xB8, 0x7A, 0x00)),
+                        ))
+                        .into(),
+                    _ => tb.margin(Thickness::new(28.0, -4.0, 0.0, 4.0)).opacity(0.8).into(),
                 });
             }
         }
