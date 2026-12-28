@@ -59,6 +59,10 @@ pub struct Progress {
     /// Each file wanted: where it goes, its bytes there and all of them
     #[serde(default)]
     pub files: Vec<(PathBuf, i64, i64)>,
+    /// What libtorrent says the torrent is doing ("checking files", "downloading") and its
+    /// error, when it has one
+    #[serde(default)]
+    pub state: String,
 }
 
 /// "3,8 MB/s", "450 kB/s" (in Czech with a comma).
@@ -437,6 +441,8 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
     let mut paused = false;
     // the files sharing pieces with those wanted, let in when the last bytes do not come
     let mut neighbours: Vec<usize> = Vec::new();
+    // an error of the torrent's cleared once already
+    let mut recovered = false;
     loop {
         if control.ends() {
             let _ = manager.session().remove_torrent(&handle, RemoveFlags::DELETE_PARTFILE);
@@ -544,7 +550,20 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
         if last.elapsed() >= Duration::from_millis(1000) {
             last = Instant::now();
             let s = handle.status()?;
+            // the torrent failing (a file shorter than its data said, one it cannot write…): once,
+            // the error cleared and what is there checked again (what is missing comes again);
+            // again: said, and the download ends
+            if !s.error.is_empty() {
+                if recovered {
+                    bail!("libtorrent: {}", s.error);
+                }
+                recovered = true;
+                handle.clear_error()?;
+                handle.force_recheck()?;
+                handle.resume()?;
+            }
             progress(&Progress {
+                state: format!("{:?}", s.state),
                 done,
                 total,
                 rate: if paused { 0 } else { i64::from(s.download_payload_rate) },
