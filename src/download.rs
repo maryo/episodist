@@ -289,7 +289,10 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
         (Some(s), [e]) => Some((s, *e)),
         _ => None,
     };
-    let picked = pick_files(&files, show, wanted, languages, alone);
+    let mut picked = pick_files(&files, show, wanted, languages, alone);
+    // in the episodes' order (as wanted: lowest season and episode first)
+    let order = |to: &PathBuf| wanted.iter().position(|w| to.with_extension("") == w.stem || to.file_stem().is_some_and(|s| w.stem.file_name() == Some(s))).unwrap_or(usize::MAX);
+    picked.sort_by_key(|(_, to)| order(to));
     if !picked.iter().any(|(i, _)| VIDEO.iter().any(|v| files[*i as usize].0.to_lowercase().ends_with(&format!(".{v}")))) {
         let _ = manager.session().remove_torrent(&handle, RemoveFlags::DELETE_PARTFILE);
         bail!("the torrent has none of the episodes wanted");
@@ -312,11 +315,27 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
     if picked.iter().any(|(_, to)| part_of(to).exists()) || !playable.is_empty() {
         handle.force_recheck()?;
     }
-    let mut priorities = vec![0u8; files.len()];
-    for (i, _) in &picked {
-        priorities[*i as usize] = 4;
-    }
+    // three levels, moving on as episodes are done: the lowest episode not done yet highest (in
+    // order, from its start: it plays while it comes), the next one middle, the rest low (their
+    // starts and ends first all the same: see the deadlines below); subtitles highest (small)
+    let videos: Vec<i32> = picked.iter().filter(|(_, to)| is_video(to) || to.extension().is_some_and(|e| VIDEO.contains(&e.to_string_lossy().to_lowercase().as_str()))).map(|(i, _)| *i).collect();
+    let levels = |done: &[bool]| -> Vec<u8> {
+        let mut p = vec![0u8; files.len()];
+        for (i, _) in &picked {
+            p[*i as usize] = 7;
+        }
+        let mut left = videos.iter().filter(|i| !done.get(**i as usize).copied().unwrap_or(false));
+        let current = left.next();
+        let next = left.next();
+        for i in &videos {
+            p[*i as usize] = if Some(i) == current { 7 } else if Some(i) == next { 4 } else { 1 };
+        }
+        p
+    };
+    let mut priorities = levels(&vec![false; files.len()]);
     handle.prioritize_files(&priorities)?;
+    // (in order: the current episode from its start)
+    let _ = handle.set_flags(TorrentFlags::SEQUENTIAL_DOWNLOAD);
     // each video's start and end first
     let piece = info.piece_length() as i64;
     let entries = info.files();
@@ -349,6 +368,8 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
         true => Vec::new(),
     };
     let mut paused = false;
+    // the files sharing pieces with those wanted, let in when the last bytes do not come
+    let mut neighbours: Vec<usize> = Vec::new();
     loop {
         if control.ends() {
             let _ = manager.session().remove_torrent(&handle, RemoveFlags::DELETE_PARTFILE);
@@ -426,18 +447,32 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
             (best, since) = (done, Instant::now());
         } else if !widened && since.elapsed() >= Duration::from_secs(60) && total - done <= 2 * piece * picked.len() as i64 {
             widened = true;
-            let mut priorities = priorities.clone();
             for (i, _) in &picked {
                 let f = &entries[*i as usize];
                 let (first, last) = (f.offset / piece, (f.offset + f.size - 1) / piece);
                 for (j, g) in entries.iter().enumerate() {
                     let (gf, gl) = (g.offset / piece, (g.offset + g.size.max(1) - 1) / piece);
                     if priorities[j] == 0 && g.size > 0 && (gf <= first && first <= gl || gf <= last && last <= gl) {
-                        priorities[j] = 1;
+                        neighbours.push(j);
                     }
                 }
             }
+            for &j in &neighbours {
+                priorities[j] = priorities[j].max(1);
+            }
             handle.prioritize_files(&priorities)?;
+        }
+        // an episode done: the highest level to the next one (and the middle one on)
+        if let Ok(have) = handle.file_progress(true) {
+            let finished: Vec<bool> = have.iter().enumerate().map(|(i, b)| files.get(i).is_some_and(|f| f.1 > 0 && *b >= f.1)).collect();
+            let mut now = levels(&finished);
+            for &j in &neighbours {
+                now[j] = now[j].max(1);
+            }
+            if now != priorities {
+                priorities = now;
+                handle.prioritize_files(&priorities)?;
+            }
         }
         if last.elapsed() >= Duration::from_millis(1000) {
             last = Instant::now();

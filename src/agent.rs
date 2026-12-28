@@ -211,10 +211,18 @@ fn work(shared: &Arc<Mutex<Shared>>) {
                     e.state.status = Status::Retrying { why: why.clone(), in_secs: at.saturating_duration_since(now).as_secs() };
                 }
             }
-            s.entries
-                .iter()
-                .position(|e| matches!(e.state.status, Status::Waiting) || matches!(e.state.status, Status::Retrying { .. }) && e.retry_at.is_none_or(|t| t <= now))
-                .map(|i| (s.entries[i].job.clone(), s.entries[i].control.clone()))
+            // of the ready ones: the show first queued, and of its jobs the lowest season and
+            // episode (an episode further on waits for those before it, whenever it was sent)
+            let ready = |e: &Entry| matches!(e.state.status, Status::Waiting) || matches!(e.state.status, Status::Retrying { .. }) && e.retry_at.is_none_or(|t| t <= now);
+            let first = s.entries.iter().find(|e| ready(e)).map(|e| e.job.show.clone());
+            first
+                .and_then(|show| {
+                    s.entries
+                        .iter()
+                        .filter(|e| ready(e) && e.job.show == show)
+                        .min_by_key(|e| e.job.keys.iter().map(|k| (k.1, k.2)).min().unwrap_or((u32::MAX, u32::MAX)))
+                })
+                .map(|e| (e.job.clone(), e.control.clone()))
         };
         let Some((job, control)) = next else {
             std::thread::sleep(Duration::from_millis(500));

@@ -4436,6 +4436,8 @@ impl RenameWindow {
         if jobs.is_empty() {
             return;
         }
+        // lowest season and episode first (the order they are downloaded in)
+        jobs.sort_by_key(|j| j.keys.iter().map(|k| (k.1, k.2)).min());
         let imdb = show.externals.imdb.clone().unwrap_or_default();
         let checked: Vec<String> = if self.config.subtitles.download && !imdb.is_empty() {
             languages.iter().filter(|l| self.new_show_subs(l).1).cloned().collect()
