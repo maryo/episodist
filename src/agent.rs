@@ -130,6 +130,74 @@ pub(crate) fn run() -> anyhow::Result<()> {
 }
 
 /// Downloads the queue's jobs, one after another; waits for more.
+/// What the subtitles' thread is told: an episode plays (its video, the release), or the
+/// download is over (the videos whole).
+enum SubsTask {
+    Plays(PathBuf, String),
+    Whole(Vec<PathBuf>, String),
+}
+
+/// A thread that fetches a job's subtitles (when it wants any): those of an episode as soon as
+/// it plays (not checked: the video is not whole), then, the download over, checks them (fixed,
+/// or another version) and fetches those still missing (checked). Ends with the job.
+fn subtitle_worker(job: &Job) -> Option<std::sync::mpsc::Sender<SubsTask>> {
+    if job.subtitles.is_empty() || job.imdb.is_empty() {
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<SubsTask>();
+    let job = job.clone();
+    std::thread::spawn(move || {
+        use episodist::config::Config;
+        use episodist::naming::SubtitleLanguage;
+        let config = Config::default_path().and_then(|p| Config::load(&p).ok()).unwrap_or_default();
+        let sites = episodist::subtitles::set_up(&config.subtitles.opensubtitles_key);
+        let mut memo = episodist::subtitles::Memo::default();
+        let wanted = if config.subtitles.languages.is_empty() { vec!["cs".to_string()] } else { config.subtitles.languages.clone() };
+        // a video's episode, and its languages wanted
+        let episode_of = |video: &PathBuf| {
+            let stem = video.with_file_name(video.file_stem()?);
+            let t = job.targets.iter().find(|t| t.stem == stem)?;
+            let languages: Vec<String> = job.subtitles.iter().filter(|(s, e, _)| *s == t.season && *e == t.episode).map(|(_, _, l)| l.clone()).collect();
+            (!languages.is_empty()).then_some((t.season, t.episode, languages))
+        };
+        let mut saved: Vec<(PathBuf, Vec<(String, PathBuf)>)> = Vec::new();
+        for task in rx {
+            let (videos, release, whole) = match task {
+                SubsTask::Plays(v, r) => (vec![v], r, false),
+                SubsTask::Whole(v, r) => (v, r, true),
+            };
+            for video in videos {
+                let Some((season, episode, languages)) = episode_of(&video) else { continue };
+                // what it was released as (the subtitles made for that release first)
+                let ext = video.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+                episodist::origins::remember(&[(video.with_file_name(format!("{release}.{ext}")), video.clone())]);
+                let d = episodist::subtitles::ForDownload {
+                    video: &video,
+                    imdb: &job.imdb,
+                    season,
+                    episode,
+                    languages: &languages,
+                    wanted: &wanted,
+                    drop_code: config.naming.subtitle_language == SubtitleLanguage::Remove,
+                    inside: config.subtitles.inside,
+                    tolerance: config.timing.tolerance_ms,
+                };
+                if !whole {
+                    let s = episodist::subtitles::save_for_download(&sites, &mut memo, &d, None);
+                    saved.push((video.clone(), s));
+                    continue;
+                }
+                // whole: those saved while it played checked; those still missing fetched, checked
+                let before: Vec<(String, PathBuf)> = saved.iter().filter(|(v, _)| *v == video).flat_map(|(_, s)| s.clone()).collect();
+                episodist::subtitles::check_downloaded(&sites, &d, &before);
+                let reference = episodist::sync::reference_for(&video, None).ok().flatten();
+                let _ = episodist::subtitles::save_for_download(&sites, &mut memo, &d, reference.as_ref());
+            }
+        }
+    });
+    Some(tx)
+}
+
 fn work(shared: &Arc<Mutex<Shared>>) {
     loop {
         // the next one waiting; the ended ones kept ten minutes (for the windows to see)
@@ -168,6 +236,9 @@ fn work(shared: &Arc<Mutex<Shared>>) {
                 e.state.release = title.to_string();
             }
         };
+        // the subtitles wanted: fetched by a thread of their own as each episode plays
+        let subs = subtitle_worker(&job);
+        let seen: std::cell::RefCell<std::collections::HashSet<PathBuf>> = Default::default();
         // the release, then those to try instead when its sound is not the one wanted
         let mut set_aside: Vec<PathBuf> = Vec::new();
         let mut outcome: Option<Result<(String, download::Outcome), String>> = None;
@@ -179,7 +250,17 @@ fn work(shared: &Arc<Mutex<Shared>>) {
                 outcome = Some(Err("the release has no link".into()));
                 continue;
             };
-            let got = download::download(&source, &release.title, &job.show, &job.targets, &job.languages, &job.sound, &|g| set(Status::Going(g.clone())), &control);
+            let progress = |g: &download::Progress| {
+                if let Some(tx) = &subs {
+                    for p in &g.playable {
+                        if seen.borrow_mut().insert(p.clone()) {
+                            let _ = tx.send(SubsTask::Plays(p.clone(), release.title.clone()));
+                        }
+                    }
+                }
+                set(Status::Going(g.clone()));
+            };
+            let got = download::download(&source, &release.title, &job.show, &job.targets, &job.languages, &job.sound, &progress, &control);
             match got {
                 Ok(done) => {
                     outcome = Some(Ok((release.title.clone(), done)));
@@ -216,6 +297,9 @@ fn work(shared: &Arc<Mutex<Shared>>) {
                         })
                         .collect();
                     episodist::origins::remember(&moves);
+                    if let Some(tx) = &subs {
+                        let _ = tx.send(SubsTask::Whole(moves.iter().map(|(_, v)| v.clone()).collect(), title.clone()));
+                    }
                     set(Status::Done);
                     let what = keys.iter().map(|k| format!("{}×{:02}", k.1, k.2)).collect::<Vec<_>>().join(", ");
                     shared.lock().unwrap().finished.push(format!("{} {what}", job.show));

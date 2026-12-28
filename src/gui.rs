@@ -1051,6 +1051,8 @@ struct NewShow {
     hunts: HashMap<u32, Hunt>,
     busy: bool,
     error: Option<String>,
+    /// Subtitles not wanted with the episodes (unchecked)
+    no_subtitles: bool,
 }
 
 /// Looking for a season's missing episodes (key: the show's TVmaze id and the season).
@@ -1524,6 +1526,10 @@ enum Msg {
     Hunted(Slot<((u64, u32), Hunt)>),
     /// A missing episode (show, season, episode) checked or not
     HuntCheck((u64, u32, u32), bool),
+    /// The dialog's "with subtitles" checked or not
+    NewShowSubtitles(bool),
+    /// A missing episode's subtitles (in a language) checked or not
+    HuntSubtitles((u64, u32, u32), String, bool),
     /// Another release chosen for a missing episode (its title): for that one alone
     HuntPick((u64, u32, u32), String),
     /// A group chosen for a season: its release of each missing episode (those it has)
@@ -1682,6 +1688,8 @@ struct RenameWindow {
     hunt_tasks: Vec<ComponentTask>,
     /// Missing episodes (show, season, episode) checked to be downloaded
     hunt_on: HashSet<(u64, u32, u32)>,
+    /// Subtitles of missing episodes unchecked (episode, language): the others come with them
+    hunt_subs_off: HashSet<((u64, u32, u32), String)>,
     /// The release chosen by hand for a missing episode (its title)
     hunt_pick: HashMap<(u64, u32, u32), String>,
     /// How downloads go (by episode)
@@ -2630,7 +2638,21 @@ impl RenameWindow {
                     j.keys.push(k);
                     j.targets.push(target);
                 }
-                None => jobs.push(Job { release, alternatives: Vec::new(), show: show.name.clone(), keys: vec![k], targets: vec![target], sound, languages: languages.clone() }),
+                None => jobs.push(Job { release, alternatives: Vec::new(), show: show.name.clone(), keys: vec![k], targets: vec![target], sound, languages: languages.clone(), imdb: String::new(), subtitles: Vec::new() }),
+            }
+        }
+        // the subtitles checked under each episode (when subtitles are downloaded at all)
+        for j in &mut jobs {
+            let Some(show) = self.plans.iter().filter_map(|p| p.show.as_ref()).find(|s| s.id == j.keys[0].0) else { continue };
+            j.imdb = show.externals.imdb.clone().unwrap_or_default();
+            if self.config.subtitles.download && !j.imdb.is_empty() {
+                for &k in &j.keys {
+                    for l in self.subtitle_languages() {
+                        if !self.hunt_subs_off.contains(&(k, l.clone())) {
+                            j.subtitles.push((k.1, k.2, l));
+                        }
+                    }
+                }
             }
         }
         // the releases to try instead (sound not the one wanted): the others with all its
@@ -4167,12 +4189,20 @@ impl RenameWindow {
                         j.keys.push(k);
                         j.targets.push(target);
                     }
-                    None => jobs.push(Job { release, alternatives: Vec::new(), show: show.name.clone(), keys: vec![k], targets: vec![target], sound: sound.clone(), languages: languages.clone() }),
+                    None => jobs.push(Job { release, alternatives: Vec::new(), show: show.name.clone(), keys: vec![k], targets: vec![target], sound: sound.clone(), languages: languages.clone(), imdb: String::new(), subtitles: Vec::new() }),
                 }
             }
         }
         if jobs.is_empty() {
             return;
+        }
+        let imdb = show.externals.imdb.clone().unwrap_or_default();
+        let with_subtitles = self.config.subtitles.download && !n.no_subtitles && !imdb.is_empty();
+        for j in &mut jobs {
+            j.imdb = imdb.clone();
+            if with_subtitles {
+                j.subtitles = j.keys.iter().flat_map(|k| languages.iter().map(move |l| (k.1, k.2, l.clone()))).collect();
+            }
         }
         self.job_shows.insert(show.id, show.name.clone());
         self.new_show = None;
@@ -4307,11 +4337,25 @@ impl RenameWindow {
                 });
             }
         }
+        // with subtitles (in the languages set): fetched as each episode plays
+        let languages = self.subtitle_languages().join(", ");
+        let with_subtitles: View = if self.config.subtitles.download && n.show.as_ref().is_some_and(|s| s.externals.imdb.is_some()) {
+            CheckBox::new()
+                .is_checked(!n.no_subtitles)
+                .content(format!("{} ({languages})", tr("I titulky", "With subtitles")))
+                .on_is_checked_changed(context.callback(|v: Option<bool>| Msg::NewShowSubtitles(v.unwrap_or(false))))
+                .tip(wrap(tr(
+                    "Stáhnou se, až půjde díl přehrát (verze k vydání, jinak nejbližší). Po dostažení se ověří časování.",
+                    "Downloaded as soon as an episode plays (the version for the release, else the nearest). Their timing is checked once it is whole.",
+                ), 50))
+                .into()
+        } else {
+            Border::new().into()
+        };
         let buttons = StackPanel::new()
             .orientation(Orientation::Horizontal)
             .spacing(8.0)
             .horizontal_alignment(HorizontalAlignment::Right)
-            .margin(Thickness::new(0.0, 16.0, 0.0, 0.0))
             .children(vec![
                 Button::new()
                     .min_width(SETTINGS_BUTTON)
@@ -4330,7 +4374,11 @@ impl RenameWindow {
                     ScrollViewer::new()
                         .max_height((self.height - 200.0).max(160.0))
                         .content(StackPanel::new().spacing(10.0).children(parts)),
-                    buttons.grid_row(1),
+                    Grid::new()
+                        .columns([GridLength::STAR, GridLength::Auto])
+                        .margin(Thickness::new(0.0, 16.0, 0.0, 0.0))
+                        .children((Border::new().vertical_alignment(VerticalAlignment::Center).content(with_subtitles), buttons.grid_column(1)))
+                        .grid_row(1),
                 )),
             )
             .on_closed(context.callback(|_: ContentDialogResult| Msg::NewShowClose))
@@ -4433,6 +4481,7 @@ impl Component for RenameWindow {
             hunts: HashMap::new(),
             hunt_tasks: Vec::new(),
             hunt_on: HashSet::new(),
+            hunt_subs_off: HashSet::new(),
             hunt_pick: HashMap::new(),
             downloads: HashMap::new(),
             agent_watch: None,
@@ -5097,6 +5146,13 @@ impl Component for RenameWindow {
                     self.hunts.insert((show, season), hunt);
                 }
             }
+            Msg::HuntSubtitles(k, language, on) => {
+                if on {
+                    self.hunt_subs_off.remove(&(k, language));
+                } else {
+                    self.hunt_subs_off.insert((k, language));
+                }
+            }
             Msg::HuntCheck(k, on) => {
                 if on {
                     self.hunt_on.insert(k);
@@ -5452,6 +5508,11 @@ impl Component for RenameWindow {
                 }
             }
             Msg::NewShowDownload => self.download_new_show(context),
+            Msg::NewShowSubtitles(on) => {
+                if let Some(n) = &mut self.new_show {
+                    n.no_subtitles = !on;
+                }
+            }
             Msg::TorrentsOn(on) => {
                 self.config.torrents.enabled = Some(on);
                 let _ = self.config.save(&self.config_path);
@@ -6860,9 +6921,47 @@ impl Component for RenameWindow {
                                     let vars = episodist::naming::Vars { show: &s.name, year: s.year(), season, episodes: &[m.episode], title, airdate: None, release: &part };
                                     episodist::naming::render(&self.template, &vars, self.config.naming.windows_compatible).ok()
                                 });
-                                match (stem, state) {
+                                match (&stem, state) {
                                     (Some(stem), _) => cells.push(target(&plan.dir.join("x"), &target_dir(plan).join(format!("{stem}.mkv")), row)),
                                     (None, _) => cells.push(same(String::new(), row)),
+                                }
+                                // its subtitles, fetched as soon as it plays: a row per language, as
+                                // under a video (⤓ the release's name; on the right their name)
+                                let imdb = plan.show.as_ref().and_then(|s| s.externals.imdb.clone());
+                                if let (Some(stem), Some((r, _)), None, Some(_)) = (&stem, &taken, state, imdb)
+                                    && self.config.subtitles.download
+                                {
+                                    for (i, l) in self.subtitle_languages().into_iter().enumerate() {
+                                        row += 1;
+                                        cells.push(line(row));
+                                        let on = !self.hunt_subs_off.contains(&(k, l.clone()));
+                                        let lang = l.clone();
+                                        cells.push(check(on, row, indent, Box::new(move |v| Msg::HuntSubtitles(k, lang.clone(), v))));
+                                        let code = if i == 0 && self.remove_language { String::new() } else { format!(".{l}") };
+                                        let text = format!("{}{code}.srt", r.title);
+                                        let name = TextBlock::new().text(text.clone()).text_trimming(TextTrimming::CharacterEllipsis).vertical_alignment(VerticalAlignment::Center);
+                                        let tip = tr(
+                                            "Stáhnou se, až půjde díl přehrát (verze k tomuto vydání, jinak nejbližší). Po dostažení se ověří časování.",
+                                            "Downloaded as soon as the episode plays (the version for this release, else the nearest). Their timing is checked once it is whole.",
+                                        );
+                                        let icon = glyph_text("\u{E823}", 12.0, ThemeBrush::PrimaryText.into()).opacity(0.6).tip(tip);
+                                        cells.push(details(row, &[l.as_str()], None, None, Some(icon)));
+                                        cells.push(
+                                            Grid::new()
+                                                .columns([GridLength::Pixel(20.0), GridLength::STAR])
+                                                .vertical_alignment(VerticalAlignment::Center)
+                                                .children((
+                                                    glyph_text("\u{E896}", 13.0, Color::rgb(0x2E, 0x9E, 0x44).into()).vertical_alignment(VerticalAlignment::Center),
+                                                    name.grid_column(1),
+                                                ))
+                                                .grid_row(row)
+                                                .grid_column(2)
+                                                .margin(Thickness::new(indent, 0.0, 0.0, 0.0))
+                                                .tip(text)
+                                                .into(),
+                                        );
+                                        cells.push(target(&plan.dir.join("x"), &target_dir(plan).join(format!("{stem}{code}.srt")), row));
+                                    }
                                 }
                             }
                         }

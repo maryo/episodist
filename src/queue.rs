@@ -23,6 +23,13 @@ pub struct Job {
     pub targets: Vec<Wanted>,
     pub sound: Vec<String>,
     pub languages: Vec<String>,
+    /// The show's IMDb id (to find subtitles by)
+    #[serde(default)]
+    pub imdb: String,
+    /// Subtitles to fetch from the sites, per episode (season, episode, language): as soon as
+    /// the episode plays, checked when it is whole
+    #[serde(default)]
+    pub subtitles: Vec<(u32, u32, String)>,
 }
 
 /// How a job goes.

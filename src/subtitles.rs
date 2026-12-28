@@ -506,6 +506,115 @@ pub fn inside_has(e: &crate::sync::Embedded, language: &str, inside: crate::conf
         })
 }
 
+/// What an episode downloaded from a torrent asks for: its subtitles in `languages`, saved next
+/// to its video while it still downloads (it plays already); `wanted`: the languages wanted, most
+/// first (the most wanted one there goes without a code when `drop_code`).
+pub struct ForDownload<'a> {
+    pub video: &'a Path,
+    pub imdb: &'a str,
+    pub season: u32,
+    pub episode: u32,
+    pub languages: &'a [String],
+    pub wanted: &'a [String],
+    pub drop_code: bool,
+    pub inside: crate::config::Inside,
+    pub tolerance: i64,
+}
+
+/// The subtitles of a video being downloaded, found on the sites set up and saved next to it
+/// (those its torrent brought, or its header says it has inside, enough: none looked for). Its
+/// timing cannot be checked yet (the video is not whole): the version made for this file or its
+/// release is taken. `reference`: when it is whole, what to check against (then checked, fixed).
+/// The files saved, with their language.
+pub fn save_for_download(sites: &Sites, memo: &mut Memo, d: &ForDownload, reference: Option<&Reference>) -> Vec<(String, PathBuf)> {
+    let header = crate::sync::Embedded { reference: None, tracks: crate::sync::header_tracks(d.video) };
+    let todo: Vec<&String> = d
+        .languages
+        .iter()
+        .filter(|l| !has_subtitles(d.video, l) && !inside_has(&header, l, d.inside))
+        .collect();
+    let langs: Vec<&str> = todo.iter().map(|l| l.as_str()).collect();
+    let mut saved = Vec::new();
+    let kept = (std::time::Duration::from_secs(1800), std::time::Duration::from_secs(1800));
+    for l in todo {
+        let found = sites.find(memo, d.video, d.imdb, d.season, d.episode, l, &langs, reference, d.tolerance, kept);
+        let Some(t) = found.best else { continue };
+        let bytes = t.fixed.clone().unwrap_or_else(|| t.file.bytes.clone());
+        let ext = t.file.name.rsplit_once('.').map_or("srt", |(_, e)| e).to_lowercase();
+        let Some(stem) = d.video.file_stem().map(|s| s.to_string_lossy().into_owned()) else { continue };
+        // the languages the episode has now and gets: the most wanted one without a code
+        let mut present: Vec<String> = subtitle_files(d.video).iter().filter_map(|p| subtitle_language(p)).collect();
+        present.push(l.clone());
+        let best = best_language(&present, d.wanted);
+        let to = if d.drop_code && best.as_deref() == Some(l.as_str()) {
+            d.video.with_file_name(format!("{stem}.{ext}"))
+        } else {
+            d.video.with_file_name(format!("{stem}.{l}.{ext}"))
+        };
+        if to.is_file() {
+            let _ = give_code(&to, l);
+        }
+        let to = crate::fsops::free_name(&to);
+        if std::fs::write(&to, &bytes).is_ok() {
+            if reference.is_some() && matches!(t.fit, Some(Fit::Fine | Fit::Off { .. })) {
+                crate::sync::remember_fit(&to, d.video, d.tolerance);
+            }
+            saved.push((l.clone(), to));
+        }
+    }
+    saved
+}
+
+/// After the video is whole: the subtitles saved while it downloaded checked against it (its own
+/// subtitles, or those its timing comes from); fixed when off; another version when they do not
+/// fit (and one does). Those that cannot be checked stay as they are.
+pub fn check_downloaded(sites: &Sites, d: &ForDownload, saved: &[(String, PathBuf)]) {
+    let Ok(Some(reference)) = crate::sync::reference_for(d.video, None) else { return };
+    let mut memo = Memo::default();
+    for (l, file) in saved {
+        let Ok(subs) = Subtitles::read_for(file, Some(d.video)) else { continue };
+        if !reference.covers(&subs) {
+            continue;
+        }
+        let s = align(&subs, &reference, d.tolerance);
+        match s.fit {
+            Fit::Fine => crate::sync::remember_fit(file, d.video, d.tolerance),
+            Fit::Off { .. } => {
+                if std::fs::write(file, s.fixed(&subs)).is_ok() {
+                    crate::sync::remember_fit(file, d.video, d.tolerance);
+                }
+            }
+            Fit::Unsure => {
+                // another version that fits (checked against the video now)
+                let kept = (std::time::Duration::from_secs(1800), std::time::Duration::from_secs(1800));
+                let langs = [l.as_str()];
+                let found = sites.find(&mut memo, d.video, d.imdb, d.season, d.episode, l, &langs, Some(&reference), d.tolerance, kept);
+                if let Some(t) = found.best
+                    && matches!(t.fit, Some(Fit::Fine | Fit::Off { .. }))
+                {
+                    let bytes = t.fixed.clone().unwrap_or_else(|| t.file.bytes.clone());
+                    if std::fs::write(file, &bytes).is_ok() {
+                        crate::sync::remember_fit(file, d.video, d.tolerance);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The subtitle files next to a video ("X.srt", "X.cs.srt").
+fn subtitle_files(video: &Path) -> Vec<PathBuf> {
+    let Some(stem) = video.file_stem().map(|s| s.to_string_lossy().into_owned()) else { return Vec::new() };
+    let Some(dir) = video.parent() else { return Vec::new() };
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| crate::plan::media_kind(p) == Some(crate::plan::MediaKind::Subtitle) && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&format!("{stem}."))))
+        .collect()
+}
+
 /// Saves the picked subtitles next to the video.
 pub fn save(video: &Path, language: &str, t: &Tried) -> Result<PathBuf> {
     let Some(p) = target(video, language, &t.file) else { bail!("subtitles in that language are there already") };
