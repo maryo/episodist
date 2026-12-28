@@ -4682,8 +4682,8 @@ impl RenameWindow {
                             .vertical_alignment(VerticalAlignment::Center)
                             .text_wrapping(TextWrapping::Wrap)
                             .text(match self.firewall_open {
-                                Some(true) => format!("{} {}", tr("Povoleno, port", "Allowed, port"), self.config.remote.port),
-                                Some(false) => tr("Telefony blokuje: povolte je", "It blocks the phones: allow them").to_string(),
+                                Some(true) => format!("{} {})", tr("Příchozí připojení povolena (port", "Incoming connections allowed (port"), self.config.remote.port),
+                                Some(false) => tr("Blokuje příchozí připojení: povolte je", "It blocks incoming connections: allow them").to_string(),
                                 None => tr("Zjišťování…", "Finding out…").to_string(),
                             })
                             .into()),
