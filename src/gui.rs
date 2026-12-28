@@ -5082,13 +5082,12 @@ impl Component for RenameWindow {
             Msg::FindMissing(sections) => self.find_missing(&sections, context),
             Msg::Hunted(slot) => {
                 if let Some(((show, season), hunt)) = take(&slot) {
-                    // every episode a release was found for is checked (the preferences only order
-                    // the releases and warn)
+                    // episodes found without a warning are checked; those with one wait for the user
                     if let Hunt::Done { missing, .. } = &hunt {
                         for m in missing {
                             let k = (show, season, m.episode);
                             self.hunt_pick.remove(&k);
-                            if self.hunt_taken(&hunt, k).is_some() {
+                            if self.hunt_taken(&hunt, k).is_some_and(|(_, doubts)| doubts.is_empty()) {
                                 self.hunt_on.insert(k);
                             } else {
                                 self.hunt_on.remove(&k);
