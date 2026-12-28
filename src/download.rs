@@ -329,6 +329,90 @@ fn fetch_torrent(url: &str) -> Result<Source> {
     bail!("too many redirects for the .torrent")
 }
 
+/// The files of a torrent (its path in it, size), from its metadata alone (a magnet link's from
+/// others, DHT): what it brings, before anything of it is downloaded. Err: not there within
+/// `wait` (or `stop` said so).
+pub fn files_of(source: &Source, wait: Duration, stop: &dyn Fn() -> bool) -> Result<Vec<(String, i64)>> {
+    let dir = work_dir().context("no folder for downloads")?.join("look");
+    std::fs::create_dir_all(&dir)?;
+    // (a .torrent fetched for this only: removed after)
+    let mut fetched = None;
+    let source = match source {
+        Source::Url(u) => {
+            let s = fetch_torrent(u)?;
+            if let Source::File(f) = &s {
+                fetched = Some(f.clone());
+            }
+            s
+        }
+        s => s.clone(),
+    };
+    let mut pack = SettingsPack::new();
+    pack.set_bool(settings::bools::ENABLE_DHT, true)?;
+    // (any free port: the downloading process may hold the usual one)
+    pack.set_str(settings::strings::LISTEN_INTERFACES, "0.0.0.0:0")?;
+    let manager = SessionManager::start(&pack)?;
+    let mut params = match &source {
+        Source::Magnet(m) => AddTorrentParams::from_magnet(m)?,
+        Source::File(file) => AddTorrentParams::from_file(file)?,
+        Source::Url(u) => bail!("not a torrent: {u}"),
+    };
+    params.set_flags(params.flags() | TorrentFlags::DEFAULT_DONT_DOWNLOAD);
+    let handle = manager.download(&params, &dir)?;
+    let start = Instant::now();
+    let found = loop {
+        if let Some(i) = handle.torrent_info()? {
+            break Some(i);
+        }
+        if stop() || start.elapsed() > wait {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    let _ = manager.session().remove_torrent(&handle, RemoveFlags::DELETE_PARTFILE);
+    if let Some(f) = fetched {
+        let _ = std::fs::remove_file(f);
+    }
+    let info = found.context("the torrent's list of files did not come in time")?;
+    Ok(info.files().into_iter().map(|f| (f.path, f.size)).collect())
+}
+
+/// The subtitles a torrent's files bring in `languages`: each language once, and whether they
+/// are pictures only (VobSub, PGS) there.
+pub fn subtitles_brought(files: &[(String, i64)], languages: &[String]) -> Vec<(String, bool)> {
+    let mut out: Vec<(String, bool)> = Vec::new();
+    for (path, _) in files {
+        let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        let Some((stem, ext)) = file.rsplit_once('.') else { continue };
+        let ext = ext.to_lowercase();
+        if !SUBTITLES.contains(&ext.as_str()) {
+            continue;
+        }
+        // a VobSub's .sub goes with its .idx (counted by it)
+        let lower = path.to_lowercase();
+        if ext == "sub" && files.iter().any(|(p, _)| p.to_lowercase() == format!("{}.idx", &lower[..lower.len() - 4])) {
+            continue;
+        }
+        let picture = matches!(ext.as_str(), "idx" | "sup");
+        // what its name says: its tags ("….cs.srt"), its words ("2_Czech.srt"), its folder's
+        let folder = path.rsplit(['/', '\\']).nth(1).unwrap_or("");
+        let (_, tags) = crate::naming::split_subtitle_tags(stem);
+        let says: Vec<String> = tags
+            .iter()
+            .map(|t| t.to_lowercase())
+            .chain(stem.split(|c: char| !c.is_alphanumeric()).map(str::to_lowercase))
+            .chain(folder.split(|c: char| !c.is_alphanumeric()).map(str::to_lowercase))
+            .collect();
+        let Some(l) = languages.iter().find(|l| says.iter().any(|t| t == *l || same_language(t, l) || crate::sync::language_code(t) == Some(l.as_str()))) else { continue };
+        match out.iter_mut().find(|(x, _)| x == l) {
+            // pictures only while no text ones come
+            Some((_, p)) => *p = *p && picture,
+            None => out.push((l.clone(), picture)),
+        }
+    }
+    out
+}
+
 /// A .torrent's name (its info's "name"), read without the rest of it.
 pub fn torrent_name(bytes: &[u8]) -> Option<String> {
     let find = |hay: &[u8], what: &[u8]| hay.windows(what.len()).position(|w| w == what);
@@ -846,5 +930,10 @@ mod given_tests {
         assert_eq!(magnet_name("magnet:?dn=a%2"), Some("a%2".into()));
         let t = b"d8:announce3:abc4:infod5:filesld6:lengthi1e4:pathl5:a.mkveee4:name17:Show.S01.1080p-XY12:piece lengthi1eee";
         assert_eq!(torrent_name(t).as_deref(), Some("Show.S01.1080p-XY"));
+        let f = |p: &str| (p.to_string(), 1i64);
+        let langs = vec!["cs".to_string(), "en".to_string()];
+        let files = [f("Show.S04/Show.S04E01.mkv"), f("Show.S04/Subs/Show.S04E01.cs.idx"), f("Show.S04/Subs/Show.S04E01.cs.sub"), f("Show.S04/Subs/S04E01/3_English.srt")];
+        assert_eq!(subtitles_brought(&files, &langs), vec![("cs".to_string(), true), ("en".to_string(), false)]);
+        assert!(subtitles_brought(&[f("Show.S04E01.mkv")], &langs).is_empty());
     }
 }

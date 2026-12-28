@@ -1350,6 +1350,17 @@ struct NewShow {
     typed: u64,
     /// TVmaze being asked for the name typed
     looking: bool,
+    /// What the releases chosen bring (their files read from the torrent), by release name
+    brought: HashMap<String, Brought>,
+}
+
+/// The subtitles a chosen release's torrent brings: its files being read, read (language, in
+/// pictures only), or not known (it did not say in time).
+#[derive(Clone, Debug)]
+enum Brought {
+    Looking,
+    Found(Vec<(String, bool)>),
+    Unknown,
 }
 
 /// Looking for a season's missing episodes (key: the show's TVmaze id and the season).
@@ -1836,6 +1847,8 @@ enum Msg {
     NewShowSubtitles(String, bool),
     /// A season's subtitles found (which episodes have them in each language)
     NewShowSubsFound(u64, Slot<(u32, HashMap<String, std::collections::BTreeSet<u32>>)>),
+    /// What a release's torrent brings (by its name)
+    NewShowBrought(String, Slot<Brought>),
     /// A pause in typing after the text's change so many (searched when it is still the latest)
     NewShowPause(u64),
     /// A missing episode's subtitles (in a language) checked or not
@@ -4651,6 +4664,42 @@ impl RenameWindow {
         });
     }
 
+    /// The release taken for a season checked in the "Download a show" dialog (one of them, when
+    /// its episodes come from several).
+    fn new_show_release(&self, season: u32) -> Option<episodist::prowlarr::Release> {
+        let n = self.new_show.as_ref()?;
+        let hunt = n.hunts.get(&season)?;
+        let (options, ranked) = season_options(hunt, season, &self.config.torrents.prefs);
+        let option = season_option(hunt, &options, n.pick.get(&season))?;
+        option_releases(hunt, &ranked, &option).into_iter().next().map(|(_, c)| c.release)
+    }
+
+    /// The torrents of the releases chosen read (their files: what subtitles they bring), each
+    /// once, in the background.
+    fn look_brought(&mut self, context: &ComponentContext<Self>) {
+        let languages = self.subtitle_languages();
+        let Some(n) = &self.new_show else { return };
+        let mut seasons: Vec<u32> = n.chosen.iter().copied().collect();
+        seasons.sort_unstable();
+        let releases: Vec<episodist::prowlarr::Release> = seasons.iter().filter_map(|s| self.new_show_release(*s)).collect();
+        for release in releases {
+            let Some(n) = &mut self.new_show else { return };
+            if n.brought.contains_key(&release.title) {
+                continue;
+            }
+            n.brought.insert(release.title.clone(), Brought::Looking);
+            let report = context.completion();
+            let languages = languages.clone();
+            std::thread::spawn(move || {
+                let b = match episodist::download::Source::of(&release).map(|s| episodist::download::files_of(&s, Duration::from_secs(90), &|| false)) {
+                    Some(Ok(files)) => Brought::Found(episodist::download::subtitles_brought(&files, &languages)),
+                    _ => Brought::Unknown,
+                };
+                let _ = report.complete(Msg::NewShowBrought(release.title.clone(), Arc::new(Mutex::new(Some(b)))));
+            });
+        }
+    }
+
     /// A given torrent sent to the downloading process: its episodes not in the library yet,
     /// into their season's folder, named by the format (subtitles as for found ones).
     fn download_given(&mut self, g: GivenRead, context: &ComponentContext<Self>) {
@@ -4918,8 +4967,26 @@ impl RenameWindow {
             // the heading on a line of its own, the languages under it (each with its state)
             let heading: View = TextBlock::new().text(tr("Titulky", "Subtitles")).font_weight(FontWeight::SEMI_BOLD).margin(Thickness::new(0.0, 0.0, 0.0, 4.0)).into();
             let mut cells: Vec<View> = Vec::new();
+            // what the chosen releases' torrents bring
+            let mut chosen: Vec<u32> = n.chosen.iter().copied().collect();
+            chosen.sort_unstable();
+            let brought: Vec<&Brought> = chosen.iter().filter_map(|s| self.new_show_release(*s)).filter_map(|r| n.brought.get(&r.title)).collect();
+            let looking = brought.iter().any(|b| matches!(b, Brought::Looking));
+            let found: Vec<&(String, bool)> = brought.iter().filter_map(|b| if let Brought::Found(f) = b { Some(f.iter()) } else { None }).flatten().collect();
+            let read_all = !brought.is_empty() && brought.iter().all(|b| matches!(b, Brought::Found(_)));
             for (i, l) in languages.iter().enumerate() {
                 let (status, on) = self.new_show_subs(l);
+                let in_torrent = found.iter().filter(|(x, _)| x == l).map(|(_, p)| *p).reduce(|a, b| a && b);
+                let status = match in_torrent {
+                    Some(pictures) => {
+                        let t = if pictures { tr("torrent má obrázkové", "the torrent has them in pictures") } else { tr("torrent je má", "the torrent has them") };
+                        Some(match status {
+                            Some(s) if !s.is_empty() => format!("{s} · {t}"),
+                            _ => t.to_string(),
+                        })
+                    }
+                    None => status,
+                };
                 let name = SUBTITLE_LANGUAGES.iter().find(|(c, _, _)| c == l).map_or(l.clone(), |(_, cs, en)| tr(cs, en).to_string());
                 let lang = l.clone();
                 let none = status.as_deref() == Some(tr("zatím žádné", "none yet"));
@@ -4974,6 +5041,21 @@ impl RenameWindow {
                         .rows(languages.iter().map(|_| GridLength::Auto).collect::<Vec<_>>())
                         .children(cells)
                         .into(),
+                    // what the torrent brings: being read; or none of these languages
+                    if looking || (read_all && found.is_empty()) {
+                        TextBlock::new()
+                            .text(if looking {
+                                tr("Zjišťuje se, jaké titulky torrent obsahuje…", "Reading which subtitles the torrent has…")
+                            } else {
+                                tr("Torrent titulky v těchto jazycích nemá.", "The torrent has no subtitles in these languages.")
+                            })
+                            .opacity(0.6)
+                            .font_size(12.0)
+                            .margin(Thickness::new(0.0, 4.0, 0.0, 0.0))
+                            .into()
+                    } else {
+                        Border::new().into()
+                    },
                 ] as Vec<View>))
                 .into()
         } else {
@@ -6213,6 +6295,7 @@ impl Component for RenameWindow {
                 if let Some(n) = &mut self.new_show {
                     n.pick.insert(season, (group, quality));
                 }
+                self.look_brought(context);
             }
             Msg::NewShowHunted(id, slot) => {
                 // (for a show picked before: dropped)
@@ -6222,6 +6305,12 @@ impl Component for RenameWindow {
                     && n.chosen.contains(&season)
                 {
                     n.hunts.insert(season, h);
+                }
+                self.look_brought(context);
+            }
+            Msg::NewShowBrought(title, slot) => {
+                if let (Some(n), Some(b)) = (&mut self.new_show, take(&slot)) {
+                    n.brought.insert(title, b);
                 }
             }
             Msg::NewShowDownload => self.download_new_show(context),
