@@ -107,6 +107,20 @@ fn words(name: &str) -> Vec<String> {
     name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
 }
 
+/// A group in a bracket at the end ("… [QxR]"); not a site's tag ("[eztv]") nor a quality or
+/// other mark ("[1080p]").
+fn bracket_group(name: &str) -> Option<String> {
+    static END: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\[([A-Za-z0-9]+)\]\s*(?:\.(?:mkv|mp4|avi))?\s*$").unwrap());
+    let g = END.captures(name.trim())?[1].to_string();
+    let lower = g.to_lowercase();
+    let mark = lower.ends_with('p') && lower[..lower.len() - 1].chars().all(|c| c.is_ascii_digit())
+        || ["x264", "x265", "hevc", "h264", "h265", "web", "webrip", "webdl", "hdtv", "bluray", "multi", "eng", "subs", "4k", "uhd", "hdr"].contains(&lower.as_str());
+    (!SITES.contains(&lower.as_str()) && !mark && !g.chars().all(|c| c.is_ascii_digit())).then_some(g)
+}
+
+/// Sites that put their tag in names ("[eztv]", "rarbg"): no group.
+const SITES: &[&str] = &["eztv", "eztvx", "ettv", "rartv", "rarbg", "vtv", "tgx", "torrentgalaxy", "publichd"];
+
 /// Groups known to release TV shows, as they write their names (to tell them in a name that lost
 /// its dash, wherever they stand in it).
 const KNOWN_GROUPS: &[&str] = &[
@@ -132,7 +146,6 @@ fn known_group(name: &str) -> Option<String> {
 /// cut off its end, the word right after the codec.
 fn group_without_dash(name: &str) -> Option<String> {
     const ENDINGS: &[&str] = &["mkv", "mp4", "avi"];
-    const SITES: &[&str] = &["eztv", "eztvx", "ettv", "rartv", "rarbg", "vtv", "tgx", "torrentgalaxy", "publichd"];
     const CODECS: &[&str] = &["x264", "x265", "h264", "h265", "hevc", "avc", "av1", "xvid", "divx", "264", "265"];
     // what follows a codec yet is no group: sound, colour, other marks
     const NOT_GROUPS: &[&str] = &[
@@ -203,9 +216,15 @@ pub fn read(name: &str) -> Info {
     // (a name cut off inside a bracket at its end: "x264-DEPTH [Season 4 Four Complete")
     static CUT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\s*[\[(][^\])]*$").unwrap());
     let whole = CUT.replace(name.trim(), "");
+    // what uploaders add after the group ("-NTb-Obfuscated", "-FLUX-postbot"), as Sonarr cuts it
+    static JUNK: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(-(RP|1|NZBGeek|Obfuscated|Scrambled|sample|Pre|postbot|xpost|Rakuv[a-z0-9]*|WhiteRev|BUYMORE|AsRequested|AlternativeToRequested|GEROV|Z0iDS3N|Chamele0n|4P|4Planet|AlteZachen|RePACKPOST))+(\s*(\[[^\]]*\]|\([^)]*\)))?(\.(mkv|mp4|avi))?\s*$").unwrap()
+    });
+    let whole = JUNK.replace(whole.trim(), "");
     let group = GROUP
         .captures(whole.trim())
         .map(|c| c[1].to_string())
+        .or_else(|| bracket_group(&whole))
         .or_else(|| known_group(&whole))
         .or_else(|| group_without_dash(&whole))
         .filter(|g| !g.chars().all(|c| c.is_ascii_digit()));
@@ -819,6 +838,12 @@ mod cut_names {
         assert_eq!(read("Show S01E02 NTb 1080p WEB H264 eztv").group.as_deref(), Some("NTb"));
         assert_eq!(read("Edith Finch S01E02 1080p WEB H264").group, None);
         assert_eq!(read("Spider-Man S01E02 1080p WEB H264-FLUX").group.as_deref(), Some("FLUX"));
+        // what uploaders add after the group; a group in a bracket at the end
+        assert_eq!(read("Show.S01E02.1080p.WEB.H264-NTb-Obfuscated").group.as_deref(), Some("NTb"));
+        assert_eq!(read("Show.S01E02.1080p.WEB.H264-FLUX-postbot.mkv").group.as_deref(), Some("FLUX"));
+        assert_eq!(read("Orphan Black (2013) Season 4 S04 + Extras (1080p BluRay x265 HEVC 10bit AAC 5 1 English+German RCVR) [QxR]").group.as_deref(), Some("QxR"));
+        assert_eq!(read("Show S01E02 1080p WEB H264 [eztv]").group, None);
+        assert_eq!(read("Show S01E02 WEB H264 [1080p]").group, None);
     }
 
     #[test]
