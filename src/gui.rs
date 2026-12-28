@@ -4412,7 +4412,7 @@ impl RenameWindow {
                 .on_lost_focus(context.callback(|_| Msg::NewShowFocus(false)))
                 .content(
                     // the box; ◌ by it while TVmaze is asked (its place kept, so the box keeps its width)
-                    Grid::new().columns([GridLength::STAR, GridLength::Pixel(28.0)]).children((
+                    Grid::new().columns([GridLength::STAR, GridLength::Pixel(36.0)]).children((
                         AutoSuggestBox::new()
                             .placeholder_text(tr("Název seriálu", "The show's name"))
                             .text(n.text.clone())
@@ -4565,14 +4565,16 @@ impl RenameWindow {
                                     .columns([GridLength::STAR, GridLength::Pixel(36.0)])
                                     .margin(Thickness::new(28.0, -4.0, 0.0, 0.0))
                                     .children((
+                                        // (the one chosen whole in its tooltip: a narrow dialog cuts it)
                                         ComboBox::new()
                                             .horizontal_alignment(HorizontalAlignment::Stretch)
-                                            .items_source(labels)
+                                            .items_source(labels.clone())
                                             .selected_index(at)
                                             .on_selection_changed(context.callback(move |i: Option<usize>| match i.and_then(|i| picks.get(i)) {
                                                 Some((g, q)) => Msg::NewShowPickRelease(season, g.clone(), q.clone()),
                                                 None => Msg::Nothing,
-                                            })),
+                                            }))
+                                            .tip(at.and_then(|i| labels.get(i)).cloned().unwrap_or_default()),
                                         Border::new().grid_column(1).horizontal_alignment(HorizontalAlignment::Right).vertical_alignment(VerticalAlignment::Center).content(link),
                                     ))
                                     .into(),
@@ -4641,7 +4643,7 @@ impl RenameWindow {
             // as wide as the window lets it (the releases' lines are long), 460 at least
             .max_width(1000.0)
             .content(
-                Grid::new().width((self.width - 200.0).clamp(460.0, 900.0)).rows([GridLength::Auto, GridLength::Auto]).children((
+                Grid::new().width((self.width - 200.0).clamp(460.0, 760.0)).rows([GridLength::Auto, GridLength::Auto]).children((
                     ScrollViewer::new()
                         .max_height((self.height - 200.0).max(160.0))
                         // (room on the right for the scroll bar, drawn over the content)
