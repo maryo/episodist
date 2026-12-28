@@ -508,7 +508,7 @@ fn doubt_text(d: &episodist::release::Doubt) -> String {
         Doubt::FewSeeders { seeders, .. } => format!("{} ({seeders})", tr("Málo seedů", "Few seeders")),
         Doubt::Codec { codec, .. } => format!("{} {codec}", tr("Nepreferovaný kodek", "Codec not preferred:")),
         Doubt::Source { source, .. } => format!("{} {source}", tr("Nepreferovaný zdroj", "Source not preferred:")),
-        Doubt::Sound { .. } => tr("Nepreferovaný zvuk", "Sound not preferred").to_string(),
+        Doubt::Sound { .. } => tr("Nepreferovaný jazyk zvuku", "Sound language not preferred").to_string(),
         Doubt::Quality { quality, .. } if quality == "?" => tr("Neuvedená kvalita", "Quality not said").to_string(),
         Doubt::Quality { quality, .. } => format!("{} {quality}", tr("Nepreferovaná kvalita", "Quality not preferred:")),
     }
