@@ -720,3 +720,14 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod probe_season_word {
+    #[test]
+    fn probe() {
+        for t in ["Orphan Black Season 4 1080p NF WEBRip DD5 1 x264-NTb", "Orphan Black Season 4 Complete 1080p NF WEBRip DD5.1 x264-NTb[rartv]", "Orphan Black (2013) Season 4 S04 + Extras (1080p BluRay x265 HEVC 10bit AAC 5 1 English+German RCVR) [QxR]"] {
+            let i = super::read(t);
+            println!("{t}\n  show={:?} season={:?} eps={:?} pack={} q={:?} src={:?} codec={:?} group={:?}", i.show, i.season, i.episodes, i.is_season_pack(), i.quality, i.source, i.codec, i.group);
+        }
+    }
+}

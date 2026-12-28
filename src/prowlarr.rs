@@ -54,6 +54,9 @@ pub struct Wanted<'a> {
     pub tvmaze: Option<u64>,
     pub season: u32,
     pub episode: Option<u32>,
+    /// The qualities wanted ("1080p"): asked for by name when a season's search comes back full
+    /// (a source that gives 50 at most leaves out the rest)
+    pub qualities: &'a [String],
 }
 
 /// Where Prowlarr keeps its settings on this computer.
@@ -194,7 +197,19 @@ impl Prowlarr {
             }
         };
         match w.episode {
-            None => add(self.search(&format!("{} S{:02}", w.show, w.season), "search")?, &mut found),
+            None => {
+                let text = self.search(&format!("{} S{:02}", w.show, w.season), "search")?;
+                // as many as a source gives at most: what is left out is asked for more closely,
+                // by quality ("Show S04 1080p", "Show Season 4 1080p")
+                let full = text.len() >= 50;
+                add(text, &mut found);
+                if full {
+                    for q in w.qualities.iter().filter(|q| q.as_str() != "?") {
+                        add(self.search(&format!("{} S{:02} {q}", w.show, w.season), "search")?, &mut found);
+                        add(self.search(&format!("{} Season {} {q}", w.show, w.season), "search")?, &mut found);
+                    }
+                }
+            }
             Some(episode) => {
                 add(self.search(&format!("{} S{:02}E{episode:02}", w.show, w.season), "search")?, &mut found);
                 let season = self.search(&format!("{} S{:02}", w.show, w.season), "search")?;
@@ -248,9 +263,9 @@ mod tests {
 
     #[test]
     fn query_with_ids() {
-        let w = Wanted { show: "Supacell", imdb: Some("tt14966898"), tvdb: Some(372151), tvmaze: Some(60521), season: 1, episode: Some(3) };
+        let w = Wanted { show: "Supacell", imdb: Some("tt14966898"), tvdb: Some(372151), tvmaze: Some(60521), season: 1, episode: Some(3), qualities: &[] };
         assert_eq!(query(&w), "Supacell{ImdbId:tt14966898}{TvdbId:372151}{TvMazeId:60521}{Season:01}{Episode:03}");
-        let season = Wanted { show: "Supacell", imdb: None, tvdb: None, tvmaze: None, season: 2, episode: None };
+        let season = Wanted { show: "Supacell", imdb: None, tvdb: None, tvmaze: None, season: 2, episode: None, qualities: &[] };
         assert_eq!(query(&season), "Supacell{Season:02}");
     }
 }
