@@ -272,3 +272,78 @@ fn library_missing(c: &Config, queued: &[(u64, u32, u32)]) -> Vec<serde_json::Va
     }
     out
 }
+
+/// A job chosen on the phone planned as the window plans a torrent: its files read (two minutes
+/// at most), each episode named by its own file as a folder's would be; those that need a
+/// decision (had already, another file where it goes) left out. Its files not read in time: as
+/// it is (named by TVmaze's episodes).
+pub fn plan_from_files(job: Job) -> Job {
+    let c = config();
+    let Ok(rules) = rules(&c) else { return job };
+    let Some(source) = episodist::download::Source::of(&job.release) else { return job };
+    let Ok((files, hash)) = episodist::download::files_and_hash_of(&source, std::time::Duration::from_secs(120), &|| false) else {
+        episodist::log(&format!("phones: {}: its files not read in time, named by TVmaze", job.release.title));
+        return job;
+    };
+    let id = hash.unwrap_or_else(|| format!("{:016x}", job.release.title.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))));
+    let root = episodist::plan::torrent_root(&format!("phone-{id}"));
+    let names: Vec<String> = files.into_iter().map(|(p, _)| p).collect();
+    episodist::plan::set_virtual(&root, &names);
+    let show_id = job.keys.first().map(|k| k.0);
+    let client = episodist::tvmaze::new_client(false);
+    let remembered = |_: &str| None;
+    let mut choose = |_: &std::path::Path, _: &episodist::parse::ShowHint, _: &[Show]| None;
+    let identify = |_: &std::path::Path| None;
+    let mut planned = Vec::new();
+    if let Ok((groups, _)) = episodist::plan::collect(std::slice::from_ref(&root), &rules) {
+        let mut opts = episodist::plan::Options {
+            rules: &rules,
+            keep_names: false,
+            template: c.naming.template.clone(),
+            windows_compatible: c.naming.windows_compatible,
+            subtitle_language: c.naming.subtitle_language,
+            languages: job.languages.clone(),
+            allow_placeholder: false,
+            keep_generic_titles: c.naming.keep_generic_titles,
+            ignore_minor_differences: c.naming.ignore_minor_differences,
+            show_name: None,
+            show_id,
+            library: library(&c),
+            on_conflict: c.naming.on_conflict,
+            taken: Default::default(),
+            remembered: &remembered,
+            choose: &mut choose,
+            identify: &identify,
+        };
+        for g in &groups {
+            if let Ok(plan) = episodist::plan::plan_group(&client, g, &mut opts) {
+                planned.push(plan);
+            }
+        }
+    }
+    episodist::plan::forget_virtual(&root);
+    // the chosen episodes the torrent has, without a decision to make: their own names
+    let mut keys = Vec::new();
+    let mut targets = Vec::new();
+    for item in planned.iter().flat_map(|p| &p.items) {
+        let (episodist::plan::Action::Rename(dst), Some(e)) = (&item.action, &item.episode) else { continue };
+        let video = matches!(dst.extension().map(|x| x.to_string_lossy().to_lowercase()).as_deref(), Some("mkv" | "mp4" | "avi" | "m4v" | "ts" | "mov" | "wmv" | "webm"));
+        let Some(&n) = e.episodes.first() else { continue };
+        let Some(k) = job.keys.iter().find(|k| k.1 == e.season && k.2 == n).copied() else { continue };
+        if !video || !matches!(item.clash, episodist::plan::Clash::None) || keys.contains(&k) {
+            continue;
+        }
+        keys.push(k);
+        targets.push(episodist::download::Wanted { season: e.season, episode: n, stem: dst.with_extension("") });
+    }
+    if keys.is_empty() {
+        episodist::log(&format!("phones: {}: none of the chosen episodes planned from its files, named by TVmaze", job.release.title));
+        return job;
+    }
+    let left = job.keys.len() - keys.len();
+    if left > 0 {
+        episodist::log(&format!("phones: {}: {left} of the chosen episodes left out (not in it, or a decision to make)", job.release.title));
+    }
+    let subtitles = job.subtitles.iter().filter(|(s, e, _)| keys.iter().any(|k| k.1 == *s && k.2 == *e)).cloned().collect();
+    Job { keys, targets, subtitles, ..job }
+}

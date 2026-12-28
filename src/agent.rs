@@ -762,15 +762,21 @@ fn serve_request(stream: std::net::TcpStream, shared: &Arc<Mutex<Shared>>, metho
         let queued: Vec<Key> = shared.lock().unwrap().entries.iter().filter(|e| e.state.status.is_running() || matches!(e.state.status, Status::Failed(_))).flat_map(|e| e.job.keys.clone()).collect();
         let answer = match crate::phone::answer(&method, full, body, &queued) {
             // (a download: its jobs to the queue)
+            // (each release's files read and planned as the window would, many at once; then to
+            // the queue)
             Some(Ok(v)) if path.starts_with("/api/download") => {
                 let jobs: Vec<Job> = serde_json::from_value(v["jobs"].clone()).unwrap_or_default();
-                let mut s = shared.lock().unwrap();
                 for j in jobs {
-                    s.add(j);
+                    let shared = shared.clone();
+                    std::thread::spawn(move || {
+                        let j = crate::phone::plan_from_files(j);
+                        let mut s = shared.lock().unwrap();
+                        s.add(j);
+                        s.save();
+                        drop(s);
+                        changed();
+                    });
                 }
-                s.save();
-                drop(s);
-                changed();
                 Ok(serde_json::json!({ "episodes": v["episodes"] }).to_string())
             }
             Some(Ok(v)) => Ok(v.to_string()),
