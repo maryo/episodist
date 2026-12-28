@@ -282,8 +282,6 @@ pub enum ResourceValue {
     Color(Color),
     Thickness(Thickness),
     CornerRadius(CornerRadius),
-    /// EPISODIST: a number (a size, such as "SplitButtonSecondaryButtonSize")
-    Number(f64),
 }
 
 impl From<Color> for ResourceValue {
@@ -324,7 +322,6 @@ impl ResourceOverrides {
         let value = value.into();
         match &value {
             ResourceValue::Color(_) => {}
-            ResourceValue::Number(value) => assert!(value.is_finite(), "resource override number must be finite"),
             ResourceValue::Thickness(value) => assert!(
                 value.is_finite_non_negative(),
                 "resource override thickness must be finite and non-negative"

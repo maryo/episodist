@@ -6764,8 +6764,6 @@ impl Component for RenameWindow {
             if self.torrents_on() {
                 header_parts.push(
                     SplitButton::new()
-                        // (its arrow narrower than WinUI's 32 px)
-                        .resource_overrides(ResourceOverrides::new().set("SplitButtonSecondaryButtonSize", ResourceValue::Number(28.0)))
                         .content(icon())
                         .on_click(context.callback(|()| Msg::NewShowOpen))
                         .is_enabled(!self.moving)

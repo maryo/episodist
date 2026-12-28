@@ -1326,11 +1326,6 @@ pub fn property_contract(kind: ObjectType, id: PropertyId) -> Option<PropertyCon
             id,
             value: ValueType::ResourceOverrides,
         }),
-        // EPISODIST: a split button's theme resources overridden too
-        (ObjectType::SplitButton, PropertyId::Resources) => Some(PropertyContract {
-            id,
-            value: ValueType::ResourceOverrides,
-        }),
         (ObjectType::Button, PropertyId::Style) => Some(PropertyContract {
             id,
             value: ValueType::ButtonStyle,
@@ -2827,8 +2822,6 @@ pub(crate) fn property_order(kind: ObjectType, id: PropertyId) -> usize {
         (ObjectType::AppBarButton, PropertyId::IsEnabled) => 32,
         (ObjectType::MenuBarItem, PropertyId::Title) => 30,
         (ObjectType::SplitButton, PropertyId::IsEnabled) => 30,
-        // EPISODIST
-        (ObjectType::SplitButton, PropertyId::Resources) => 31,
         (ObjectType::ColorPicker, PropertyId::Color) => 30,
         (ObjectType::ColorPicker, PropertyId::IsAlphaEnabled) => 31,
         (ObjectType::ColorPicker, PropertyId::IsHexInputVisible) => 32,

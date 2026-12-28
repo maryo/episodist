@@ -40,8 +40,6 @@ impl WinUiAdapter {
             let key = windows_reference::IReference::from(key);
             let value: IInspectable = match value {
                 ResourceValue::Color(value) => solid_color_brush(*value)?.into(),
-                // EPISODIST: a number
-                ResourceValue::Number(value) => windows_reference::IReference::from(*value).into(),
                 ResourceValue::Thickness(value) => {
                     windows_reference::IReference::from(native::Thickness {
                         left: value.left,
