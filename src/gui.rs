@@ -218,6 +218,10 @@ fn given_release(given: &Given) -> Result<(String, episodist::prowlarr::Release)
     }
 }
 
+/// A magnet, 16 px, drawn for it (after Phosphor Icons' "magnet-straight", MIT): its straight
+/// lines 1 px on whole pixels (sharp), only the arcs smoothed.
+const MAGNET_ICON: &str = "M3,2 H7 V9 A1,1,0,0,0,9,9 V2 H13 V9 A5,5,0,0,1,3,9 Z M4,3 V9 A4,4,0,0,0,12,9 V3 H10 V9 A2,2,0,0,1,6,9 V3 Z M4,5 H6 V6 H4 Z M10,5 H12 V6 H10 Z";
+
 /// The system's dialog to pick a .torrent; None when cancelled.
 fn pick_torrent() -> Option<PathBuf> {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
@@ -6760,25 +6764,25 @@ impl Component for RenameWindow {
                 ] as Vec<View>),
             )
             .placement(FlyoutPlacement::Bottom);
-            let icon = || FontIcon::new().glyph("\u{E896}").font_size(14.0);
+            // a show found and downloaded (when Prowlarr is on): ⤓, a click
             if self.torrents_on() {
                 header_parts.push(
-                    SplitButton::new()
-                        .content(icon())
+                    Button::new()
+                        .content(StackPanel::new().orientation(Orientation::Horizontal).children((FontIcon::new().glyph("\u{E896}").font_size(14.0), TextBlock::new().text(""))))
                         .on_click(context.callback(|()| Msg::NewShowOpen))
                         .is_enabled(!self.moving)
-                        .tip(tr("Stáhnout seriál… (šipka: torrent ze souboru nebo odkazu, lze ho i přetáhnout do okna)", "Download a show… (the arrow: a torrent from a file or a link; it can be dropped on the window too)"))
-                        .flyout_with(torrents),
-                );
-            } else {
-                header_parts.push(
-                    DropDownButton::new()
-                        .content(icon())
-                        .is_enabled(!self.moving)
-                        .tip(tr("Stáhnout torrent ze souboru nebo odkazu (lze ho i přetáhnout do okna)", "Download a torrent from a file or a link (it can be dropped on the window too)"))
-                        .flyout_with(torrents),
+                        .tip(tr("Stáhnout seriál…", "Download a show…")),
                 );
             }
+            // a torrent: a magnet (Phosphor's "magnet-straight", MIT), its menu
+            header_parts.push(
+                // (a plain button: square like the other icons; a click opens its menu)
+                Button::new()
+                    .content(StackPanel::new().orientation(Orientation::Horizontal).children((PathIcon::new().data(MAGNET_ICON).width(16.0).height(16.0).vertical_alignment(VerticalAlignment::Center), TextBlock::new().text(""))))
+                    .is_enabled(!self.moving)
+                    .tip(tr("Torrent ze souboru nebo odkazu (soubor lze i přetáhnout do okna, odkaz vložit Ctrl+V)", "A torrent from a file or a link (a file can be dropped on the window, a link pasted with Ctrl+V)"))
+                    .flyout_with(torrents),
+            );
         }
         // Settings: only an icon (not used often)
         header_parts.push(
