@@ -26,6 +26,27 @@ pub struct Config {
     /// Shows chosen by hand when the name was ambiguous, keyed by the normalized show name.
     pub shows: BTreeMap<String, ShowRef>,
     pub advanced: Advanced,
+    pub remote: Remote,
+}
+
+/// The phone app: the downloads controlled from the local network (never from the internet), by
+/// phones paired (each with its key).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Remote {
+    pub enabled: bool,
+    /// The port phones reach the downloading process on
+    pub port: u16,
+    /// The clients allowed: IP addresses and CIDR ranges ("192.168.1.0/24"); empty: those of
+    /// local networks (private, shared and link-local addresses), not the internet's
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allowed_ips: Vec<String>,
+}
+
+impl Default for Remote {
+    fn default() -> Self {
+        Remote { enabled: false, port: 8471, allowed_ips: Vec::new() }
+    }
 }
 
 impl Default for Config {
@@ -41,6 +62,7 @@ impl Default for Config {
             torrents: Torrents::default(),
             shows: BTreeMap::new(),
             advanced: Advanced::default(),
+            remote: Remote::default(),
         }
     }
 }

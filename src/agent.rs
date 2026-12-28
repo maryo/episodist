@@ -166,11 +166,13 @@ pub(crate) fn run() -> anyhow::Result<()> {
             for stream in listener.incoming().flatten() {
                 let shared = shared.clone();
                 std::thread::spawn(move || {
-                    let _ = serve(stream, &shared);
+                    let _ = serve(stream, &shared, false);
                 });
             }
         });
     }
+    // asked by the phones paired (from the local network, when that is on)
+    remote_listen(&shared);
     // downloading, one job after another
     {
         let shared = shared.clone();
@@ -607,7 +609,66 @@ fn retry_in(s: &Shared, keys: &[Key]) -> Option<u64> {
 }
 
 /// One HTTP request: GET /state; POST /add (jobs), /pause ({keys, on}), /cancel ({keys}).
-fn serve(stream: std::net::TcpStream, shared: &Arc<Mutex<Shared>>) -> std::io::Result<()> {
+/// The listener for the phones: its port and its stop (the settings changed: started anew).
+static REMOTE: Mutex<Option<(u16, Arc<std::sync::atomic::AtomicBool>)>> = Mutex::new(None);
+
+/// A pairing code shown in a window and until when it holds (a phone sending it is paired).
+static PAIRING: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+
+/// Listens for the phones as the settings say (on: on the local networks, the port set; off:
+/// not at all), replacing the listener there was.
+fn remote_listen(shared: &Arc<Mutex<Shared>>) {
+    let config = episodist::config::Config::default_path().and_then(|p| episodist::config::Config::load(&p).ok()).unwrap_or_default();
+    let mut current = REMOTE.lock().unwrap();
+    if let Some((_, stop)) = current.take() {
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    if !config.remote.enabled {
+        return;
+    }
+    let port = config.remote.port;
+    // (the listener before it may still hold the port a moment)
+    let listener = (0..20).find_map(|_| match std::net::TcpListener::bind(("0.0.0.0", port)) {
+        Ok(l) => Some(l),
+        Err(_) => {
+            std::thread::sleep(Duration::from_millis(100));
+            None
+        }
+    });
+    let Some(listener) = listener else {
+        episodist::log(&format!("phones: cannot listen on port {port}"));
+        return;
+    };
+    let _ = listener.set_nonblocking(true);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    *current = Some((port, stop.clone()));
+    episodist::log(&format!("phones: listening on port {port}"));
+    let shared = shared.clone();
+    let allowed_ips = config.remote.allowed_ips.clone();
+    std::thread::spawn(move || {
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, peer)) => {
+                    // (from the local network only, or the addresses set)
+                    if !episodist::remote::allowed(peer.ip(), &allowed_ips) {
+                        episodist::log(&format!("phones: refused {peer} (not on a local network)"));
+                        continue;
+                    }
+                    let _ = stream.set_nonblocking(false);
+                    let shared = shared.clone();
+                    std::thread::spawn(move || {
+                        let _ = serve(stream, &shared, true);
+                    });
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(200)),
+            }
+        }
+    });
+}
+
+/// Answers a request: a window's (`remote` false: from this computer), or a phone's (with the
+/// key it was paired with; pairing itself only with the code a window shows).
+fn serve(stream: std::net::TcpStream, shared: &Arc<Mutex<Shared>>, remote: bool) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
@@ -615,19 +676,81 @@ fn serve(stream: std::net::TcpStream, shared: &Arc<Mutex<Shared>>) -> std::io::R
     let mut parts = line.split_whitespace();
     let (method, path) = (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string());
     let mut length = 0usize;
+    let mut key = String::new();
     loop {
         let mut h = String::new();
         if reader.read_line(&mut h)? == 0 || h.trim().is_empty() {
             break;
         }
-        if let Some((k, v)) = h.split_once(':')
-            && k.trim().eq_ignore_ascii_case("content-length")
-        {
-            length = v.trim().parse().unwrap_or(0);
+        if let Some((k, v)) = h.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                length = v.trim().parse().unwrap_or(0);
+            } else if k.trim().eq_ignore_ascii_case("authorization") {
+                key = v.trim().trim_start_matches("Bearer").trim().to_string();
+            }
         }
     }
-    let mut body = vec![0u8; length.min(16 << 20)];
+    let mut body = vec![0u8; length.min(if remote { 1 << 20 } else { 16 << 20 })];
     reader.read_exact(&mut body)?;
+    let path = path.split('?').next().unwrap_or("").to_string();
+    // a phone: pairing with the code a window shows; else only with its key, and not what is the
+    // windows' alone
+    if remote {
+        let mut out = stream;
+        let reply = |out: &mut std::net::TcpStream, status: &str, text: String| {
+            let _ = write!(out, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
+            out.flush()
+        };
+        if method == "POST" && path == "/pair" {
+            #[derive(serde::Deserialize)]
+            struct P {
+                code: String,
+                name: String,
+            }
+            let p: Option<P> = serde_json::from_slice(&body).ok();
+            let mut pairing = PAIRING.lock().unwrap();
+            let fits = matches!((&p, pairing.as_ref()), (Some(p), Some((code, until))) if p.code.trim() == code && Instant::now() < *until);
+            if !fits {
+                // (a wrong code: the next try waits, so codes are not guessed)
+                std::thread::sleep(Duration::from_secs(2));
+                return reply(&mut out, "403 Forbidden", serde_json::json!({ "error": "wrong or old code" }).to_string());
+            }
+            *pairing = None;
+            let name = p.map(|p| p.name).unwrap_or_default();
+            let key = episodist::remote::pair(&name);
+            episodist::log(&format!("phones: paired {name}"));
+            return reply(&mut out, "200 OK", serde_json::json!({ "key": key }).to_string());
+        }
+        if episodist::remote::device_of(&key).is_none() {
+            std::thread::sleep(Duration::from_millis(500));
+            return reply(&mut out, "401 Unauthorized", serde_json::json!({ "error": "not paired" }).to_string());
+        }
+        if path.starts_with("/local/") {
+            return reply(&mut out, "403 Forbidden", serde_json::json!({ "error": "not for phones" }).to_string());
+        }
+        return serve_request(out, shared, &method, &path, &body);
+    }
+    // a window's own: a pairing code to show; the settings for the phones changed
+    if method == "POST" && path == "/local/pairing" {
+        let code = episodist::remote::pairing_code();
+        *PAIRING.lock().unwrap() = Some((code.clone(), Instant::now() + Duration::from_secs(600)));
+        let text = serde_json::json!({ "code": code }).to_string();
+        let mut out = stream;
+        write!(out, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len())?;
+        return out.flush();
+    }
+    if method == "POST" && path == "/local/remote" {
+        remote_listen(shared);
+        let mut out = stream;
+        write!(out, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}")?;
+        return out.flush();
+    }
+    serve_request(stream, shared, &method, &path, &body)
+}
+
+/// What the windows and the phones both ask.
+fn serve_request(stream: std::net::TcpStream, shared: &Arc<Mutex<Shared>>, method: &str, path: &str, body: &[u8]) -> std::io::Result<()> {
+    let (method, path) = (method.to_string(), path.to_string());
     // listened to: the states as they change, for as long as the window stays
     if method == "GET" && path == "/events" {
         return events(stream, shared);

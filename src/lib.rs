@@ -19,6 +19,7 @@ pub mod prowlarr;
 pub mod release;
 pub mod download;
 pub mod queue;
+pub mod remote;
 
 /// A line in episodist.log (%LOCALAPPDATA%\episodist; elsewhere ~/.local/state/episodist): what
 /// happened when there is no console (downloads, subtitles' timing checked).
