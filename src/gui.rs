@@ -223,13 +223,13 @@ fn clash_text(clash: &Clash) -> Option<String> {
             "{} „{}“, {}",
             tr("Nahradí", "Replaces"),
             file_name(p),
-            tr("ten půjde do Koše.", "which goes to the Recycle Bin.")
+            tr("ten se přesune do Koše.", "which goes to the Recycle Bin.")
         ),
         Clash::Same(p) => format!(
             "{} („{}“). {}",
-            tr("Stejný soubor už tu je", "The same file is there already"),
+            tr("Stejný soubor už v cíli je", "The same file is there already"),
             file_name(p),
-            tr("Po zaškrtnutí půjde tahle kopie do Koše.", "Checked, this copy goes to the Recycle Bin.")
+            tr("Po zaškrtnutí se tato kopie přesune do Koše.", "Checked, this copy goes to the Recycle Bin.")
         ),
     })
 }
@@ -320,9 +320,9 @@ fn progress_text(g: &episodist::download::Progress) -> View {
         Some(s) if s >= 3600 => format!("{} {} h {} min", tr("zbývá", "left"), s / 3600, s % 3600 / 60),
         Some(s) if s >= 60 => format!("{} {} min", tr("zbývá", "left"), s / 60),
         Some(s) => format!("{} {s} s", tr("zbývá", "left")),
-        None => tr("nic nepřichází", "nothing comes").to_string(),
+        None => tr("data nepřicházejí", "nothing comes").to_string(),
     };
-    let playable = if g.playable.is_empty() { String::new() } else { format!("\n{}", tr("Už jde přehrát (začátek i konec jsou stažené).", "Can be played already (its start and end are there).")) };
+    let playable = if g.playable.is_empty() { String::new() } else { format!("\n{}", tr("Lze přehrát (začátek i konec jsou stažené).", "Can be played already (its start and end are there).")) };
     let tip = format!(
         "{:.1} / {:.1} MB\n{:.1} MB/s, {left}\n{} {}, {} {}{playable}",
         g.done as f64 / 1e6,
@@ -714,7 +714,7 @@ fn hunt_seasons(
                     season,
                     Hunt::Failed(
                         tr(
-                            "Prowlarr nenalezen. Je potřeba ho nainstalovat (prowlarr.com) a přidat v něm zdroje, nebo zadat jeho adresu v nastavení (Torrenty).",
+                            "Prowlarr nenalezen. Nainstalujte ho (prowlarr.com) a přidejte v něm zdroje, nebo zadejte jeho adresu v Nastavení → Torrenty.",
                             "Prowlarr was not found. Install it (prowlarr.com) and add sources in it, or give its address in Settings (Torrents).",
                         )
                         .into(),
@@ -725,7 +725,7 @@ fn hunt_seasons(
             // its sources: none set up, nothing can be found (said once, the first season)
             match sources.get_or_insert_with(|| p.indexers().map_err(|e| format!("{e:#}"))) {
                 Ok(0) => {
-                    tell(season, Hunt::Failed(tr("V Prowlarru nejsou zapnuté žádné zdroje (Indexers): přidávají se v jeho okně.", "Prowlarr has no sources (Indexers) on: add them in its window.").into()));
+                    tell(season, Hunt::Failed(tr("V Prowlarru nejsou zapnuté žádné zdroje (Indexers). Přidejte je v rozhraní Prowlarru.", "Prowlarr has no sources (Indexers) on: add them in its window.").into()));
                     continue;
                 }
                 Err(e) => {
@@ -878,19 +878,19 @@ fn note_text(text: &str) -> String {
             (r"^login answered (\d+)$", "přihlášení skončilo chybou $1"),
             (r"^login failed \((.*)\)$", "přihlášení se nepovedlo ($1)"),
             (r"^login failed$", "přihlášení se nepovedlo"),
-            (r"^cannot connect.*$", "nejde se připojit"),
-            (r"^cannot read the login answer.*$", "nejde přečíst odpověď na přihlášení"),
+            (r"^cannot connect.*$", "nelze se připojit"),
+            (r"^cannot read the login answer.*$", "nelze přečíst odpověď na přihlášení"),
             (r"^no token in the login answer$", "v odpovědi na přihlášení chybí token"),
             (r"^a bad IMDb id.*$", "chybné IMDb ID"),
-            (r"^too many requests, try again in a moment$", "příliš mnoho požadavků, znovu za chvíli"),
-            (r"^too many requests, try again in a minute$", "příliš mnoho požadavků, znovu za minutu"),
+            (r"^too many requests, try again in a moment$", "příliš mnoho požadavků, zkuste to za chvíli"),
+            (r"^too many requests, try again in a minute$", "příliš mnoho požadavků, zkuste to za minutu"),
             (r"^the search answered (\d+)$", "hledání skončilo chybou $1"),
             (r"^no downloads left today \(again in (.*)\)$", "dnes už nezbývají žádná stažení (znovu za $1)"),
             (r"^no downloads left today$", "dnes už nezbývají žádná stažení"),
             (r"^log in to download$", "ke stažení je potřeba se přihlásit"),
             (r"^download answered (\d+)$", "stažení skončilo chybou $1"),
             (r"^no link in the download answer$", "v odpovědi chybí odkaz ke stažení"),
-            (r"^cannot download.*$", "nejde stáhnout"),
+            (r"^cannot download.*$", "nelze stáhnout"),
             (r"^the download was empty \(the daily limit\?\)$", "stažený soubor je prázdný (denní limit?)"),
             (r"^the download was empty$", "stažený soubor je prázdný"),
             (r"^download cut off.*$", "stahování se přerušilo"),
@@ -904,18 +904,18 @@ fn note_text(text: &str) -> String {
             (r"^OpenSubtitles is not set up$", "OpenSubtitles nejsou nastavené"),
             (r"^no subtitles in the download \(the daily limit\?\)$", "ve staženém souboru nejsou titulky (denní limit?)"),
             (r"^no subtitles in the download$", "ve staženém souboru nejsou titulky"),
-            (r"^cannot read the page.*$", "nejde přečíst stránku"),
-            (r"^cannot read the search answer.*$", "nejde přečíst výsledky hledání"),
-            (r"^cannot read the download answer.*$", "nejde přečíst odpověď na stažení"),
+            (r"^cannot read the page.*$", "nelze přečíst stránku"),
+            (r"^cannot read the search answer.*$", "nelze přečíst výsledky hledání"),
+            (r"^cannot read the download answer.*$", "nelze přečíst odpověď na stažení"),
             (r"^the video is too small to hash$", "video je moc malé na otisk"),
             (r"^the subtitles came as RAR, which is not supported yet$", "titulky přišly v archivu RAR, ten zatím neumím"),
-            (r"^cannot read the ZIP.*$", "nejde přečíst ZIP"),
-            (r"^subtitles in that language are there already$", "titulky v tomhle jazyce už tu jsou"),
-            (r"^cannot keep the login in the Credential Manager.*$", "přihlášení nejde uložit do Správce pověření"),
+            (r"^cannot read the ZIP.*$", "nelze přečíst ZIP"),
+            (r"^subtitles in that language are there already$", "titulky v tomto jazyce už existují"),
+            (r"^cannot keep the login in the Credential Manager.*$", "přihlášení nelze uložit do Správce pověření"),
             // timing
-            (r"^cannot read the times of \.(\w+) subtitles$", "u titulků .$1 nejde přečíst časy"),
+            (r"^cannot read the times of \.(\w+) subtitles$", "u titulků .$1 nelze přečíst časy"),
             (r"^no subtitle lines found$", "v titulcích nejsou žádné repliky"),
-            (r"^cannot read the video as MKV.*$", "video nejde přečíst jako MKV"),
+            (r"^cannot read the video as MKV.*$", "video nelze přečíst jako MKV"),
             // renaming and undo
             (r"^(.+): the old timing is not in the Recycle Bin any more$", "$1: původní časování už v Koši není"),
             (r"^(.+): not in the Recycle Bin any more$", "$1: už není v Koši"),
@@ -924,7 +924,7 @@ fn note_text(text: &str) -> String {
             (r"^(.+): not done$", "$1: neprovedeno"),
             (r"^(.+): (.+) already exists$", "$1: $2 už existuje"),
             (r"^no free name$", "není volný název"),
-            (r"^cannot read (.+)$", "nejde přečíst $1"),
+            (r"^cannot read (.+)$", "nelze přečíst $1"),
         ]
         .into_iter()
         .map(|(re, cs)| (regex::Regex::new(re).unwrap(), cs))
@@ -1227,9 +1227,9 @@ fn fetch_subtitles(
         let titulky = sites.titulky.is_some() && matches!(w.language, "cs" | "sk");
         if !titulky && sites.opensubtitles.is_none() {
             let why = if matches!(w.language, "cs" | "sk") {
-                tr("Pro stahování je potřeba přihlášení k titulky.com (Nastavení).", "To download, log in to titulky.com in Settings.")
+                tr("Pro stahování se přihlaste k titulky.com (Nastavení → Titulky).", "To download, log in to titulky.com in Settings.")
             } else {
-                tr("Tenhle jazyk mají jen OpenSubtitles, a ty nejsou nastavené.", "Only OpenSubtitles have this language, and they are not set up.")
+                tr("Tento jazyk nabízí jen OpenSubtitles, které nejsou nastavené.", "Only OpenSubtitles have this language, and they are not set up.")
             };
             tell(w.video.clone(), w.language, Fetch::Missing(why.into()));
             continue;
@@ -1239,12 +1239,12 @@ fn fetch_subtitles(
         let fetch = match found.best {
             Some(t) => {
                 let release = if t.entry.release.is_empty() { "?".to_string() } else { t.entry.release.clone() };
-                let made = if t.entry.hash_match { tr(", nahrané přesně k tomuhle souboru", ", made for exactly this file") } else { "" };
+                let made = if t.entry.hash_match { tr(", nahrané přesně k tomuto souboru", ", made for exactly this file") } else { "" };
                 let from = format!("{} {}, {} „{release}“{made}.", tr("Z", "From"), t.entry.source.site(), tr("pro", "for"));
                 let (level, note) = match &t.fit {
                     Some(Fit::Fine) => (Level::Fine, format!("{from} {}", tr("Časování sedí.", "The timing fits."))),
                     Some(Fit::Off { .. }) => (Level::Retime, format!("{from} {} {} {}", tr("Časování se srovná:", "The timing gets fixed:"), tr("posun", "shift"), seconds(t.shift))),
-                    _ => (Level::Info, format!("{from} {}", tr("Časování nejde ověřit (video nemá vlastní celé titulky).", "The timing cannot be checked (the video has no whole subtitles of its own)."))),
+                    _ => (Level::Info, format!("{from} {}", tr("Časování nelze ověřit (video nemá vlastní celé titulky).", "The timing cannot be checked (the video has no whole subtitles of its own)."))),
                 };
                 let ext = t.file.name.rsplit_once('.').map_or("srt", |(_, e)| e).to_lowercase();
                 Fetch::Found {
@@ -1261,7 +1261,7 @@ fn fetch_subtitles(
             }
             None => Fetch::Missing(match (found.problem, found.offered) {
                 (Some(p), _) => note_text(&p),
-                (None, 0) => tr("K tomuhle dílu žádné nejsou.", "There are none for this episode.").into(),
+                (None, 0) => tr("Pro tento díl nejsou k dispozici.", "There are none for this episode.").into(),
                 (None, n) => format!("{n} {}", tr("nabízených verzí, žádná na video nesedí.", "offered, none fits the video.")),
             }),
         };
@@ -1366,14 +1366,14 @@ fn check_one(sub: &Path, video: &Path, tolerance: i64, ending: Option<&str>, ref
         }
     };
     let Some(reference) = reference else {
-        return Timing::Missing(tr("Není s čím časování porovnat: video nemá vlastní celé titulky. Titulky, které sedí, jdou pravým tlačítkem označit jako vzor.", "Nothing to compare the timing with: the video has no whole subtitles of its own. Subtitles that fit can be marked as the reference with the right button.").into());
+        return Timing::Missing(tr("Není s čím časování porovnat: video nemá vlastní celé titulky. Titulky, které sedí, lze pravým tlačítkem označit jako vzor.", "Nothing to compare the timing with: the video has no whole subtitles of its own. Subtitles that fit can be marked as the reference with the right button.").into());
     };
     let subs = match Subtitles::read_for(sub, Some(video)) {
         Ok(s) => s,
-        Err(e) => return Timing::Missing(format!("{}: {}", tr("Časování nejde ověřit", "The timing cannot be checked"), note_text(&format!("{e:#}")))),
+        Err(e) => return Timing::Missing(format!("{}: {}", tr("Časování nelze ověřit", "The timing cannot be checked"), note_text(&format!("{e:#}")))),
     };
     if !reference.covers(&subs) {
-        return Timing::Missing(tr("Titulky ve videu jsou jen částečné (např. jen nápisy), časování s nimi porovnat nejde.", "The video's own subtitles are partial (e.g. signs only): the timing cannot be compared with them.").into());
+        return Timing::Missing(tr("Titulky ve videu jsou jen částečné (např. jen nápisy), časování s nimi nelze porovnat.", "The video's own subtitles are partial (e.g. signs only): the timing cannot be compared with them.").into());
     }
     let result = align(&subs, &reference, tolerance);
     match &result.fit {
@@ -1807,12 +1807,12 @@ impl RenameWindow {
         let (bar, text) = match &self.progress {
             Some((done, total, name)) if *total > 1 => (
                 ProgressBar::new().maximum(*total as f64).value(*done as f64),
-                format!("{} {} / {total}: {name}", tr("Načítám z TVmaze", "Loading from TVmaze"), done + 1),
+                format!("{} {} / {total}: {name}", tr("Načítání z TVmaze", "Loading from TVmaze"), done + 1),
             ),
             Some((_, _, name)) => {
-                (ProgressBar::new().is_indeterminate(true), format!("{} {name}…", tr("Načítám z TVmaze", "Loading from TVmaze")))
+                (ProgressBar::new().is_indeterminate(true), format!("{} {name}…", tr("Načítání z TVmaze", "Loading from TVmaze")))
             }
-            None => (ProgressBar::new().is_indeterminate(true), tr("Načítám z TVmaze…", "Loading from TVmaze…").to_string()),
+            None => (ProgressBar::new().is_indeterminate(true), tr("Načítání z TVmaze…", "Loading from TVmaze…").to_string()),
         };
         vec![
             bar.into(),
@@ -2551,7 +2551,7 @@ impl RenameWindow {
                     glyph_text("\u{E896}", 12.0, Color::rgb(0x2E, 0x9E, 0x44).into()).vertical_alignment(VerticalAlignment::Center),
                     Border::new().grid_column(1).content(chooser(&shown, menu)),
                 ))
-                .tip(tr("Vydání chybějících dílů série (u každého dílu jde vybrat i jiné)", "The release of the season's missing episodes (each episode can take another)"))
+                .tip(tr("Vydání chybějících dílů řady (u jednotlivých dílů lze zvolit jiné)", "The release of the season's missing episodes (each episode can take another)"))
                 .into(),
         )
     }
@@ -2795,11 +2795,11 @@ impl RenameWindow {
         let report = context.completion();
         std::thread::spawn(move || {
             let text = match episodist::prowlarr::find(t.prowlarr_url.as_deref(), t.prowlarr_key.as_deref()) {
-                None => tr("Na tomto počítači nenalezen; jinde se zadává jeho adresa a klíč.", "Not found on this computer; elsewhere give its address and key.").to_string(),
+                None => tr("Na tomto počítači nenalezen. Jinde zadejte jeho adresu a klíč.", "Not found on this computer; elsewhere give its address and key.").to_string(),
                 Some(p) => {
                     let place = if p.found && t.prowlarr_url.as_deref().is_none_or(|u| u.trim().is_empty()) { tr("Na tomto počítači", "On this computer") } else { tr("Zadaný ručně", "Set by hand") };
                     match p.indexers() {
-                        Ok(0) => format!("{place}: {}", tr("nemá zapnuté žádné zdroje (Indexers), přidávají se v jeho okně", "no sources (Indexers) on, add them in its window")),
+                        Ok(0) => format!("{place}: {}", tr("nemá zapnuté žádné zdroje (Indexers), přidejte je v rozhraní Prowlarru", "no sources (Indexers) on, add them in its window")),
                         Ok(n) => format!("{place}: {n} {}", if n == 1 { tr("zdroj", "source") } else if (2..=4).contains(&n) { tr("zdroje", "sources") } else { tr("zdrojů", "sources") }),
                         Err(e) => format!("{place}: {}", note_text(&format!("{e:#}"))),
                     }
@@ -3100,7 +3100,7 @@ impl RenameWindow {
             match episodist::history::record(h, done, in_bin, retimed, created) {
                 Ok(()) if count + fixed + downloaded > 0 => self.last_renamed = count + fixed + downloaded,
                 Ok(()) => {}
-                Err(e) => problems.push(format!("{}: {e:#}", tr("nejde uložit pro vrácení", "cannot keep for undo"))),
+                Err(e) => problems.push(format!("{}: {e:#}", tr("nelze uložit pro vrácení", "cannot keep for undo"))),
             }
         }
         // Remember the format, the checkbox and the shows picked by hand.
@@ -3235,11 +3235,11 @@ impl RenameWindow {
             let code = SUBTITLE_LANGUAGES.iter().map(|(c, _, _)| *c).find(|c| *c == language).unwrap_or("");
             match self.fetched.get(&(item.src.clone(), code)) {
                 Some(Fetch::Inside) => {}
-                Some(Fetch::Searching) => busy = Some(tr("Hledám titulky…", "Looking for subtitles…")),
+                Some(Fetch::Searching) => busy = Some(tr("Hledání titulků…", "Looking for subtitles…")),
                 Some(Fetch::Found { .. }) => open = true,
                 Some(Fetch::Missing(why)) => missing.push(why.clone()),
                 // not looked for: the videos still being read, or many episodes (asked for with "Find")
-                None if self.inspect_task.is_some() => busy = Some(tr("Zjišťuji titulky ve videu…", "Reading the subtitles inside the video…")),
+                None if self.inspect_task.is_some() => busy = Some(tr("Zjišťování titulků ve videu…", "Reading the subtitles inside the video…")),
                 None => open = true,
             }
         }
@@ -3439,7 +3439,7 @@ impl RenameWindow {
             candidates.iter().map(|s| s.label()).collect()
         };
         // (typing in it searches: that need not be said)
-        let placeholder = tr("Seriál", "The show");
+        let placeholder = tr("Zvolte seriál", "Choose the show");
         let picker = Border::new()
             // the list opens when the box is clicked or tabbed to, or typed in (not when Windows
             // puts the focus there itself, as it opens the window)
@@ -3519,7 +3519,7 @@ impl RenameWindow {
             TextBlock::new().text(t).font_weight(FontWeight::SEMI_BOLD).horizontal_alignment(HorizontalAlignment::Right)
         };
         let (menu_text, menu_button): (&str, View) = match (self.menu, self.menu_busy) {
-            (_, true) => (tr("Pracuji…", "Working…"), ProgressRing::new().is_active(true).width(20.0).height(20.0).into()),
+            (_, true) => (tr("Probíhá…", "Working…"), ProgressRing::new().is_active(true).width(20.0).height(20.0).into()),
             (Some(true), _) => (
                 tr("Přidaná", "Added"),
                 Button::new().min_width(SETTINGS_BUTTON).content(tr("Odebrat", "Remove")).on_click(context.callback(|()| Msg::MenuRemove)).into(),
@@ -3533,7 +3533,7 @@ impl RenameWindow {
                     .on_click(context.callback(|()| Msg::MenuAdd))
                     .into(),
             ),
-            (None, _) => (tr("Zjišťuji…", "Finding out…"), Border::new().into()),
+            (None, _) => (tr("Zjišťování…", "Finding out…"), Border::new().into()),
         };
         let language = ["auto", "cs", "en"].iter().position(|l| *l == self.config.language).unwrap_or(0);
         ContentDialog::new()
@@ -3847,7 +3847,7 @@ impl RenameWindow {
                         (20, {
                             let t = &self.config.torrents;
                             let found = episodist::prowlarr::find(t.prowlarr_url.as_deref(), t.prowlarr_key.as_deref());
-                            let state = self.prowlarr_state.clone().unwrap_or_else(|| tr("Zjišťuji…", "Finding out…").to_string());
+                            let state = self.prowlarr_state.clone().unwrap_or_else(|| tr("Zjišťování…", "Finding out…").to_string());
                             StackPanel::new()
                                 .grid_row(at(20))
                                 .grid_column(1)
@@ -3878,7 +3878,7 @@ impl RenameWindow {
                                         .into(),
                                 ] as Vec<View>)
                                 .tip(wrap(tr(
-                                    "Prowlarr hledá vydání ve zdrojích, které jsou v něm nastavené. Na tomto počítači se najde sám; jinde se zadává jeho adresa a API klíč.",
+                                    "Prowlarr hledá vydání ve zdrojích, které jsou v něm nastavené. Na tomto počítači se najde sám; jinde zadejte jeho adresu a API klíč.",
                                     "Prowlarr looks for releases in the sources you set up in it. On this computer it is found by itself; elsewhere give its address and API key.",
                                 ), 50))
                                 .into()
@@ -4209,7 +4209,7 @@ impl RenameWindow {
         if self.config.library.root.is_none() {
             parts.push(
                 TextBlock::new()
-                    .text(tr("Nejdřív je potřeba nastavit knihovnu (Nastavení → Knihovna): díly se stahují do ní.", "Set the library first (Settings → Library): episodes are downloaded into it."))
+                    .text(tr("Nejdřív nastavte knihovnu (Nastavení → Knihovna), díly se stahují do ní.", "Set the library first (Settings → Library): episodes are downloaded into it."))
                     .text_wrapping(TextWrapping::Wrap)
                     .foreground(ThemeBrush::SystemCritical)
                     .into(),
@@ -4235,8 +4235,8 @@ impl RenameWindow {
             let had = n.have.get(&season).map_or(0, |h| list.iter().filter(|(e, _)| h.contains(e)).count());
             let label = match had {
                 0 => format!("{} ({count})", seasons_label(&[season], true, self.season_folders())),
-                h if h == list.len() => format!("{} ({count}, {})", seasons_label(&[season], true, self.season_folders()), tr("všechny už jsou", "all there")),
-                h => format!("{} ({count}, {} {h})", seasons_label(&[season], true, self.season_folders()), tr("už je", "there")),
+                h if h == list.len() => format!("{} ({count}, {})", seasons_label(&[season], true, self.season_folders()), tr("všechny v knihovně", "all in the library")),
+                h => format!("{} ({count}, {h} {})", seasons_label(&[season], true, self.season_folders()), tr("v knihovně", "in the library")),
             };
             parts.push(
                 CheckBox::new()
@@ -4250,7 +4250,7 @@ impl RenameWindow {
             // not sure (a quality not allowed, few seeders…)
             let note: Option<(String, Level)> = match n.hunts.get(&season) {
                 None => None,
-                Some(Hunt::Searching) => Some((tr("Hledám…", "Looking…").to_string(), Level::Info)),
+                Some(Hunt::Searching) => Some((tr("Hledání…", "Looking…").to_string(), Level::Info)),
                 Some(Hunt::Complete) => Some((tr("Nic nechybí.", "Nothing is missing.").to_string(), Level::Info)),
                 Some(Hunt::Failed(why)) => Some((note_text(why), Level::Warning)),
                 Some(hunt @ Hunt::Done { missing, language, .. }) => {
@@ -4919,7 +4919,7 @@ impl Component for RenameWindow {
                         self.notice = Some(
                             if there {
                                 tr(
-                                    "Hotovo: pravé tlačítko na složce se seriálem → Episodist.",
+                                    "Hotovo. Episodist je v nabídce pravého tlačítka na složce se seriálem.",
                                     "Done: right-click a folder with a show → Episodist.",
                                 )
                             } else {
@@ -5299,7 +5299,7 @@ impl Component for RenameWindow {
                     let tried = match site {
                         "opensubtitles.com" => match key {
                             Some(k) => episodist::opensubtitles::OpenSubtitles::new(&k).login(&user, &password),
-                            None => Err(anyhow::anyhow!(tr("Nejdřív je potřeba klíč aplikace.", "The app's key is needed first."))),
+                            None => Err(anyhow::anyhow!(tr("Nejdřív zadejte klíč aplikace.", "The app's key is needed first."))),
                         },
                         _ => episodist::titulky::Titulky::new().login(&user, &password),
                     };
@@ -5586,7 +5586,7 @@ impl Component for RenameWindow {
             }
             Msg::CacheClear => {
                 if let Err(e) = episodist::tvmaze::clear_cache() {
-                    self.error = Some(format!("{}: {e}", tr("Mezipaměť nejde vymazat", "Cannot empty the cache")));
+                    self.error = Some(format!("{}: {e}", tr("Mezipaměť nelze vymazat", "Cannot empty the cache")));
                 }
                 // what this window keeps in memory goes too
                 self.references.lock().unwrap().clear();
@@ -5971,7 +5971,7 @@ impl Component for RenameWindow {
         let mark = |mut notes: Vec<(Level, String)>, checking: bool| -> Option<View> {
             notes.sort_by_key(|(level, _)| *level);
             let Some((top, _)) = notes.first() else {
-                return checking.then(|| ring(tr("Kontroluji časování…", "Checking the timing…")));
+                return checking.then(|| ring(tr("Kontrola časování…", "Checking the timing…")));
             };
             let (glyph, size, color): (&str, f64, Brush) = match top {
                 Level::Warning => ("\u{E7BA}", 16.0, Color::rgb(0xD2, 0x92, 0x00).into()),
@@ -6149,7 +6149,7 @@ impl Component for RenameWindow {
                         .background(Color::transparent())
                         .vertical_alignment(VerticalAlignment::Center)
                         .content(glyph_text("\u{E946}", 16.0, ThemeBrush::AccentText.into()))
-                        .tip(tr("Pod tímhle názvem je víc seriálů: který to je?", "Several shows go by this name: pick the right one."))
+                        .tip(tr("Tomuto názvu odpovídá více seriálů. Zvolte správný.", "Several shows go by this name: pick the right one."))
                         .into(),
                 );
                 cells.push(
@@ -6551,7 +6551,7 @@ impl Component for RenameWindow {
                             .vertical_alignment(VerticalAlignment::Center)
                             .grid_row(row)
                             .grid_column(4)
-                            .tip(format!("{}\n{}", tr("Tenhle díl už tam je (stejný soubor):", "This episode is there already (the same file):"), there.display()))
+                            .tip(format!("{}\n{}", tr("Tento díl už v cíli je (stejný soubor):", "This episode is there already (the same file):"), there.display()))
                             .into(),
                     );
                     continue;
@@ -6744,7 +6744,7 @@ impl Component for RenameWindow {
                         ));
                         let icon = match state {
                             Downloading::Going(g) if !g.metadata => Some(progress_text(g)),
-                            Downloading::Going(_) => Some(ring(tr("Zjišťuji obsah torrentu…", "Getting the torrent's description…"))),
+                            Downloading::Going(_) => Some(ring(tr("Načítání obsahu torrentu…", "Getting the torrent's description…"))),
                             Downloading::Retrying { why, in_secs } => Some(retry_icon(why, *in_secs)),
                             _ if self.download_paused(k) => Some(glyph_text("\u{E769}", 12.0, ThemeBrush::PrimaryText.into()).opacity(0.6).tip(tr("Pozastaveno (čeká na řadu)", "Paused (waiting for its turn)"))),
                             _ => Some(ring(tr("Čeká na řadu", "Waiting for its turn"))),
@@ -6763,7 +6763,7 @@ impl Component for RenameWindow {
                         cells.push(details(*row, &[], None, None, icon));
                     };
                     match hunt {
-                        Hunt::Searching => note_row(tr("Hledám chybějící díly…", "Looking for missing episodes…").into(), true, false, &mut cells, &mut row),
+                        Hunt::Searching => note_row(tr("Hledání chybějících dílů…", "Looking for missing episodes…").into(), true, false, &mut cells, &mut row),
                         Hunt::Complete => note_row(tr("Žádný odvysílaný díl nechybí.", "No aired episode is missing.").into(), false, false, &mut cells, &mut row),
                         Hunt::Failed(why) => note_row(note_text(why), false, true, &mut cells, &mut row),
                         Hunt::Done { missing, found, show: show_name, language, .. } => {
@@ -6843,14 +6843,14 @@ impl Component for RenameWindow {
                                     (Some(Downloading::Retrying { why, in_secs }), _) => Some(retry_icon(why, *in_secs)),
                                     (Some(Downloading::Waiting), _) if self.download_paused(k) => Some(glyph_text("\u{E769}", 12.0, ThemeBrush::PrimaryText.into()).opacity(0.6).tip(tr("Pozastaveno (čeká na řadu)", "Paused (waiting for its turn)"))),
                                     (Some(Downloading::Waiting), _) => Some(ring(tr("Čeká na řadu", "Waiting for its turn"))),
-                                    (Some(Downloading::Going(g)), _) if g.metadata => Some(ring(tr("Zjišťuji obsah torrentu…", "Getting the torrent's description…"))),
+                                    (Some(Downloading::Going(g)), _) if g.metadata => Some(ring(tr("Načítání obsahu torrentu…", "Getting the torrent's description…"))),
                                     (Some(Downloading::Going(g)), _) => Some(progress_text(g)),
-                                    (Some(Downloading::Cancelled), _) => Some(ring(tr("Ruším…", "Cancelling…"))),
+                                    (Some(Downloading::Cancelled), _) => Some(ring(tr("Rušení…", "Cancelling…"))),
                                     (Some(Downloading::Done), _) => mark(vec![(Level::Fine, tr("Staženo", "Downloaded").into())], false),
                                     (Some(Downloading::Failed(why)), _) => mark(vec![(Level::Warning, note_text(why))], false),
-                                    (None, Some((_, d))) if d.is_empty() => mark(vec![(Level::Fine, tr("Vybráno podle nastavení: stáhne se bez ptaní.", "Chosen by your preferences: downloaded without asking.").into())], false),
-                                    (None, Some((_, d))) => mark(vec![(Level::Warning, format!("{}\n{}", tr("Není jisté, vydání je na výběr:", "Not sure, choose the release:"), d.iter().map(doubt_text).collect::<Vec<_>>().join("\n")))], false),
-                                    (None, None) => mark(vec![(Level::Warning, tr("Žádné vydání nesplňuje pravidla (kvalita, zvuk).", "No release meets the rules (quality, sound).").into())], false),
+                                    (None, Some((_, d))) if d.is_empty() => mark(vec![(Level::Fine, tr("Vydání odpovídá nastavení, stáhne se bez dotazu.", "Chosen by your preferences: downloaded without asking.").into())], false),
+                                    (None, Some((_, d))) => mark(vec![(Level::Warning, format!("{}\n{}", tr("Vydání neodpovídá nastavení:", "Not sure, choose the release:"), d.iter().map(doubt_text).collect::<Vec<_>>().join("\n")))], false),
+                                    (None, None) => mark(vec![(Level::Warning, tr("Žádné vydání neodpovídá nastavení (kvalita, zvuk).", "No release meets the rules (quality, sound).").into())], false),
                                 };
                                 cells.push(details(row, &[], None, None, icon));
                                 // on the right: its name and place by the format (with how far it is)
@@ -6916,7 +6916,7 @@ impl Component for RenameWindow {
                     FontIcon::new().glyph("\u{E8B7}").font_size(32.0).opacity(0.5),
                     TextBlock::new()
                         .text(tr(
-                            "Sem jdou přetáhnout složky nebo soubory se seriály,\nnebo je přidá tlačítko Přidat složku…",
+                            "Přetáhněte sem složky nebo soubory se seriály,\nnebo použijte tlačítko Přidat složku…",
                             "Drop folders or files with shows here,\nor add them with Add folder…",
                         ))
                         .text_alignment(TextAlignment::Center)
@@ -7038,12 +7038,12 @@ impl Component for RenameWindow {
                                 s => format!("{} {:.1} h", tr("zbývá asi", "about"), s as f64 / 3600.0).replace('.', if czech() { "," } else { "." }) + if czech() { "" } else { " left" },
                             }
                         }
-                        _ => tr("odhaduji, jak dlouho to potrvá", "working out how long it takes").to_string(),
+                        _ => tr("odhad zbývajícího času…", "working out how long it takes").to_string(),
                     };
                     bars.push(bar(
                         vec![
                             TextBlock::new()
-                                .text(format!("{} {done} / {total}, {left}", tr("Kontroluji časování titulků", "Checking the subtitles' timing")))
+                                .text(format!("{} {done} / {total}, {left}", tr("Kontrola časování titulků", "Checking the subtitles' timing")))
                                 .into(),
                             ProgressBar::new().maximum(total as f64).value(done as f64).into(),
                         ],
@@ -7109,7 +7109,7 @@ impl Component for RenameWindow {
                     right.push(
                         glyph_text("\u{E768}", 10.0, Color::rgb(0x2E, 0x9E, 0x44).into())
                             .vertical_alignment(VerticalAlignment::Center)
-                            .tip(format!("{} {playable}", tr("Už jde přehrát:", "Can be played already:")))
+                            .tip(format!("{} {playable}", tr("Lze přehrát:", "Can be played already:")))
                             .into(),
                     );
                 }
@@ -7275,7 +7275,7 @@ impl Component for RenameWindow {
                                 .children((
                                     glyph_text("\u{E896}", 16.0, ThemeBrush::AccentText.into()).vertical_alignment(VerticalAlignment::Center),
                                     StackPanel::new().grid_column(1).spacing(4.0).vertical_alignment(VerticalAlignment::Center).children((
-                                        TextBlock::new().text(format!("{} {done} / {total}", tr("Hledám titulky", "Looking for subtitles"))),
+                                        TextBlock::new().text(format!("{} {done} / {total}", tr("Hledání titulků", "Looking for subtitles"))),
                                         ProgressBar::new().maximum(total as f64).value(done as f64),
                                     )),
                                     Button::new().grid_column(2).content(tr("Zastavit", "Stop")).on_click(context.callback(|()| Msg::FetchStop)),
@@ -7351,7 +7351,7 @@ impl Component for RenameWindow {
         if self.moving {
             // the system's own dialog shows the progress when it takes a while
             left_parts.push(ProgressRing::new().is_active(true).width(16.0).height(16.0).vertical_alignment(VerticalAlignment::Center).into());
-            left_parts.push(TextBlock::new().text(tr("Pracuji…", "Working…")).vertical_alignment(VerticalAlignment::Center).into());
+            left_parts.push(TextBlock::new().text(tr("Probíhá…", "Working…")).vertical_alignment(VerticalAlignment::Center).into());
         } else if let Some(root) = &self.config.library.root
             && self.plans.iter().flat_map(|p| &p.items).any(|i| i.misplaced)
         {
@@ -7379,7 +7379,7 @@ impl Component for RenameWindow {
                     .is_enabled(!self.loading)
                     .on_is_checked_changed(context.callback(|v: Option<bool>| if v == Some(true) { Msg::LibraryPick } else { Msg::MoveFiles(false) }))
                     .tip(wrap(tr(
-                        "Vybere se složka se seriály (třeba E:\\TV Shows) a soubory se do ní přesunou do složek seriálu a série. Změnit jde v nastavení.",
+                        "Vybere se složka se seriály (např. E:\\TV Shows) a soubory se do ní přesunou do složek seriálu a série. Změnit to lze v nastavení.",
                         "Pick the folder with your shows (e.g. E:\\TV Shows); files are moved into its show and season folders. It can be changed in Settings.",
                     ), 50))
                     .into(),
