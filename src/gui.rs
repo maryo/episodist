@@ -4643,7 +4643,7 @@ impl RenameWindow {
             // as wide as the window lets it (the releases' lines are long), 460 at least
             .max_width(1000.0)
             .content(
-                Grid::new().width((self.width - 200.0).clamp(460.0, 760.0)).rows([GridLength::Auto, GridLength::Auto]).children((
+                Grid::new().width((self.width - 200.0).clamp(460.0, 700.0)).rows([GridLength::Auto, GridLength::Auto]).children((
                     ScrollViewer::new()
                         .max_height((self.height - 200.0).max(160.0))
                         // (room on the right for the scroll bar, drawn over the content)
