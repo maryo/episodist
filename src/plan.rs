@@ -1212,7 +1212,7 @@ mod virtual_tests {
         let root = torrent_root("ABC1");
         set_virtual(&root, &["Show.S05.1080p-X/Show.S05E01.1080p-X.mkv".into(), "Show.S05.1080p-X/Show.S05E02.1080p-X.mkv".into(), "Show.S05.1080p-X/Show.S05E01.1080p-X.cs.srt".into(), "Show.S05.1080p-X/readme.txt".into()]);
         let rules = Rules::new(&[], &[]).unwrap();
-        let (groups, _) = collect(&[root.clone()], &rules).unwrap();
+        let (groups, _) = collect(std::slice::from_ref(&root), &rules).unwrap();
         assert_eq!(groups.len(), 1);
         let g = &groups[0];
         assert_eq!(g.hint.name.to_lowercase(), "show");
