@@ -23,6 +23,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 whatlang = "0.18"
 # downloading torrents: libtorrent (bundled, built with CMake; see build/Dockerfile)
 frostwire-rlibtorrent = "0.2.1"
+qrcode = { version = "0.15.0", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

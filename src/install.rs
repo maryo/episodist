@@ -218,6 +218,39 @@ fn hide_window(c: &mut Command) {
     let _ = c;
 }
 
+/// The firewall rule letting the phones reach the downloading process.
+const PHONES_RULE: &str = "Episodist (phones)";
+
+/// Whether the firewall lets the phones in (its rule there and on); None: cannot tell.
+pub fn phones_allowed(port: u16) -> Option<bool> {
+    let script = format!(
+        "$r = Get-NetFirewallRule -DisplayName '{PHONES_RULE}' -ErrorAction SilentlyContinue | Where-Object {{ $_.Enabled -eq 'True' }}; \
+         if (-not $r) {{ 'no'; exit }}; $p = $r | Get-NetFirewallPortFilter | Where-Object {{ $_.LocalPort -eq '{port}' }}; if ($p) {{ 'yes' }} else {{ 'no' }}"
+    );
+    let mut c = Command::new("powershell.exe");
+    c.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+    hide_window(&mut c);
+    let out = c.output().ok()?;
+    match String::from_utf8_lossy(&out.stdout).trim() {
+        "yes" => Some(true),
+        "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// Lets the phones in: a rule for this program on its port, on private and public networks
+/// (Windows 11 makes home networks public); asks for an administrator. Only local networks are
+/// answered anyway (the downloading process sees to that).
+pub fn allow_phones(port: u16) -> Result<()> {
+    let exe = std::env::current_exe().context("cannot find episodist.exe")?;
+    let inner = format!(
+        "Remove-NetFirewallRule -DisplayName '{PHONES_RULE}' -ErrorAction SilentlyContinue; New-NetFirewallRule -DisplayName '{PHONES_RULE}' -Direction Inbound -Action Allow -Protocol TCP -LocalPort {port} -Program '{}' -Profile Private,Public | Out-Null",
+        exe.display().to_string().replace('\'', "''")
+    );
+    let script = format!("Start-Process powershell.exe -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-Command',\"{}\"", inner.replace('"', "\\\""));
+    powershell(&script)
+}
+
 pub fn uninstall() -> Result<()> {
     if !cfg!(windows) {
         bail!("the context menu is for Windows 11 (Explorer)");

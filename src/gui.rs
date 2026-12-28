@@ -560,7 +560,7 @@ const SUBTITLE_LANGUAGES: &[(&str, &str, &str)] = &[("cs", "Čeština", "Czech")
 const AUTO_FETCH: usize = 30;
 
 /// Settings' tabs: general; the library; subtitles.
-const SETTINGS_TABS: &[(&str, &str)] = &[("Obecné", "General"), ("Knihovna", "Library"), ("Titulky", "Subtitles"), ("Torrenty", "Torrents")];
+const SETTINGS_TABS: &[(&str, &str)] = &[("Obecné", "General"), ("Knihovna", "Library"), ("Titulky", "Subtitles"), ("Torrenty", "Torrents"), ("Telefon", "Phone")];
 
 /// The qualities a release may be, best first (Settings' checkboxes).
 const QUALITIES: &[&str] = &["2160p", "1080p", "720p", "480p"];
@@ -2039,6 +2039,14 @@ enum Msg {
     TorrentFiles(PathBuf, Slot<Result<(Vec<(String, i64)>, Option<String>), String>>),
     /// A given torrent taken away (still being read, or failed)
     TorrentForget(PathBuf),
+    /// The phone app: on or off; pair one (a code to show, or why not); forget one; the firewall
+    /// told, allowed
+    RemoteOn(bool),
+    RemotePair,
+    RemotePaired(Slot<Result<String, String>>),
+    RemoteForget(String),
+    FirewallOpen(Option<bool>),
+    FirewallAllow,
     /// A show's episodes aired so far (by season)
     Aired(u64, Slot<HashMap<u32, Vec<u32>>>),
     /// Files and folders pasted (copied in Explorer): as if dropped
@@ -2120,6 +2128,10 @@ struct RenameWindow {
     prowlarr_here: bool,
     /// What Prowlarr is like (Settings): found or not, how many sources it has
     prowlarr_state: Option<String>,
+    /// The phones: the code shown to pair one, the phones paired, whether the firewall lets them in
+    pairing: Option<String>,
+    devices: Vec<episodist::remote::Device>,
+    firewall_open: Option<bool>,
     /// The torrents given (by their root "torrent:<id>"), planned as folders
     torrents: HashMap<PathBuf, TorrentSource>,
     /// The episodes aired so far by show and season (TVmaze; an empty map: being asked)
@@ -4046,6 +4058,63 @@ impl RenameWindow {
         }
     }
 
+    /// Whether the firewall lets the phones in (in the background).
+    fn check_firewall(&mut self, context: &ComponentContext<Self>) {
+        self.firewall_open = None;
+        let port = self.config.remote.port;
+        let report = context.completion();
+        std::thread::spawn(move || {
+            let _ = report.complete(Msg::FirewallOpen(crate::install::phones_allowed(port)));
+        });
+    }
+
+    /// Pairing a phone: a button; then the QR code the phone scans and the code it can be
+    /// typed with, for ten minutes.
+    fn pairing_view(&self, row: i32, context: &ViewContext<Self>) -> View {
+        let Some(code) = &self.pairing else {
+            return Button::new()
+                .grid_row(row)
+                .grid_column(1)
+                .content(tr("Spárovat telefon…", "Pair a phone…"))
+                .on_click(context.callback(|()| Msg::RemotePair))
+                .tip(wrap(tr("Ukáže QR kód: naskenujte ho v aplikaci Episodist v telefonu.", "Shows a QR code: scan it in the Episodist app on the phone."), 50))
+                .into();
+        };
+        let link = episodist::remote::pairing_link(self.config.remote.port, code);
+        let mut parts: Vec<View> = Vec::new();
+        if let Some((modules, side)) = episodist::remote::qr(&link) {
+            // the modules as squares (black on white, a white margin around), 4 px each
+            let cell = 4.0;
+            let quiet = 4;
+            let n = side + 2 * quiet;
+            let mut cells: Vec<View> = Vec::new();
+            for y in 0..side {
+                for x in 0..side {
+                    if modules[y * side + x] {
+                        cells.push(Border::new().grid_row((y + quiet) as i32).grid_column((x + quiet) as i32).background(Color::rgb(0, 0, 0)).into());
+                    }
+                }
+            }
+            parts.push(
+                Grid::new()
+                    .horizontal_alignment(HorizontalAlignment::Left)
+                    .background(Color::rgb(255, 255, 255))
+                    .columns(vec![GridLength::Pixel(cell); n])
+                    .rows(vec![GridLength::Pixel(cell); n])
+                    .children(cells)
+                    .into(),
+            );
+        }
+        let host = episodist::remote::local_addresses().first().map(|a| a.to_string()).unwrap_or_else(|| "?".into());
+        parts.push(
+            TextBlock::new()
+                .text(format!("{} {code}\n{} {host}:{}\n{}", tr("Kód:", "Code:"), tr("Adresa:", "Address:"), self.config.remote.port, tr("Platí 10 minut.", "Valid for 10 minutes.")))
+                .opacity(0.8)
+                .into(),
+        );
+        StackPanel::new().grid_row(row).grid_column(1).grid_column_span(2).spacing(6.0).children(parts).into()
+    }
+
     /// Settings: the context menu entry, the language, generic titles.
     fn settings_view(&self, context: &ViewContext<Self>) -> ContentDialog {
         // the lines of the tab shown (by their place in all of them), and where each goes
@@ -4054,6 +4123,8 @@ impl RenameWindow {
             2 => vec![4, 10, 11, 12, 5, 6, 7],
             3 if !self.torrents_on() => vec![27],
             3 => vec![27, 20, 26, 21, 22, 28, 23, 24, 25],
+            4 if !self.config.remote.enabled => vec![30],
+            4 => vec![30, 31, 32, 33],
             _ => vec![0, 3, 8, 9],
         };
         let at = |n: i32| rows.iter().position(|r| *r == n).unwrap_or(0) as i32;
@@ -4590,6 +4661,72 @@ impl RenameWindow {
                             .on_text_changed(context.callback(|v: std::rc::Rc<str>| Msg::Groups(v.to_string(), true)))
                             .tip(tr("Vydání těchto skupin se nikdy nestáhnou.", "Releases of these groups are never downloaded."))
                             .into()),
+                        // the phone app: on, the firewall, pairing (a QR code), the phones paired
+                        (30, heading(tr("Ovládání", "Control")).grid_row(at(30)).vertical_alignment(VerticalAlignment::Center).into()),
+                        (30, CheckBox::new()
+                            .grid_row(at(30))
+                            .grid_column(1)
+                            .grid_column_span(2)
+                            .is_checked(self.config.remote.enabled)
+                            .content(tr("Z telefonu v domácí síti", "From a phone on the home network"))
+                            .on_is_checked_changed(context.callback(|v: Option<bool>| Msg::RemoteOn(v.unwrap_or(false))))
+                            .tip(wrap(tr(
+                                "Aplikace Episodist v telefonu ovládá stahování na tomto počítači: vidí, co se stahuje, hledá a stahuje seriály. Jen z místní sítě, nikdy z internetu, a jen spárované telefony.",
+                                "The Episodist app on a phone controls the downloads on this computer: it sees what downloads, finds and downloads shows. From the local network only, never the internet, and paired phones only.",
+                            ), 50))
+                            .into()),
+                        (31, heading(tr("Firewall", "Firewall")).grid_row(at(31)).vertical_alignment(VerticalAlignment::Center).into()),
+                        (31, TextBlock::new()
+                            .grid_row(at(31))
+                            .grid_column(1)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .text_wrapping(TextWrapping::Wrap)
+                            .text(match self.firewall_open {
+                                Some(true) => format!("{} {}", tr("Povoleno, port", "Allowed, port"), self.config.remote.port),
+                                Some(false) => tr("Telefony blokuje: povolte je", "It blocks the phones: allow them").to_string(),
+                                None => tr("Zjišťování…", "Finding out…").to_string(),
+                            })
+                            .into()),
+                        (31, if self.firewall_open == Some(false) {
+                            Button::new()
+                                .grid_row(at(31))
+                                .grid_column(2)
+                                .min_width(SETTINGS_BUTTON)
+                                .content(tr("Povolit", "Allow"))
+                                .on_click(context.callback(|()| Msg::FirewallAllow))
+                                .tip(wrap(tr("Windows se zeptá na oprávnění správce. Pravidlo pustí jen Episodist na jeho portu; z internetu ho stejně nikdo neovládá.", "Windows asks for an administrator. The rule lets in Episodist alone on its port; nobody controls it from the internet anyway."), 50))
+                                .into()
+                        } else {
+                            Border::new().grid_row(at(31)).grid_column(2).into()
+                        }),
+                        (32, heading(tr("Spárovat", "Pair")).grid_row(at(32)).vertical_alignment(VerticalAlignment::Top).margin(Thickness::new(0.0, 6.0, 0.0, 0.0)).into()),
+                        (32, self.pairing_view(at(32), context)),
+                        (33, heading(tr("Spárované", "Paired")).grid_row(at(33)).vertical_alignment(VerticalAlignment::Top).margin(Thickness::new(0.0, 6.0, 0.0, 0.0)).into()),
+                        (33, {
+                            let rows: Vec<View> = if self.devices.is_empty() {
+                                vec![TextBlock::new().text(tr("Žádný telefon", "No phone")).opacity(0.6).margin(Thickness::new(0.0, 6.0, 0.0, 0.0)).into()]
+                            } else {
+                                self.devices
+                                    .iter()
+                                    .map(|d| -> View {
+                                        let key = d.key.clone();
+                                        Grid::new()
+                                            .columns([GridLength::STAR, GridLength::Auto])
+                                            .children((
+                                                TextBlock::new().text(d.name.clone()).vertical_alignment(VerticalAlignment::Center).text_trimming(TextTrimming::CharacterEllipsis),
+                                                Button::new()
+                                                    .grid_column(1)
+                                                    .style(ButtonStyle::Subtle)
+                                                    .content(tr("Odebrat", "Remove"))
+                                                    .on_click(context.callback(move |()| Msg::RemoteForget(key.clone())))
+                                                    .tip(tr("Telefon už nebude moct nic ovládat (spárovat jde znovu)", "The phone controls nothing any more (it can be paired again)")),
+                                            ))
+                                            .into()
+                                    })
+                                    .collect()
+                            };
+                            StackPanel::new().grid_row(at(33)).grid_column(1).grid_column_span(2).spacing(2.0).children(rows).into()
+                        }),
                         ]
                         .into_iter()
                         .filter(|(n, _): &(i32, View)| rows.contains(n))
@@ -5520,6 +5657,9 @@ impl Component for RenameWindow {
             groups_text: (None, None),
             new_show: None,
             torrents: HashMap::new(),
+            pairing: None,
+            devices: Vec::new(),
+            firewall_open: None,
             aired: HashMap::new(),
             autostart: false,
             prowlarr_here: episodist::prowlarr::find(None, None).is_some(),
@@ -5714,6 +5854,63 @@ impl Component for RenameWindow {
             }
             Msg::Dropped(DroppedData::Text(t)) if torrent_link(&t).is_some() => self.update(Msg::TorrentGiven(Given::Magnet(t.trim().to_string())), context),
             Msg::PasteFiles(files) => self.add_given_paths(files, context),
+            Msg::RemoteOn(on) => {
+                self.config.remote.enabled = on;
+                let _ = self.config.save(&self.config_path);
+                self.pairing = None;
+                let report = context.completion();
+                std::thread::spawn(move || {
+                    let done = if ensure_agent() { episodist::queue::remote_changed() } else { Err(anyhow::anyhow!("the downloading process cannot be started")) };
+                    if let Err(e) = done {
+                        let _ = report.complete(Msg::AgentFailed(format!("{e:#}")));
+                    }
+                });
+                if on {
+                    self.check_firewall(context);
+                }
+            }
+            Msg::RemotePair => {
+                let report = context.completion();
+                std::thread::spawn(move || {
+                    let code = if ensure_agent() { episodist::queue::pairing_code().map_err(|e| format!("{e:#}")) } else { Err("the downloading process cannot be started".to_string()) };
+                    let _ = report.complete(Msg::RemotePaired(Arc::new(Mutex::new(Some(code)))));
+                });
+            }
+            Msg::RemotePaired(slot) => match take(&slot) {
+                Some(Ok(code)) => {
+                    self.pairing = Some(code);
+                    // (the phones paired: looked at again in a while, a new one shown)
+                    let report = context.completion();
+                    std::thread::spawn(move || {
+                        for _ in 0..120 {
+                            std::thread::sleep(Duration::from_secs(5));
+                            let _ = report.clone().complete(Msg::RemoteForget(String::new()));
+                        }
+                    });
+                }
+                Some(Err(e)) => self.error = Some(e),
+                None => {}
+            },
+            Msg::RemoteForget(key) => {
+                if !key.is_empty() {
+                    episodist::remote::forget(&key);
+                }
+                let before = self.devices.len();
+                self.devices = episodist::remote::devices();
+                // (a phone just paired: the code shown no longer)
+                if key.is_empty() && self.devices.len() > before {
+                    self.pairing = None;
+                }
+            }
+            Msg::FirewallOpen(open) => self.firewall_open = open,
+            Msg::FirewallAllow => {
+                let port = self.config.remote.port;
+                let report = context.completion();
+                std::thread::spawn(move || {
+                    let _ = crate::install::allow_phones(port);
+                    let _ = report.complete(Msg::FirewallOpen(crate::install::phones_allowed(port)));
+                });
+            }
             Msg::Aired(id, slot) => {
                 if let Some(aired) = take(&slot) {
                     self.aired.insert(id, aired);
@@ -6186,6 +6383,10 @@ impl Component for RenameWindow {
                     let l = self.logins.entry(site).or_default();
                     l.logged_in = episodist::secrets::load(site).ok().flatten().map(|(user, _)| user);
                     l.error = None;
+                }
+                self.devices = episodist::remote::devices();
+                if self.config.remote.enabled {
+                    self.check_firewall(context);
                 }
                 self.settings = true;
             }

@@ -140,6 +140,18 @@ fn post(path: &str, body: serde_json::Value) -> Result<()> {
     Ok(())
 }
 
+/// A pairing code for a phone, valid ten minutes (from the downloading process).
+pub fn pairing_code() -> Result<String> {
+    let url = format!("{}/local/pairing", base().context("the downloading process does not run")?);
+    let v: serde_json::Value = agent().post(&url).call().context("the downloading process does not answer")?.into_json()?;
+    v["code"].as_str().map(str::to_string).context("no code")
+}
+
+/// The settings for the phones changed: the downloading process listens as they say now.
+pub fn remote_changed() -> Result<()> {
+    post("/local/remote", serde_json::json!({}))
+}
+
 /// Adds jobs to the queue.
 pub fn add(jobs: &[Job]) -> Result<()> {
     post("/add", serde_json::to_value(jobs)?)

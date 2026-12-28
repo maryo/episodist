@@ -143,6 +143,23 @@ pub fn local(ip: IpAddr) -> bool {
     }
 }
 
+/// The address a phone scans to pair (as a QR code): this computer's address and port, the
+/// code, and its name ("episodist://pair?h=192.168.1.10&p=8471&c=123456&n=DESKTOP").
+pub fn pairing_link(port: u16, code: &str) -> String {
+    let host = local_addresses().first().map(|a| a.to_string()).unwrap_or_default();
+    let name = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default();
+    let name: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+    format!("episodist://pair?h={host}&p={port}&c={code}&n={name}")
+}
+
+/// A QR code's modules (true: dark), row by row; its side.
+pub fn qr(text: &str) -> Option<(Vec<bool>, usize)> {
+    let code = qrcode::QrCode::with_error_correction_level(text.as_bytes(), qrcode::EcLevel::M).ok()?;
+    let side = code.width();
+    let modules = code.to_colors().into_iter().map(|c| c == qrcode::Color::Dark).collect();
+    Some((modules, side))
+}
+
 /// This computer's addresses on its local networks (for the phone to reach it), best first.
 pub fn local_addresses() -> Vec<IpAddr> {
     // the address a packet to the internet would go from (no packet is sent)
