@@ -43,4 +43,9 @@ windows = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Com
 # shell: the Explorer context menu (a DLL loaded by Explorer)
 [workspace]
 members = ["shell"]
-exclude = ["tools/torrent-pilot"]
+exclude = ["tools/torrent-pilot", "vendor/windows-reactor"]
+
+# windows-reactor with one change: a dialog's max_width (WinUI keeps ContentDialog at 548 px
+# otherwise); see vendor/windows-reactor/EPISODIST.md
+[patch.crates-io]
+windows-reactor = { path = "vendor/windows-reactor" }
