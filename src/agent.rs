@@ -148,6 +148,9 @@ pub(crate) fn run() -> anyhow::Result<()> {
 enum SubsTask {
     Plays(PathBuf, String),
     Whole(Vec<PathBuf>, String),
+    /// The torrent's files: those of subtitles in pictures (their episodes' subtitles wait for
+    /// them, to be fetched in the version that fits)
+    Files(Vec<PathBuf>),
 }
 
 /// A thread that fetches a job's subtitles (when it wants any): those of an episode as soon as
@@ -188,11 +191,41 @@ fn subtitle_worker(job: &Job) -> Option<std::sync::mpsc::Sender<SubsTask>> {
                 .map(|p| (episodist::subtitles::subtitle_language(&p).unwrap_or_else(|| wanted[0].clone()), p))
                 .collect()
         };
+        // episodes whose torrent brings subtitles in pictures (by stem), and their videos waiting
+        // for them (fetched then, in the version that fits)
+        let mut expected: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        let mut waiting: Vec<(PathBuf, String)> = Vec::new();
+        let stem_of_file = |p: &PathBuf| -> Option<PathBuf> {
+            let name = p.file_name()?.to_string_lossy().into_owned();
+            job.targets.iter().find(|t| t.stem.file_name().is_some_and(|s| name.starts_with(&format!("{}.", s.to_string_lossy())))).map(|t| t.stem.clone())
+        };
         for task in rx {
             let (videos, release, whole) = match task {
                 SubsTask::Plays(v, r) => (vec![v], r, false),
                 SubsTask::Whole(v, r) => (v, r, true),
+                SubsTask::Files(files) => {
+                    for f in files {
+                        let ext = f.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+                        if matches!(ext.as_str(), "idx" | "sup")
+                            && let Some(stem) = stem_of_file(&f)
+                        {
+                            expected.insert(stem);
+                        }
+                    }
+                    continue;
+                }
             };
+            // (a video that waited for its subtitles in pictures, now whole: handled with them)
+            let mut videos = videos;
+            for video in videos.clone() {
+                if episodist::plan::is_picture_subtitle(&video)
+                    && let Some(stem) = stem_of_file(&video)
+                {
+                    let (go, stay): (Vec<_>, Vec<_>) = waiting.drain(..).partition(|(v, _)| v.with_file_name(v.file_stem().unwrap_or_default()) == stem);
+                    waiting = stay;
+                    videos.extend(go.into_iter().map(|(v, _)| v));
+                }
+            }
             for video in videos {
                 // subtitles in pictures, whole: the reference of their episode (its subtitles
                 // checked now, when its video plays already)
@@ -227,6 +260,11 @@ fn subtitle_worker(job: &Job) -> Option<std::sync::mpsc::Sender<SubsTask>> {
                 if !whole {
                     let stem = video.with_file_name(video.file_stem().unwrap_or_default());
                     videos_seen.insert(stem.clone(), video.clone());
+                    // its subtitles in pictures still coming (a few seconds): fetched once they are
+                    if expected.contains(&stem) && !pictures.contains_key(&stem) {
+                        waiting.push((video.clone(), release.clone()));
+                        continue;
+                    }
                     // the torrent's subtitles in pictures there already: the times to check against
                     let reference = pictures.get(&stem).and_then(|p| episodist::sync::Reference::from_subtitles_for(p, Some(&video)).ok());
                     if let Some(r) = &reference {
@@ -297,6 +335,7 @@ fn work(shared: &Arc<Mutex<Shared>>) {
         // the subtitles wanted: fetched by a thread of their own as each episode plays
         let subs = subtitle_worker(&job);
         let seen: std::cell::RefCell<std::collections::HashSet<PathBuf>> = Default::default();
+        let told_files = std::cell::Cell::new(false);
         // the release, then those to try instead when its sound is not the one wanted
         let mut set_aside: Vec<PathBuf> = Vec::new();
         let mut outcome: Option<Result<(String, download::Outcome), String>> = None;
@@ -315,6 +354,10 @@ fn work(shared: &Arc<Mutex<Shared>>) {
             };
             let progress = |g: &download::Progress| {
                 if let Some(tx) = &subs {
+                    // (once: the torrent's files known)
+                    if !g.files.is_empty() && !told_files.replace(true) {
+                        let _ = tx.send(SubsTask::Files(g.files.iter().map(|(p, _, _)| p.clone()).collect()));
+                    }
                     for p in &g.playable {
                         if seen.borrow_mut().insert(p.clone()) {
                             let _ = tx.send(SubsTask::Plays(p.clone(), release.title.clone()));
