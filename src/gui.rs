@@ -180,13 +180,21 @@ pub enum Given {
     Magnet(String),
 }
 
-/// What a given torrent is for: the show and the episodes of its season its name says.
+/// What a given torrent is for: the show, its episodes (TVmaze), the release; the seasons and
+/// episodes it has as its name says (an empty list: the whole season), until its files tell.
 #[derive(Clone, Debug)]
 pub struct GivenRead {
     show: Show,
     release: episodist::prowlarr::Release,
-    season: u32,
+    has: Vec<(u32, Vec<u32>)>,
     episodes: Vec<episodist::tvmaze::Episode>,
+}
+
+/// A given torrent read in the background: its show and episodes known, or not (the dialog to
+/// say them: link, file, its name, why).
+pub enum GivenOutcome {
+    Known(GivenRead),
+    Unknown { link: String, file: Option<PathBuf>, error: String },
 }
 
 /// The name a magnet link or a .torrent gives (its "dn", its info's name). Err: why not.
@@ -231,19 +239,58 @@ fn given_release(link: &str, file: Option<&Path>, name: &str) -> Result<episodis
     })
 }
 
-/// The season's episodes of `show` a given torrent is for (`episodes` empty: the whole season).
-fn given_episodes(engine: &Engine, show: &Show, season: u32, episodes: &[u32]) -> Result<Vec<episodist::tvmaze::Episode>, String> {
-    let list: Vec<episodist::tvmaze::Episode> = engine
-        .client
-        .episodes(show.id)
-        .map_err(|e| format!("TVmaze: {e:#}"))?
-        .into_iter()
-        .filter(|e| e.season == season && e.number.is_some_and(|n| episodes.is_empty() || episodes.contains(&n)))
-        .collect();
-    if list.is_empty() {
-        return Err(format!("{} {} {season}.", show.name, tr("nemá díly řady", "has no episodes in season")));
+/// Reads a given torrent: its name, the show it is for (TVmaze), its season and episodes.
+fn read_given(engine: &Engine, given: &Given) -> GivenOutcome {
+    let (link, file) = match given {
+        Given::File(p) => (String::new(), Some(p.clone())),
+        Given::Magnet(m) => (m.trim().to_string(), None),
+    };
+    let unknown = |error: String| GivenOutcome::Unknown { link: link.clone(), file: file.clone(), error };
+    let name = match given_name(&link, file.as_deref()) {
+        Ok(n) => n,
+        Err(e) => return unknown(e),
+    };
+    let release = match given_release(&link, file.as_deref(), &name) {
+        Ok(r) => r,
+        Err(e) => return unknown(e),
+    };
+    let info = episodist::release::read(&name);
+    let (Some(query), Some(season)) = (info.show.clone().filter(|s| !s.trim().is_empty()), info.season) else {
+        return unknown(format!("{} „{name}“.", tr("Z názvu nelze poznat seriál a řadu:", "Cannot tell the show and season from")));
+    };
+    let found = engine.client.search(&query).unwrap_or_default();
+    let Some(show) = found.iter().find(|s| norm(&s.name) == norm(&query)).or(found.first()).cloned() else {
+        return unknown(format!("{} „{query}“.", tr("TVmaze nezná seriál", "TVmaze does not know the show")));
+    };
+    match engine.client.episodes(show.id) {
+        Ok(episodes) => GivenOutcome::Known(GivenRead { show, release, has: vec![(season, info.episodes.clone())], episodes }),
+        Err(e) => unknown(format!("TVmaze: {e:#}")),
     }
-    Ok(list)
+}
+
+/// The seasons and episodes a torrent's videos are (by their names, else their folders').
+fn given_has(rules: &Rules, show: &str, files: &[(String, i64)]) -> Vec<(u32, Vec<u32>)> {
+    let mut has: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
+    for (path, _) in files {
+        if !is_video(Path::new(path)) || path.to_lowercase().contains("sample") {
+            continue;
+        }
+        let stem = Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let folder = path.rsplit(['/', '\\']).nth(1).unwrap_or("");
+        let e = rules.parse_episode(&stem, None, Some(show)).filter(|e| e.season.is_some()).or_else(|| rules.parse_episode(folder, None, Some(show)).filter(|e| e.season.is_some()));
+        if let Some(e) = e
+            && let Some(season) = e.season
+        {
+            has.entry(season).or_default().extend(e.episodes);
+        }
+    }
+    has.into_iter()
+        .map(|(s, mut e)| {
+            e.sort_unstable();
+            e.dedup();
+            (s, e)
+        })
+        .collect()
 }
 
 /// The "Přidat torrent" dialog: a magnet link or a .torrent; the show and season it is for
@@ -1943,8 +1990,10 @@ enum Msg {
     AddTorrentSeason(String),
     AddTorrentGo,
     AddTorrentClose,
-    /// What it is for (the show, its season's episodes), read from its name
-    TorrentRead(Arc<Mutex<Option<Result<GivenRead, String>>>>),
+    /// A given torrent read (its show known: its episodes shown in the window to download)
+    TorrentOutcome(Slot<GivenOutcome>),
+    /// A given torrent's files (by its name): the seasons and episodes it really has
+    TorrentFiles(String, Slot<Vec<(String, i64)>>),
     /// A show's downloads opened in the window (its id); its show and folders, found
     DownloadsOpen(u64),
     DownloadsOpened(Slot<(episodist::tvmaze::Show, Vec<PathBuf>)>),
@@ -2021,6 +2070,13 @@ struct RenameWindow {
     prowlarr_state: Option<String>,
     /// The "Přidat torrent" dialog (when open)
     add_torrent: Option<AddTorrent>,
+    /// Given torrents' seasons: the folder each goes to (its section, empty until downloaded)
+    given_dirs: HashMap<(u64, u32), PathBuf>,
+    /// Given torrents shown (by their name): their show and episodes; their files being read
+    given: HashMap<String, GivenRead>,
+    given_reading: HashSet<String>,
+    /// Given torrents' seasons waiting for their files (by its name): no rows yet
+    given_wait: HashMap<(u64, u32), String>,
     /// The "Download a show" dialog (when open)
     new_show: Option<NewShow>,
     /// Settings' boxes of groups preferred and left out, as typed
@@ -2920,6 +2976,22 @@ impl RenameWindow {
     /// ⤓ the release (group) the season's missing episodes are taken from, with ▾ choosing
     /// another for them all: in the season's header, when there is a choice for several.
     fn season_release(&self, show: u64, season: u32, context: &ViewContext<RenameWindow>) -> Option<View> {
+        // a given torrent whose files are still being read: said by a ring
+        if self.given_wait.contains_key(&(show, season)) {
+            return Some(
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(6.0)
+                    .margin(Thickness::new(16.0, 0.0, 0.0, 0.0))
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .children((
+                        ProgressRing::new().is_active(true).width(14.0).height(14.0),
+                        TextBlock::new().text(tr("Zjišťuje se obsah torrentu…", "Reading what the torrent has…")).opacity(0.6).font_size(12.0),
+                    ))
+                    .tip(tr("Seznam souborů magnet odkazu přichází od ostatních (obvykle za pár sekund). Dokud nikdo torrent nesdílí, čeká se.", "A magnet link's file list comes from others (usually in seconds). While nobody shares the torrent, it waits."))
+                    .into(),
+            );
+        }
         let hunt = self.hunts.get(&(show, season))?;
         let Hunt::Done { missing, found, show: show_name, language, .. } = hunt else { return None };
         let numbers: Vec<u32> = missing.iter().map(|m| m.episode).collect();
@@ -2986,7 +3058,8 @@ impl RenameWindow {
             Choice::Picked { episodes, .. } => episodes.iter().find(|(n, _)| *n == k.2)?.1.clone(),
             Choice::Incomplete { .. } => return None,
         };
-        let doubts = episodist::release::doubts_of(&c, &self.config.torrents.prefs, language.as_deref());
+        // (a torrent given by the user: the preferences are for finding one, not for it)
+        let doubts = if self.given.contains_key(&c.release.title) { Vec::new() } else { episodist::release::doubts_of(&c, &self.config.torrents.prefs, language.as_deref()) };
         Some((c.release, doubts))
     }
 
@@ -3014,7 +3087,15 @@ impl RenameWindow {
         let mut jobs: Vec<Job> = Vec::new();
         for (k, release) in wanted {
             let (show_id, season, episode) = k;
-            let Some(plan) = self.plans.iter().find(|p| p.show.as_ref().is_some_and(|s| s.id == show_id) && p.items.iter().any(|i| i.episode.as_ref().is_some_and(|e| e.season == season))) else { continue };
+            let plan = self
+                .plans
+                .iter()
+                .find(|p| p.show.as_ref().is_some_and(|s| s.id == show_id) && p.items.iter().any(|i| i.episode.as_ref().is_some_and(|e| e.season == season)))
+                .or_else(|| {
+                    let dir = self.given_dirs.get(&(show_id, season))?;
+                    self.plans.iter().find(|p| p.dir == *dir)
+                });
+            let Some(plan) = plan else { continue };
             let Some(show) = plan.show.clone() else { continue };
             let title = match self.hunts.get(&(show_id, season)) {
                 Some(Hunt::Done { missing, .. }) => missing.iter().find(|m| m.episode == episode).map(|m| m.title.clone()).unwrap_or_default(),
@@ -4562,6 +4643,10 @@ impl RenameWindow {
         {
             seasons = self.download_info.iter().filter(|(k, (_, t))| k.0 == show && t.parent() == Some(plan.dir.as_path())).map(|(k, _)| k.1).collect();
         }
+        // (a given torrent's season, nothing in its folder yet)
+        if let Some(show) = plan.show.as_ref().map(|s| s.id) {
+            seasons.extend(self.given_dirs.iter().filter(|((s, _), d)| *s == show && **d == plan.dir).map(|((_, season), _)| *season));
+        }
         seasons.sort_unstable();
         seasons.dedup();
         seasons
@@ -4912,55 +4997,77 @@ impl RenameWindow {
             .on_closed(context.callback(|_: ContentDialogResult| Msg::AddTorrentClose))
     }
 
-    /// A given torrent sent to the downloading process: its episodes not in the library yet,
-    /// into their season's folder, named by the format (subtitles as for found ones).
-    fn download_given(&mut self, g: GivenRead, context: &ComponentContext<Self>) {
+    /// A given torrent shown in the window: for each season it has, its section (the season's
+    /// folder in the library) with the episodes not had yet, checked, to download with the rest
+    /// of what is checked. `read`: its files read in the background (they tell what it really has).
+    fn show_given(&mut self, g: GivenRead, read: bool, context: &ComponentContext<Self>) {
+        // a .torrent: its files told at once (the rows as it has them); a magnet link: from
+        // others, later (the seasons' headers wait, a ring in them)
+        let files_now: Option<Vec<(String, i64)>> = match (read, episodist::download::Source::of(&g.release)) {
+            (true, Some(src @ episodist::download::Source::File(_))) => episodist::download::files_of(&src, Duration::from_secs(5), &|| false).ok(),
+            _ => None,
+        };
+        let waiting = read && files_now.is_none();
+        let g = match (&files_now, self.any_engine()) {
+            (Some(files), Some(engine)) => {
+                let has = given_has(&engine.rules, &g.show.name, files);
+                if has.is_empty() { g } else { GivenRead { has, ..g } }
+            }
+            _ => g,
+        };
         let (Some(root), Some(engine)) = (self.config.library.root.clone(), self.any_engine()) else { return };
         let library = episodist::plan::Library { root, structure: self.config.library.structure.clone(), move_files: true };
-        let Some(dir) = episodist::plan::library_dir(&library, &g.show, g.season, &engine.rules, self.config.naming.windows_compatible) else { return };
-        let had = self.episodes_had(&g.show, &[g.season]);
-        let languages = self.subtitle_languages();
-        let imdb = g.show.externals.imdb.clone().unwrap_or_default();
-        let part = episodist::naming::release_part(&g.release.title, "").to_string();
-        let mut job = Job {
-            release: g.release.clone(),
-            alternatives: Vec::new(),
-            show: g.show.name.clone(),
-            keys: Vec::new(),
-            targets: Vec::new(),
-            sound: self.sound_for(&g.show),
-            languages: languages.clone(),
-            imdb: imdb.clone(),
-            subtitles: Vec::new(),
-        };
-        for e in &g.episodes {
-            let Some(n) = e.number else { continue };
-            if had.get(&g.season).is_some_and(|h| h.contains(&n)) || self.downloads.get(&(g.show.id, g.season, n)).is_some_and(|d| d.is_running()) {
+        let seasons: Vec<u32> = g.has.iter().map(|(s, _)| *s).collect();
+        let had = self.episodes_had(&g.show, &seasons);
+        let info = episodist::release::read(&g.release.title);
+        let candidate = episodist::release::Candidate { release: g.release.clone(), info: info.clone(), per_episode: 0 };
+        let mut dirs = Vec::new();
+        for (season, episodes) in &g.has {
+            let Some(dir) = episodist::plan::library_dir(&library, &g.show, *season, &engine.rules, self.config.naming.windows_compatible) else { continue };
+            let missing: Vec<MissingEpisode> = g
+                .episodes
+                .iter()
+                .filter(|e| e.season == *season)
+                .filter_map(|e| Some((e.number?, e)))
+                .filter(|(n, _)| episodes.is_empty() || episodes.contains(n))
+                .filter(|(n, _)| !had.get(season).is_some_and(|h| h.contains(n)) && !self.downloads.get(&(g.show.id, *season, *n)).is_some_and(|d| d.is_running()))
+                .map(|(n, e)| MissingEpisode { episode: n, title: e.name.clone(), runtime: e.runtime })
+                .collect();
+            if missing.is_empty() {
                 continue;
             }
-            let title = if episodist::naming::is_placeholder(&e.name) { "" } else { e.name.as_str() };
-            let vars = episodist::naming::Vars { show: &g.show.name, year: g.show.year(), season: g.season, episodes: &[n], title, airdate: None, release: &part };
-            let Ok(stem) = episodist::naming::render(&self.template, &vars, self.config.naming.windows_compatible) else { continue };
-            job.keys.push((g.show.id, g.season, n));
-            job.targets.push(episodist::download::Wanted { season: g.season, episode: n, stem: dir.join(stem) });
+            self.given_dirs.insert((g.show.id, *season), dir.clone());
+            dirs.push(dir);
+            // (its files not told yet: the season's header only, waiting)
+            if waiting {
+                self.given_wait.insert((g.show.id, *season), g.release.title.clone());
+                continue;
+            }
+            self.given_wait.remove(&(g.show.id, *season));
+            for m in &missing {
+                let k = (g.show.id, *season, m.episode);
+                self.hunt_pick.remove(&k);
+                self.hunt_on.insert(k);
+            }
+            let choice = episodist::release::Choice::Picked { quality: info.quality.unwrap_or("?").to_string(), pack: Some(candidate.clone()), episodes: Vec::new(), doubts: Vec::new() };
+            self.hunts.insert((g.show.id, *season), Hunt::Done { missing, found: vec![g.release.clone()], choice, show: g.show.name.clone(), language: g.show.language.clone() });
         }
-        if job.keys.is_empty() {
-            self.error = Some(format!("{} {} {}: {}", g.show.name, tr("řada", "season"), g.season, tr("všechny díly z torrentu už máte (nebo se stahují).", "you have every episode of the torrent already (or they are downloading).")));
+        if dirs.is_empty() {
+            self.error = Some(format!("{}: {}", g.show.name, tr("všechny díly z torrentu už máte (nebo se stahují).", "you have every episode of the torrent already (or they are downloading).")));
             return;
         }
-        if self.config.subtitles.download && !imdb.is_empty() {
-            job.subtitles = job.keys.iter().flat_map(|k| languages.iter().map(move |l| (k.1, k.2, l.clone()))).collect();
+        self.given.insert(g.release.title.clone(), g.clone());
+        self.update(Msg::DownloadsOpened(Arc::new(Mutex::new(Some((g.show.clone(), dirs))))), context);
+        // its files: what it really has (a magnet link: from others)
+        if waiting && let Some(source) = episodist::download::Source::of(&g.release) {
+            self.given_reading.insert(g.release.title.clone());
+            let title = g.release.title.clone();
+            let report = context.completion();
+            std::thread::spawn(move || {
+                let files = episodist::download::files_of(&source, Duration::from_secs(600), &|| false).ok();
+                let _ = report.complete(Msg::TorrentFiles(title, Arc::new(Mutex::new(files))));
+            });
         }
-        self.job_shows.insert(g.show.id, g.show.name.clone());
-        self.update(Msg::DownloadsOpened(Arc::new(Mutex::new(Some((g.show.clone(), vec![dir]))))), context);
-        let jobs = vec![job];
-        let report = context.completion();
-        std::thread::spawn(move || {
-            let sent = if ensure_agent() { episodist::queue::add(&jobs) } else { Err(anyhow::anyhow!("the downloading process cannot be started")) };
-            if let Err(e) = sent {
-                let _ = report.complete(Msg::AgentFailed(format!("{e:#}")));
-            }
-        });
     }
 
     /// The "Download a show" dialog: the show by name, its seasons, what is found, Download.
@@ -5378,6 +5485,10 @@ impl Component for RenameWindow {
             groups_text: (None, None),
             new_show: None,
             add_torrent: None,
+            given_dirs: HashMap::new(),
+            given: HashMap::new(),
+            given_reading: HashSet::new(),
+            given_wait: HashMap::new(),
             autostart: false,
             prowlarr_here: episodist::prowlarr::find(None, None).is_some(),
             prowlarr_state: None,
@@ -6146,18 +6257,67 @@ impl Component for RenameWindow {
             }
             Msg::AgentFailed(why) => self.error = Some(note_text(&why)),
             Msg::TorrentGiven(given) => {
-                let (link, file) = match given {
-                    Given::File(p) => (String::new(), Some(p)),
-                    Given::Magnet(m) => (m, None),
-                };
-                self.add_torrent = Some(AddTorrent { link, file, ..Default::default() });
-                self.add_torrent_read(context);
+                let Some(engine) = self.any_engine() else { return };
+                if self.config.library.root.is_none() {
+                    self.error = Some(tr("Pro stažení torrentu nastavte složku knihovny (Nastavení → Knihovna).", "To download a torrent, set the library folder (Settings → Library).").to_string());
+                    return;
+                }
+                let report = context.completion();
+                std::thread::spawn(move || {
+                    let outcome = read_given(&engine, &given);
+                    let _ = report.complete(Msg::TorrentOutcome(Arc::new(Mutex::new(Some(outcome)))));
+                });
             }
-            Msg::AddTorrentOpen => {
-                let link = clipboard_text().map(|t| t.trim().to_string()).filter(|t| t.starts_with("magnet:")).unwrap_or_default();
-                self.add_torrent = Some(AddTorrent { link, ..Default::default() });
-                self.add_torrent_read(context);
+            Msg::TorrentOutcome(slot) => match take(&slot) {
+                Some(GivenOutcome::Known(g)) => {
+                    self.add_torrent = None;
+                    self.show_given(g, true, context);
+                }
+                // not known: said in the dialog, to choose the show and season
+                Some(GivenOutcome::Unknown { link, file, error }) => {
+                    match &mut self.add_torrent {
+                        Some(a) => {
+                            a.busy = false;
+                            a.error = Some(error);
+                        }
+                        None => {
+                            self.add_torrent = Some(AddTorrent { link, file, ..Default::default() });
+                            self.add_torrent_read(context);
+                            if let Some(a) = &mut self.add_torrent {
+                                a.error = Some(error);
+                            }
+                        }
+                    }
+                }
+                None => {}
+            },
+            Msg::TorrentFiles(title, slot) => {
+                self.given_reading.remove(&title);
+                let (Some(files), Some(g)) = (take(&slot), self.given.get(&title).cloned()) else { return };
+                let Some(engine) = self.any_engine() else { return };
+                let has = given_has(&engine.rules, &g.show.name, &files);
+                // (no episode told by its files: as its name says)
+                let has = if has.is_empty() { g.has.clone() } else { has };
+                {
+                    // the seasons shown by its name that it does not have: gone
+                    for (season, _) in &g.has {
+                        if !has.iter().any(|(s, _)| s == season) {
+                            self.hunts.remove(&(g.show.id, *season));
+                            self.given_dirs.remove(&(g.show.id, *season));
+                            self.given_wait.remove(&(g.show.id, *season));
+                            self.hunt_on.retain(|k| !(k.0 == g.show.id && k.1 == *season));
+                        }
+                    }
+                    self.show_given(GivenRead { has, ..g }, false, context);
+                }
             }
+            Msg::AddTorrentOpen => match clipboard_text().map(|t| t.trim().to_string()).filter(|t| t.starts_with("magnet:")) {
+                // a magnet link copied: shown at once (nothing downloaded until Download)
+                Some(link) => self.update(Msg::TorrentGiven(Given::Magnet(link)), context),
+                None => {
+                    self.add_torrent = Some(AddTorrent::default());
+                }
+            },
             Msg::AddTorrentLink(t) => {
                 let Some(a) = &mut self.add_torrent else { return };
                 if a.link == t {
@@ -6241,8 +6401,8 @@ impl Component for RenameWindow {
                 let Some(engine) = self.any_engine() else { return };
                 let Some(a) = &mut self.add_torrent else { return };
                 let (Some(show), Ok(season)) = (a.show.clone(), a.season.trim().parse::<u32>()) else { return };
-        // (a link saying no name: named by the show and season chosen)
-        let name = a.name.clone().unwrap_or_else(|| format!("{} S{season:02}", show.name));
+                // (a link saying no name: named by the show and season chosen)
+                let name = a.name.clone().unwrap_or_else(|| format!("{} S{season:02}", show.name));
                 let release = match given_release(&a.link, a.file.as_deref(), &name) {
                     Ok(r) => r,
                     Err(e) => {
@@ -6255,25 +6415,14 @@ impl Component for RenameWindow {
                 let episodes = a.episodes.clone();
                 let report = context.completion();
                 std::thread::spawn(move || {
-                    let read = given_episodes(&engine, &show, season, &episodes).map(|episodes| GivenRead { show, release, season, episodes });
-                    let _ = report.complete(Msg::TorrentRead(Arc::new(Mutex::new(Some(read)))));
+                    let outcome = match engine.client.episodes(show.id) {
+                        Ok(all) => GivenOutcome::Known(GivenRead { show, release, has: vec![(season, episodes)], episodes: all }),
+                        Err(e) => GivenOutcome::Unknown { link: String::new(), file: None, error: format!("TVmaze: {e:#}") },
+                    };
+                    let _ = report.complete(Msg::TorrentOutcome(Arc::new(Mutex::new(Some(outcome)))));
                 });
             }
             Msg::AddTorrentClose => self.add_torrent = None,
-            Msg::TorrentRead(read) => match read.lock().unwrap().take() {
-                Some(Ok(g)) => {
-                    self.add_torrent = None;
-                    self.download_given(g, context);
-                }
-                Some(Err(e)) => match &mut self.add_torrent {
-                    Some(a) => {
-                        a.busy = false;
-                        a.error = Some(e);
-                    }
-                    None => self.error = Some(e),
-                },
-                None => {}
-            },
             Msg::DownloadsOpen(show) => {
                 // the season folders its episodes go to
                 let mut dirs: Vec<PathBuf> = self.download_info.iter().filter(|(k, _)| k.0 == show).filter_map(|(_, (_, t))| t.parent().map(Path::to_path_buf)).collect();
