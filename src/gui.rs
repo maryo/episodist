@@ -4673,8 +4673,9 @@ impl RenameWindow {
             let mut cells: Vec<View> = vec![TextBlock::new()
                 .text(tr("Titulky", "Subtitles"))
                 .font_weight(FontWeight::SEMI_BOLD)
-                .vertical_alignment(VerticalAlignment::Center)
-                .margin(Thickness::new(0.0, 0.0, 16.0, 0.0))
+                // (on the line of the checkboxes' text: it sits 5 px from their top)
+                .vertical_alignment(VerticalAlignment::Top)
+                .margin(Thickness::new(0.0, 5.0, 16.0, 0.0))
                 .into()];
             for (i, l) in languages.iter().enumerate() {
                 let (status, on) = self.new_show_subs(l);
@@ -4703,8 +4704,8 @@ impl RenameWindow {
                         .grid_column(2)
                         .text(status.unwrap_or_default())
                         .opacity(0.6)
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .margin(Thickness::new(8.0, 0.0, 0.0, 0.0))
+                        .vertical_alignment(VerticalAlignment::Top)
+                        .margin(Thickness::new(13.0, 5.0, 0.0, 0.0))
                         .into(),
                 );
             }
