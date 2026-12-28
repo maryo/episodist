@@ -175,12 +175,40 @@ fn subtitle_worker(job: &Job) -> Option<std::sync::mpsc::Sender<SubsTask>> {
             (!languages.is_empty()).then_some((t.season, t.episode, languages))
         };
         let mut saved: Vec<(PathBuf, Vec<(String, PathBuf)>)> = Vec::new();
+        // the torrent's subtitles in pictures, whole (by the episode's stem): exact times from
+        // the release itself, the timing of those downloaded checked against them at once
+        let mut pictures: std::collections::HashMap<PathBuf, PathBuf> = std::collections::HashMap::new();
+        // the episodes' videos playing already (by stem)
+        let mut videos_seen: std::collections::HashMap<PathBuf, PathBuf> = std::collections::HashMap::new();
+        let text_subs = |video: &PathBuf| -> Vec<(String, PathBuf)> {
+            episodist::subtitles::subtitle_files(video)
+                .into_iter()
+                .filter(|p| !episodist::plan::is_picture_subtitle(p) && !p.to_string_lossy().ends_with(".part"))
+                .filter(|p| !episodist::sync::known_to_fit(p, video, config.timing.tolerance_ms))
+                .map(|p| (episodist::subtitles::subtitle_language(&p).unwrap_or_else(|| wanted[0].clone()), p))
+                .collect()
+        };
         for task in rx {
             let (videos, release, whole) = match task {
                 SubsTask::Plays(v, r) => (vec![v], r, false),
                 SubsTask::Whole(v, r) => (v, r, true),
             };
             for video in videos {
+                // subtitles in pictures, whole: the reference of their episode (its subtitles
+                // checked now, when its video plays already)
+                if episodist::plan::is_picture_subtitle(&video) {
+                    let name = video.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let Some(t) = job.targets.iter().find(|t| t.stem.file_name().is_some_and(|s| name.starts_with(&format!("{}.", s.to_string_lossy())))) else { continue };
+                    pictures.insert(t.stem.clone(), video.clone());
+                    if let Some(v) = videos_seen.get(&t.stem).cloned()
+                        && let Some((season, episode, languages)) = episode_of(&v)
+                        && let Ok(r) = episodist::sync::Reference::from_subtitles_for(&video, Some(&v))
+                    {
+                        let d = episodist::subtitles::ForDownload { video: &v, imdb: &job.imdb, season, episode, languages: &languages, wanted: &wanted, drop_code: config.naming.subtitle_language == SubtitleLanguage::Remove, inside: config.subtitles.inside, tolerance: config.timing.tolerance_ms };
+                        episodist::subtitles::check_downloaded(&sites, &d, &text_subs(&v), Some(&r));
+                    }
+                    continue;
+                }
                 let Some((season, episode, languages)) = episode_of(&video) else { continue };
                 // what it was released as (the subtitles made for that release first)
                 let ext = video.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
@@ -197,13 +225,20 @@ fn subtitle_worker(job: &Job) -> Option<std::sync::mpsc::Sender<SubsTask>> {
                     tolerance: config.timing.tolerance_ms,
                 };
                 if !whole {
-                    let s = episodist::subtitles::save_for_download(&sites, &mut memo, &d, None);
+                    let stem = video.with_file_name(video.file_stem().unwrap_or_default());
+                    videos_seen.insert(stem.clone(), video.clone());
+                    // the torrent's subtitles in pictures there already: the times to check against
+                    let reference = pictures.get(&stem).and_then(|p| episodist::sync::Reference::from_subtitles_for(p, Some(&video)).ok());
+                    if let Some(r) = &reference {
+                        episodist::subtitles::check_downloaded(&sites, &d, &text_subs(&video), Some(r));
+                    }
+                    let s = episodist::subtitles::save_for_download(&sites, &mut memo, &d, reference.as_ref());
                     saved.push((video.clone(), s));
                     continue;
                 }
                 // whole: those saved while it played checked; those still missing fetched, checked
                 let before: Vec<(String, PathBuf)> = saved.iter().filter(|(v, _)| *v == video).flat_map(|(_, s)| s.clone()).collect();
-                episodist::subtitles::check_downloaded(&sites, &d, &before);
+                episodist::subtitles::check_downloaded(&sites, &d, &before, None);
                 let reference = episodist::sync::reference_for(&video, None).ok().flatten();
                 let _ = episodist::subtitles::save_for_download(&sites, &mut memo, &d, reference.as_ref());
             }

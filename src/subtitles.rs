@@ -586,15 +586,24 @@ pub fn save_for_download(sites: &Sites, memo: &mut Memo, d: &ForDownload, refere
 /// After the video is whole: the subtitles saved while it downloaded checked against it (its own
 /// subtitles, or those its timing comes from); fixed when off; another version when they do not
 /// fit (and one does). Those that cannot be checked stay as they are.
-pub fn check_downloaded(sites: &Sites, d: &ForDownload, saved: &[(String, PathBuf)]) {
-    let Ok(Some(reference)) = crate::sync::reference_for(d.video, None) else { return };
+/// `reference`: what to check against (else the video's own, or the source set for it).
+pub fn check_downloaded(sites: &Sites, d: &ForDownload, saved: &[(String, PathBuf)], reference: Option<&Reference>) {
+    let found;
+    let reference = match reference {
+        Some(r) => r,
+        None => {
+            let Ok(Some(r)) = crate::sync::reference_for(d.video, None) else { return };
+            found = r;
+            &found
+        }
+    };
     let mut memo = Memo::default();
     for (l, file) in saved {
         let Ok(subs) = Subtitles::read_for(file, Some(d.video)) else { continue };
         if !reference.covers(&subs) {
             continue;
         }
-        let s = align(&subs, &reference, d.tolerance);
+        let s = align(&subs, reference, d.tolerance);
         match s.fit {
             Fit::Fine => crate::sync::remember_fit(file, d.video, d.tolerance),
             Fit::Off { .. } => {
@@ -606,7 +615,7 @@ pub fn check_downloaded(sites: &Sites, d: &ForDownload, saved: &[(String, PathBu
                 // another version that fits (checked against the video now)
                 let kept = (std::time::Duration::from_secs(1800), std::time::Duration::from_secs(1800));
                 let langs = [l.as_str()];
-                let found = sites.find(&mut memo, d.video, d.imdb, d.season, d.episode, l, &langs, Some(&reference), d.tolerance, kept);
+                let found = sites.find(&mut memo, d.video, d.imdb, d.season, d.episode, l, &langs, Some(reference), d.tolerance, kept);
                 if let Some(t) = found.best
                     && matches!(t.fit, Some(Fit::Fine | Fit::Off { .. }))
                 {
@@ -621,7 +630,7 @@ pub fn check_downloaded(sites: &Sites, d: &ForDownload, saved: &[(String, PathBu
 }
 
 /// The subtitle files next to a video ("X.srt", "X.cs.srt").
-fn subtitle_files(video: &Path) -> Vec<PathBuf> {
+pub fn subtitle_files(video: &Path) -> Vec<PathBuf> {
     let Some(stem) = video.file_stem().map(|s| s.to_string_lossy().into_owned()) else { return Vec::new() };
     let Some(dir) = video.parent() else { return Vec::new() };
     std::fs::read_dir(dir)

@@ -391,7 +391,8 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
         if let Some(dir) = to.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let early = !part_of(to).exists() && to.exists() && is_video(to) && playable_kept(to);
+        // (named already before: a video that played while it came, subtitles whole)
+        let early = !part_of(to).exists() && to.exists() && playable_kept(to);
         if early {
             playable.push(to.clone());
         }
@@ -496,6 +497,18 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
             let (first, last) = ((f.offset / piece) as i32, ((f.offset + f.size - 1) / piece) as i32);
             let ends = (first..(first + 8).min(last + 1)).chain(last.saturating_sub(3).max(first)..=last);
             if ends.into_iter().all(|p| handle.have_piece(p).unwrap_or(false)) && handle.rename_file(*i, &to.to_string_lossy()).is_ok() {
+                remember_playable(to);
+                playable.push(to.clone());
+            }
+        }
+        // subtitles whole: under their names at once (no need to wait for the videos: they serve
+        // to check the timing of those downloaded meanwhile)
+        for (i, to) in &picked {
+            if playable.contains(to) || is_video(to) || to.exists() {
+                continue;
+            }
+            let size = files[*i as usize].1;
+            if size > 0 && have.get(*i as usize).is_some_and(|b| *b >= size) && handle.rename_file(*i, &to.to_string_lossy()).is_ok() {
                 remember_playable(to);
                 playable.push(to.clone());
             }

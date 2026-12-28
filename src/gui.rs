@@ -7700,7 +7700,8 @@ impl Component for RenameWindow {
                     _ => (a, b),
                 });
                 // (a torrent's episodes share its progress: each video playable once, its speed once)
-                let mut playable_now: Vec<&PathBuf> = mine.iter().filter_map(|(_, d)| if let Downloading::Going(g) = d { Some(g.playable.iter()) } else { None }).flatten().collect();
+                // (videos: subtitles whole are named early too)
+                let mut playable_now: Vec<&PathBuf> = mine.iter().filter_map(|(_, d)| if let Downloading::Going(g) = d { Some(g.playable.iter()) } else { None }).flatten().filter(|p| is_video(p)).collect();
                 playable_now.sort();
                 playable_now.dedup();
                 let playable = playable_now.len();
