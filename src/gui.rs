@@ -743,7 +743,7 @@ fn release_facts(c: &episodist::release::Candidate, runtime: Option<u32>) -> Str
     parts.join(", ")
 }
 
-/// How good a picture likely is, as said beside a release: "obraz ★★★☆☆" (five the most).
+/// How good a picture likely is, as said beside a release: "obraz: ★★★☆☆" (five the most).
 fn picture_text(p: episodist::release::Picture) -> String {
     use episodist::release::Picture;
     let stars = match p {
@@ -753,7 +753,7 @@ fn picture_text(p: episodist::release::Picture) -> String {
         Picture::VeryGood => 4,
         Picture::Excellent | Picture::NeedlesslyBig => 5,
     };
-    let mut t = format!("{} {}{}", tr("obraz", "picture"), "★".repeat(stars), "☆".repeat(5 - stars));
+    let mut t = format!("{} {}{}", tr("obraz:", "picture:"), "★".repeat(stars), "☆".repeat(5 - stars));
     if p == Picture::NeedlesslyBig {
         t.push_str(tr(", zbytečně velký soubor", ", needlessly big file"));
     }
