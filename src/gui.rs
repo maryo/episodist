@@ -5121,7 +5121,7 @@ impl RenameWindow {
                                     Some(title) => {
                                         let rest = episodist::missing::name_rest(title);
                                         match (o.desc.is_empty(), rest.is_empty()) {
-                                            (_, true) if !o.desc.is_empty() => o.desc.clone(),
+                                            (false, true) => o.desc.clone(),
                                             (true, true) => title.to_string(),
                                             (true, false) => rest,
                                             (false, false) => format!("{} – {rest}", o.desc),
