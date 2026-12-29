@@ -350,11 +350,30 @@ fn session() -> Result<&'static SessionManager> {
             pack.set_bool(settings::bools::ENABLE_DHT, true)?;
             pack.set_int(settings::ints::ACTIVE_DOWNLOADS, 5)?;
             pack.set_bool(settings::bools::DONT_COUNT_SLOW_TORRENTS, true)?;
-            Ok(SessionManager::start(&pack)?)
+            // (what the router says of the port, the port listened on: in the log)
+            pack.set_int(settings::ints::ALERT_MASK, (rlibtorrent::AlertCategory::ERROR | rlibtorrent::AlertCategory::PORT_MAPPING | rlibtorrent::AlertCategory::STATUS).bits() as i64)?;
+            let m = SessionManager::start(&pack)?;
+            m.add_listener(std::sync::Arc::new(PortLog));
+            Ok(m)
         };
         start().map_err(|e| format!("{e:#}"))
     });
     s.as_ref().map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// Logs where the downloads listen and whether the router lets peers in: libtorrent opens the
+/// port on it by UPnP or NAT-PMP when it can (else only peers that take connections are reached,
+/// few of a swarm).
+struct PortLog;
+
+impl rlibtorrent::AlertListener for PortLog {
+    fn alert(&self, a: &rlibtorrent::Alert) {
+        use rlibtorrent::AlertKind;
+        let port = a.category.contains(rlibtorrent::AlertCategory::PORT_MAPPING);
+        if port || matches!(a.kind, AlertKind::ListenSucceeded { .. } | AlertKind::ListenFailed { .. } | AlertKind::ExternalIp { .. }) {
+            crate::log(&format!("torrents: {}", a.message));
+        }
+    }
 }
 
 /// The one session the window reads torrents' files through (several at once: one port, one
@@ -838,7 +857,7 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
                 let ahead = ((at as i64) * piece - f.offset).clamp(0, f.size);
                 let st = handle.status().ok();
                 crate::log(&format!(
-                    "download: {}: {} MB whole from its start, {} of {} MB come; {} seeds, {} peers, {:.1} MB/s, pieces {} kB",
+                    "download: {}: {} MB whole from its start, {} of {} MB come; {} seeds, {} peers, {:.1} MB/s, pieces {} kB; sent to others {} MB, {:.1} MB/s",
                     to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
                     ahead >> 20,
                     have.get(*i as usize).copied().unwrap_or(0) >> 20,
@@ -847,6 +866,8 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
                     st.as_ref().map_or(0, |s| s.num_peers),
                     rate / 1e6,
                     piece >> 10,
+                    st.as_ref().map_or(0, |s| s.all_time_upload) >> 20,
+                    st.as_ref().map_or(0, |s| s.upload_payload_rate) as f64 / 1e6,
                 ));
             }
         }
