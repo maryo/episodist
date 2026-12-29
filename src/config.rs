@@ -17,6 +17,8 @@ pub struct Config {
     pub language: String,
     /// The window offered the context menu entry and the answer was no (do not ask again)
     pub menu_offer_dismissed: bool,
+    /// No warning when the router lets no peers in ("Do not show again"; Settings show the state)
+    pub network_warning_off: bool,
     pub naming: Naming,
     pub folders: Folders,
     pub library: Library,
@@ -54,6 +56,7 @@ impl Default for Config {
         Config {
             language: "auto".into(),
             menu_offer_dismissed: false,
+            network_warning_off: false,
             naming: Naming::default(),
             folders: Folders::default(),
             library: Library::default(),

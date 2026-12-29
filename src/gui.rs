@@ -1822,7 +1822,7 @@ enum Msg {
     /// Sending to the downloading process failed (why)
     AgentFailed(String),
     Network(Option<bool>, u16, String),
-    NetworkClosed,
+    NetworkWarningOff(bool),
     /// A .torrent dropped, a magnet link dropped or pasted: downloaded into the library
     TorrentGiven(Given),
     /// A given torrent's files (by its id), or why they cannot be read
@@ -1980,8 +1980,7 @@ struct RenameWindow {
     /// from the downloader, a while apart
     network: Option<(Option<bool>, u16, String)>,
     network_asked: Option<std::time::Instant>,
-    /// The warning that peers cannot reach the downloads closed (till the window opens again)
-    network_closed: bool,
+
     /// The settings dialog is open
     settings: bool,
     /// Bytes in the cache folder (counted when Settings open)
@@ -3918,7 +3917,7 @@ impl RenameWindow {
             1 => vec![1, 2],
             2 => vec![4, 10, 11, 12, 5, 6, 7],
             3 if !self.torrents_on() => vec![27],
-            3 => vec![27, 20, 26, 21, 22, 28, 23, 29, 24, 25],
+            3 => vec![27, 20, 26, 21, 22, 28, 23, 29, 24, 25, 34],
             4 if !self.config.remote.enabled => vec![30],
             4 => vec![30, 31, 32, 33],
             _ => vec![0, 3, 8, 9],
@@ -4432,6 +4431,35 @@ impl RenameWindow {
                                     "Kterému kodeku dát přednost. Dostupnost (seedy) rozhoduje dřív; starší televize nemusí přehrát H.265 10bit ani AV1.",
                                     "Which codec comes first. Availability (seeders) counts before it; an older TV may not play H.265 10-bit or AV1.",
                                 ), 50))
+                                .into()
+                        }),
+                        (34, heading(tr("Spojení zvenku", "Peers reaching in")).grid_row(at(34)).vertical_alignment(VerticalAlignment::Top).margin(Thickness::new(0.0, 6.0, 0.0, 0.0)).into()),
+                        (34, {
+                            // whether peers reach the downloads (the router's port), and the warning
+                            let state = match &self.network {
+                                Some((Some(true), port, _)) => format!("{} {port}.", tr("V pořádku: lidé se k Episodistu dostanou na portu", "Fine: peers reach Episodist on port")),
+                                Some((Some(false), port, address)) => {
+                                    if czech() {
+                                        format!("Router nepustí spojení na port {port}: zapněte na něm UPnP (doporučeno), nebo přesměrujte port {port} (TCP i UDP) na {address}.")
+                                    } else {
+                                        format!("The router lets no connections in to port {port}: turn UPnP on in it (recommended), or forward port {port} (TCP and UDP) to {address}.")
+                                    }
+                                }
+                                _ => tr("Zjišťování…", "Finding out…").to_string(),
+                            };
+                            StackPanel::new()
+                                .grid_row(at(34))
+                                .grid_column(1)
+                                .grid_column_span(2)
+                                .spacing(6.0)
+                                .margin(Thickness::new(0.0, 6.0, 0.0, 0.0))
+                                .children((
+                                    TextBlock::new().text(state).text_wrapping(TextWrapping::Wrap),
+                                    CheckBox::new()
+                                        .is_checked(!self.config.network_warning_off)
+                                        .content(tr("Upozornit v okně, když router nepouští spojení", "Warn in the window when the router lets no connections in"))
+                                        .on_is_checked_changed(context.callback(|v: Option<bool>| Msg::NetworkWarningOff(!v.unwrap_or(true)))),
+                                ))
                                 .into()
                         }),
                         (29, heading(tr("Dynamický rozsah", "Dynamic range")).grid_row(at(29)).vertical_alignment(VerticalAlignment::Center).into()),
@@ -5531,7 +5559,6 @@ impl Component for RenameWindow {
             menu_busy: false,
             network: None,
             network_asked: None,
-            network_closed: false,
             settings: false,
             cache_size: 0,
             settings_tab: 0,
@@ -6342,8 +6369,9 @@ impl Component for RenameWindow {
             Msg::Network(r, port, address) => {
                 self.network = Some((r, port, address));
             }
-            Msg::NetworkClosed => {
-                self.network_closed = true;
+            Msg::NetworkWarningOff(off) => {
+                self.config.network_warning_off = off;
+                let _ = self.config.save(&self.config_path);
             }
             Msg::AgentFailed(why) => self.error = Some(note_text(&why)),
             Msg::TorrentGiven(given) => {
@@ -9016,17 +9044,18 @@ impl Component for RenameWindow {
             Some((Some(false), port, address)) => (true, *port, address.clone()),
             _ => (false, 6881, String::new()),
         };
+        // (closed: not shown again; Settings show the state and turn it on again)
         let network = InfoBar::new()
             .severity(InfoBarSeverity::Warning)
             .title(tr("Stahování může být pomalé", "Downloads may be slow"))
             .message(if czech() {
-                format!("Router nepustí spojení na port {port}, takže se Episodist spojí jen s částí lidí, kteří díl sdílejí. Zapněte na routeru UPnP, nebo na něm přesměrujte port {port} (TCP i UDP) na {address}.")
+                format!("Router nepustí spojení na port {port}, takže se Episodist spojí jen s částí lidí, kteří díl sdílejí. Zapněte na routeru UPnP (doporučeno), nebo na něm přesměrujte port {port} (TCP i UDP) na {address}.")
             } else {
-                format!("The router lets no connections in to port {port}, so Episodist reaches only part of those sharing an episode. Turn UPnP on in the router, or forward port {port} (TCP and UDP) on it to {address}.")
+                format!("The router lets no connections in to port {port}, so Episodist reaches only part of those sharing an episode. Turn UPnP on in the router (recommended), or forward port {port} (TCP and UDP) on it to {address}.")
             })
-            .is_open(unreachable && !self.network_closed && self.torrents_on())
+            .is_open(unreachable && !self.config.network_warning_off && self.torrents_on())
             .is_closable(true)
-            .on_closed(context.callback(|()| Msg::NetworkClosed));
+            .on_closed(context.callback(|()| Msg::NetworkWarningOff(true)));
         let error = StackPanel::new().grid_row(3).children((error, info, notice));
         // The first time (no menu entry yet): offer to add it. "No" is remembered; Settings can
         // add it later.
