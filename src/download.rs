@@ -847,7 +847,9 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
         let current = left.next();
         let next = left.next();
         for i in &videos {
-            p[*i as usize] = if Some(i) == current { 7 } else if Some(i) == next { 4 } else { 1 };
+            // (never the top level, 7, for a video: libtorrent takes pieces of the top level first
+            // and in any order, even when told to go in order; only its ends get it, below)
+            p[*i as usize] = if Some(i) == current { 6 } else if Some(i) == next { 4 } else { 1 };
         }
         p
     };
@@ -861,7 +863,9 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
     let piece = info.piece_length() as i64;
     let entries = info.files();
     // by priority, not deadlines (deadlines take libtorrent off downloading in order: the rest
-    // then came in any order); the files' priorities set again later, so these too
+    // then came in any order): a video's ends a level above its body (the file's level). The
+    // files' levels are applied later by libtorrent (after the disk thread), setting every piece
+    // to its file's level again: so set again each minute too
     let ends_first = |levels: &[u8]| {
         for (i, _) in &picked {
             let f = &entries[*i as usize];
@@ -870,17 +874,12 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
             }
             let first = (f.offset / piece) as i32;
             let last = ((f.offset + f.size - 1) / piece) as i32;
-            // (the file's level as just set: libtorrent applies it later)
             let level = levels.get(*i as usize).copied().unwrap_or(0);
-            if level == 0 {
+            if level == 0 || level >= 7 {
                 continue;
             }
-            // (its body a step below its ends: they come first, then it in order)
-            for p in first..=last {
-                let _ = handle.set_piece_priority(p, level.saturating_sub(1).max(1));
-            }
             for p in (first..(first + 8).min(last + 1)).chain(last.saturating_sub(3).max(first)..=last) {
-                let _ = handle.set_piece_priority(p, level);
+                let _ = handle.set_piece_priority(p, level + 1);
             }
         }
     };
@@ -1008,8 +1007,14 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
                 *FIRST_MISSING.lock().unwrap() = Some((
                     at,
                     handle.piece_priority(at).unwrap_or(255),
-                    format!("files {:?}", handle.file_priorities().unwrap_or_default().iter().take(12).collect::<Vec<_>>()),
+                    format!(
+                        "files {:?}, its middle piece {}",
+                        handle.file_priorities().unwrap_or_default().iter().take(12).collect::<Vec<_>>(),
+                        handle.piece_priority((first + last) / 2).unwrap_or(255)
+                    ),
                 ));
+                // (its ends a level up again: libtorrent set them back to the file's level)
+                ends_first(&priorities);
                 let _ = handle.post_download_queue();
                 let _ = handle.post_piece_availability();
                 // (in order, from the start: set again when it is not)
