@@ -8067,7 +8067,16 @@ impl Component for RenameWindow {
                         // what cannot be renamed is grey, like what needs no renaming
                         let why = note.as_deref().map(note_text);
                         let in_explorer = {
-                            let (folder, file) = (item.src.parent().map(Path::to_path_buf).unwrap_or_default(), item.src.clone());
+                            // (a torrent's file: where it goes, as far as it is there (downloaded, or
+                            // still coming as ".part"); its folder, else the nearest one there)
+                            let (folder, file) = if episodist::plan::is_virtual(&item.src) {
+                                let part = PathBuf::from(format!("{}.part", new.display()));
+                                let file = if new.exists() { new.clone() } else { part };
+                                let folder = new.ancestors().skip(1).find(|d| d.is_dir()).map(Path::to_path_buf).unwrap_or_default();
+                                (folder, file)
+                            } else {
+                                (item.src.parent().map(Path::to_path_buf).unwrap_or_default(), item.src.clone())
+                            };
                             Menu::new(vec![MenuItem::item("explorer", tr("Otevřít v Průzkumníku", "Open in Explorer"))], context.callback(move |_: Key| Msg::OpenFolder(folder.clone(), Some(file.clone()))))
                         };
                         cells.push(match (&why, checkable) {
