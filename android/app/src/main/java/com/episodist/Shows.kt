@@ -284,7 +284,7 @@ private fun Release(season: Int, o: Options?, picked: Option?, pick: (Option) ->
                                 OptionTitle(x)
                                 Text(optionDetail(x, o.missing.size), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 // (no group in its name: the name itself, to tell it apart)
-                                if (x.group.startsWith("=")) Text(x.group.removePrefix("="), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                if (x.group.startsWith("=")) Text(nameRest(x.group.removePrefix("=")), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
@@ -294,6 +294,13 @@ private fun Release(season: Int, o: Options?, picked: Option?, pick: (Option) ->
             dismissButton = { TextButton({ open = false }) { Text(stringResource(R.string.cancel)) } },
         )
     }
+}
+
+/** A release's name without the show and the episode it starts with ("Tulsa King S04E10 1080p
+ * CHS&ENG": "1080p CHS&ENG"): what tells it apart. */
+private fun nameRest(name: String): String {
+    val m = Regex("""(?i)\bS\d{1,2}(?:[ .-]?E\d{1,3}(?:[ .-]?E?\d{1,3})*)?\b[ .-]*""").find(name) ?: return name
+    return name.substring(m.range.last + 1).ifBlank { name }
 }
 
 /** "DEPTH  1080p BluRay H.264": the group, what it is beside it smaller and grey. */
