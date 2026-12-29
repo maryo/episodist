@@ -4999,6 +4999,7 @@ impl RenameWindow {
                             languages: languages.clone(),
                             imdb,
                             subtitles: Vec::new(),
+                            paused: false,
                         };
                         out.push((root.clone(), job, show.clone()));
                     }

@@ -30,6 +30,9 @@ pub struct Job {
     /// the episode plays, checked when it is whole
     #[serde(default)]
     pub subtitles: Vec<(u32, u32, String)>,
+    /// Paused by hand (kept: it stays paused when the downloader starts again)
+    #[serde(default)]
+    pub paused: bool,
 }
 
 /// How a job goes.

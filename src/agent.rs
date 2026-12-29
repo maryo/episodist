@@ -47,10 +47,13 @@ impl Shared {
             show: job.show.clone(),
             release: job.release.title.clone(),
             status: Status::Waiting,
-            paused: false,
+            // (paused before the downloader started again: still)
+            paused: job.paused,
             targets: job.targets.iter().map(|t| t.stem.clone()).collect(),
         };
-        self.entries.push(Entry { job, state, control: Arc::new(Control::default()), ended: None, retry_at: None, tries: 0 });
+        let control = Arc::new(Control::default());
+        Control::set(&control.pause, job.paused);
+        self.entries.push(Entry { job, state, control, ended: None, retry_at: None, tries: 0 });
     }
 
     /// The queue kept: those running and those failed (tried again when the process starts).
@@ -77,11 +80,14 @@ impl Shared {
     pub(crate) fn pause(&mut self, keys: &[Key], on: bool) {
         for e in self.touching(keys) {
             Control::set(&e.control.pause, on);
+            e.job.paused = on;
             e.state.paused = on;
             if let Status::Going(g) = &mut e.state.status {
                 g.paused = on;
             }
         }
+        // (kept: paused still after a restart)
+        self.save();
     }
 
     pub(crate) fn cancel(&mut self, keys: &[Key]) {
