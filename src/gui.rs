@@ -740,6 +740,7 @@ fn picture_text(p: episodist::release::Picture) -> &'static str {
     use episodist::release::Picture;
     match p {
         Picture::Poor => tr("obraz: slabý", "picture: poor"),
+        Picture::Fair => tr("obraz: ucházející", "picture: fair"),
         Picture::Good => tr("obraz: dobrý", "picture: good"),
         Picture::VeryGood => tr("obraz: velmi dobrý", "picture: very good"),
         Picture::Excellent => tr("obraz: výborný", "picture: excellent"),

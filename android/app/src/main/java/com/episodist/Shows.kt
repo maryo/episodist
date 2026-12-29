@@ -326,16 +326,17 @@ private fun optionFacts(o: Option, of: Int): String {
     return parts.joinToString(", ")
 }
 
-/** How good its picture likely is (by its bit rate, the codec counted in): "Picture ★★★☆";
+/** How good its picture likely is (by its bit rate, the codec counted in): "Picture ★★★★☆";
  * over twice the ideal also "needlessly big file". Not known: nothing. */
 @Composable
 private fun PictureStars(picture: String?) {
     val (stars, said) = when (picture) {
         "poor" -> 1 to R.string.picture_poor
-        "good" -> 2 to R.string.picture_good
-        "very_good" -> 3 to R.string.picture_very_good
-        "excellent" -> 4 to R.string.picture_excellent
-        "needlessly_big" -> 4 to R.string.picture_needlessly_big
+        "fair" -> 2 to R.string.picture_fair
+        "good" -> 3 to R.string.picture_good
+        "very_good" -> 4 to R.string.picture_very_good
+        "excellent" -> 5 to R.string.picture_excellent
+        "needlessly_big" -> 5 to R.string.picture_needlessly_big
         else -> return
     }
     val description = stringResource(said)
@@ -345,7 +346,7 @@ private fun PictureStars(picture: String?) {
     ) {
         Text(stringResource(R.string.picture), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.width(6.dp))
-        repeat(4) { i ->
+        repeat(5) { i ->
             Icon(
                 if (i < stars) Icons.Filled.Star else Icons.Outlined.StarOutline,
                 null,

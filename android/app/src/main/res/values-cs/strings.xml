@@ -84,4 +84,5 @@
     <string name="release_for">Vydání pro řadu %1$d</string>
     <string name="picture">Obraz</string>
     <string name="needlessly_big">zbytečně velký soubor</string>
+    <string name="picture_fair">kvalita obrazu: ucházející</string>
 </resources>

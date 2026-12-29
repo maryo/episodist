@@ -395,6 +395,7 @@ pub struct Candidate {
 #[serde(rename_all = "snake_case")]
 pub enum Picture {
     Poor,
+    Fair,
     Good,
     VeryGood,
     Excellent,
@@ -406,8 +407,9 @@ impl Picture {
     /// From the bit rate over the ideal one.
     pub fn of(ratio: f64) -> Picture {
         match ratio {
-            r if r < 0.5 => Picture::Poor,
-            r if r < 0.75 => Picture::Good,
+            r if r < 0.4 => Picture::Poor,
+            r if r < 0.6 => Picture::Fair,
+            r if r < 0.8 => Picture::Good,
             r if r < 0.95 => Picture::VeryGood,
             r if r <= 2.0 => Picture::Excellent,
             _ => Picture::NeedlesslyBig,
