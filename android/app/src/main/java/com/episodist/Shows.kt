@@ -166,7 +166,7 @@ fun ShowScreen(pc: Pc, show: Show, checkedAtFirst: Set<Int>, snackbar: SnackbarH
                             aired == 0 -> stringResource(R.string.not_aired)
                             missing == 0 -> stringResource(R.string.all_had)
                             missing == aired -> pluralStringResource(R.plurals.whole_missing, missing, missing)
-                            else -> pluralStringResource(R.plurals.missing_n, missing, missing) + ", " + stringResource(R.string.had_of, aired - missing, aired)
+                            else -> stringResource(R.string.had_of, aired - missing, aired)
                         }
                         val on = checked[s.number] == true
                         // (greyed when there is nothing to download, as a setting that changes nothing)

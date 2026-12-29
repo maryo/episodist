@@ -46,7 +46,7 @@
     <string name="looking_library">Looking through the library…</string>
     <string name="nothing_missing">Every show in the library has its aired episodes.</string>
     <string name="refresh">Look again</string>
-    <string name="per_episode">%1$s/episode</string>
+    <string name="per_episode">%1$s an episode</string>
     <string name="watching">Watching the downloads</string>
     <string name="channel_downloads">Downloads</string>
     <string name="channel_watching">Watching</string>
@@ -68,7 +68,7 @@
     <string name="seasons">Seasons</string>
     <string name="more">More options</string>
     <string name="all_had">all episodes had</string>
-    <string name="had_of">%1$d of %2$d had</string>
+    <string name="had_of">%1$d of %2$d episodes had</string>
     <string name="missing_episode">episode %1$s missing</string>
     <string name="missing_episodes">episodes %1$s missing</string>
     <string name="has_missing_one">has the missing episode</string>

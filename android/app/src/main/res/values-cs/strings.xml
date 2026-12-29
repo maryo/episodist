@@ -46,7 +46,7 @@
     <string name="looking_library">Prochází se knihovna…</string>
     <string name="nothing_missing">Všechny seriály v knihovně mají vyšlé díly.</string>
     <string name="refresh">Projít znovu</string>
-    <string name="per_episode">%1$s/díl</string>
+    <string name="per_episode">%1$s na díl</string>
     <string name="watching">Sleduje se stahování</string>
     <string name="channel_downloads">Stahování</string>
     <string name="channel_watching">Sledování</string>
@@ -68,7 +68,7 @@
     <string name="seasons">Řady</string>
     <string name="more">Další možnosti</string>
     <string name="all_had">všechny díly máte</string>
-    <string name="had_of">máte %1$d z %2$d</string>
+    <string name="had_of">máte %1$d z %2$d dílů</string>
     <string name="missing_episode">chybí díl %1$s</string>
     <string name="missing_episodes">chybí díly %1$s</string>
     <string name="has_missing_one">obsahuje chybějící díl</string>
