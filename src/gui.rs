@@ -720,14 +720,14 @@ fn size_text(bytes: i64) -> String {
 }
 
 /// "17 seedů", "min. 4 seedy" (the fewest of several releases).
-/// A release's seeders, size an episode and picture: "60 seedů, 1,7 GB na díl, obraz: dobrý".
+/// A release's seeders, size an episode and picture: "60 seedů, ~1,7 GB na díl, obraz: dobrý".
 fn release_facts(c: &episodist::release::Candidate, runtime: Option<u32>) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(n) = c.release.seeders {
         parts.push(seeders_text(n, false));
     }
     if c.per_episode > 0 {
-        parts.push(format!("{} {}", size_text(c.per_episode), tr("na díl", "an episode")));
+        parts.push(format!("~{} {}", size_text(c.per_episode), tr("na díl", "an episode")));
     }
     if let Some(m) = c.video_mbps(runtime) {
         parts.push(picture_text(episodist::release::Picture::of(m / c.ideal_mbps())).to_string());
@@ -5117,10 +5117,15 @@ impl RenameWindow {
                                 let mut parts: Vec<String> = Vec::new();
                                 // the group (none: said so, and what else its name says to tell it apart)
                                 parts.push(match o.group.strip_prefix('=') {
+                                    // (no group: what it is, and what else its name says)
                                     Some(title) => {
                                         let rest = episodist::missing::name_rest(title);
-                                        let head = format!("{} {}", tr("Bez skupiny", "No group"), o.desc).trim().to_string();
-                                        if rest.is_empty() { head } else { format!("{head} – {rest}") }
+                                        match (o.desc.is_empty(), rest.is_empty()) {
+                                            (_, true) if !o.desc.is_empty() => o.desc.clone(),
+                                            (true, true) => title.to_string(),
+                                            (true, false) => rest,
+                                            (false, false) => format!("{} – {rest}", o.desc),
+                                        }
                                     }
                                     None => format!("{} {}", o.group, o.desc).trim().to_string(),
                                 });
@@ -5136,7 +5141,7 @@ impl RenameWindow {
                                     parts.push(seeders_text(n, o.several));
                                 }
                                 if let Some(b) = o.per_episode {
-                                    parts.push(format!("{} {}", size_text(b), tr("na díl", "an episode")));
+                                    parts.push(format!("~{} {}", size_text(b), tr("na díl", "an episode")));
                                 }
                                 // (how good its picture likely is: by its bit rate)
                                 if let Some(p) = o.picture {

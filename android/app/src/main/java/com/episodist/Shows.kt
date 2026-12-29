@@ -283,8 +283,6 @@ private fun Release(season: Int, o: Options?, picked: Option?, pick: (Option) ->
                             Column(Modifier.padding(start = 16.dp)) {
                                 OptionTitle(x)
                                 Text(optionDetail(x, o.missing.size), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                // (no group in its name: the name itself, to tell it apart)
-                                if (x.rest != null) Text(x.rest, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
@@ -299,15 +297,26 @@ private fun Release(season: Int, o: Options?, picked: Option?, pick: (Option) ->
 /** "DEPTH  1080p BluRay H.264": the group, what it is beside it smaller and grey. */
 @Composable
 private fun OptionTitle(o: Option) {
-    val group = if (o.group.startsWith("=")) stringResource(R.string.no_group) else o.group
+    // (no group: what it is first, then what else its name says, to tell it apart)
+    val noGroup = o.group.startsWith("=")
+    val main = when {
+        !noGroup -> o.group
+        o.desc.isNotEmpty() -> o.desc
+        else -> o.rest ?: o.group.removePrefix("=")
+    }
+    val beside = when {
+        !noGroup -> o.desc
+        o.desc.isNotEmpty() -> o.rest ?: ""
+        else -> ""
+    }
     val grey = MaterialTheme.colorScheme.onSurfaceVariant
     val small = MaterialTheme.typography.bodyMedium.fontSize
     Text(
         androidx.compose.ui.text.buildAnnotatedString {
-            append(group)
-            if (o.desc.isNotEmpty()) {
+            append(main)
+            if (beside.isNotEmpty()) {
                 append("  ")
-                withStyle(androidx.compose.ui.text.SpanStyle(color = grey, fontSize = small)) { append(o.desc) }
+                withStyle(androidx.compose.ui.text.SpanStyle(color = grey, fontSize = small)) { append(beside) }
             }
         },
         style = MaterialTheme.typography.bodyLarge,
