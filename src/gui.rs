@@ -9034,16 +9034,18 @@ impl Component for RenameWindow {
                 .grid_column(3)
                 .min_width(120.0)
                 .style(if rename == 0 && subtitles == 0 && downloads > 0 { ButtonStyle::Accent } else { ButtonStyle::Default })
-                .content(match (downloading, all_paused) {
-                    (true, true) => tr("Pokračovat", "Go on").to_string(),
-                    (true, false) => tr("Pozastavit vše", "Pause all").to_string(),
-                    (false, _) => count(tr("Stáhnout", "Download"), downloads),
+                // (something checked to download: that first, though others go; pausing them all
+                // only when nothing new is checked: each bar above pauses its own anyway)
+                .content(match (downloads > 0, downloading, all_paused) {
+                    (true, _, _) | (false, false, _) => count(tr("Stáhnout", "Download"), downloads),
+                    (false, true, true) => tr("Pokračovat", "Go on").to_string(),
+                    (false, true, false) => tr("Pozastavit vše", "Pause all").to_string(),
                 })
                 .height(BUTTON_HEIGHT)
                 .is_enabled(!self.loading && (downloading || downloads > 0))
-                .on_click(context.callback(move |()| match (downloading, all_paused) {
-                    (true, paused) => Msg::DownloadPause(running.clone(), !paused),
-                    (false, _) => Msg::Download,
+                .on_click(context.callback(move |()| match (downloads > 0, downloading, all_paused) {
+                    (false, true, paused) => Msg::DownloadPause(running.clone(), !paused),
+                    _ => Msg::Download,
                 }))
                 .into()
         };
