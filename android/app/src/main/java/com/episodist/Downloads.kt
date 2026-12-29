@@ -66,11 +66,12 @@ private fun GroupCard(pc: Pc, g: Group) {
     val rateNow = going.sumOf { it.rate }
     val line = when {
         failed != null -> stringResource(R.string.failed, failed.why)
-        // (paused: how much is there still said, the speed not)
-        paused && going.isNotEmpty() && total > 0 -> stringResource(R.string.paused) + ", " + sizes(done, total)
+        // (paused: how much is there still said, the speed not; that it is paused shown by its
+        // icon and the bar going grey)
+        paused && going.isNotEmpty() && total > 0 -> "${size(done)}/${size(total)}"
         paused -> stringResource(R.string.paused)
         going.isNotEmpty() && going.all { it.metadata } -> stringResource(R.string.reading)
-        going.isNotEmpty() -> "${sizes(done, total)}, ${rate(rateNow)}"
+        going.isNotEmpty() -> "${size(done)}/${size(total)}, ${rate(rateNow)}"
         statuses.all { it is Status.Done } -> stringResource(R.string.done)
         statuses.all { it is Status.Cancelled } -> stringResource(R.string.cancelled)
         else -> statuses.filterIsInstance<Status.Retrying>().firstOrNull()?.let { stringResource(R.string.retrying, it.inSecs.toInt(), it.why) } ?: stringResource(R.string.waiting)
@@ -87,15 +88,17 @@ private fun GroupCard(pc: Pc, g: Group) {
                 Column(Modifier.weight(1f)) {
                     // the show as the lists' names are; what goes on under it, grey
                     Text(g.show, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (paused) Icon(Icons.Filled.Pause, stringResource(R.string.paused), Modifier.size(16.dp).padding(end = 2.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     Text(
                         // ("Season 4, episode 10" for one; for more, how many)
-                        // ("1×10" for one: short, the show's name above it; for more, the season and
-                        // how many)
-                        (if (g.keys.size == 1) "${g.season}×${g.keys[0].episode}" else stringResource(R.string.season_n, g.season) + ", " + pluralStringResource(R.plurals.n_episodes, g.keys.size, g.keys.size)) +
+                        stringResource(R.string.season_n, g.season) + ", " +
+                            (if (g.keys.size == 1) stringResource(R.string.episode_n, g.keys[0].episode).lowercase() else pluralStringResource(R.plurals.n_episodes, g.keys.size, g.keys.size)) +
                             ", " + line,
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    }
                 }
                 if (running) {
                     IconButton({ scope.launch { runCatching { Api.pause(pc, g.keys, !paused) } } }) {
@@ -106,7 +109,12 @@ private fun GroupCard(pc: Pc, g: Group) {
                     IconButton({ cancelling = true }) { Icon(Icons.Filled.Delete, stringResource(R.string.cancel_download), tint = MaterialTheme.colorScheme.onSurface) }
                 }
             }
-            if (going.isNotEmpty() && total > 0) LinearProgressIndicator({ (done.toFloat() / total).coerceIn(0f, 1f) }, Modifier.fillMaxWidth())
+            // (paused: the bar grey)
+            if (going.isNotEmpty() && total > 0) LinearProgressIndicator(
+                { (done.toFloat() / total).coerceIn(0f, 1f) },
+                Modifier.fillMaxWidth(),
+                color = if (paused) MaterialTheme.colorScheme.outline else ProgressIndicatorDefaults.linearColor,
+            )
             else if (running && !paused) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (failed != null) {
                 TextButton({ scope.launch { runCatching { Api.retry(pc, g.keys) } } }) { Text(stringResource(R.string.try_again)) }
