@@ -66,6 +66,8 @@ private fun GroupCard(pc: Pc, g: Group) {
     val rateNow = going.sumOf { it.rate }
     val line = when {
         failed != null -> stringResource(R.string.failed, failed.why)
+        // (paused: how much is there still said, the speed not)
+        paused && going.isNotEmpty() && total > 0 -> stringResource(R.string.paused) + ", " + "${size(done)} / ${size(total)}"
         paused -> stringResource(R.string.paused)
         going.isNotEmpty() && going.all { it.metadata } -> stringResource(R.string.reading)
         going.isNotEmpty() -> "${size(done)} / ${size(total)}, ${rate(rateNow)}"
