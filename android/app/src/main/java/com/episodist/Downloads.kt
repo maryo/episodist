@@ -67,10 +67,10 @@ private fun GroupCard(pc: Pc, g: Group) {
     val line = when {
         failed != null -> stringResource(R.string.failed, failed.why)
         // (paused: how much is there still said, the speed not)
-        paused && going.isNotEmpty() && total > 0 -> stringResource(R.string.paused) + ", " + "${size(done)} / ${size(total)}"
+        paused && going.isNotEmpty() && total > 0 -> stringResource(R.string.paused) + ", " + "${size(done)}/${size(total)}"
         paused -> stringResource(R.string.paused)
         going.isNotEmpty() && going.all { it.metadata } -> stringResource(R.string.reading)
-        going.isNotEmpty() -> "${size(done)} / ${size(total)}, ${rate(rateNow)}"
+        going.isNotEmpty() -> "${size(done)}/${size(total)}, ${rate(rateNow)}"
         statuses.all { it is Status.Done } -> stringResource(R.string.done)
         statuses.all { it is Status.Cancelled } -> stringResource(R.string.cancelled)
         else -> statuses.filterIsInstance<Status.Retrying>().firstOrNull()?.let { stringResource(R.string.retrying, it.inSecs.toInt(), it.why) } ?: stringResource(R.string.waiting)
