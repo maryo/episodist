@@ -66,8 +66,8 @@ private fun GroupCard(pc: Pc, g: Group) {
     val rateNow = going.sumOf { it.rate }
     val line = when {
         failed != null -> stringResource(R.string.failed, failed.why)
-        // (paused: how much is there still said, the speed not; "paused" by its name, the bar
-        // grey)
+        // (paused: how much is there still said, the speed not; that it is paused said by its ▶
+        // and the bar grey)
         paused && going.isNotEmpty() && total > 0 -> "${size(done)}/${size(total)}"
         paused -> stringResource(R.string.paused)
         going.isNotEmpty() && going.all { it.metadata } -> stringResource(R.string.reading)
@@ -89,12 +89,8 @@ private fun GroupCard(pc: Pc, g: Group) {
                     // the show as the lists' names are; what goes on under it, grey
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(g.show, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        // (paused: a small label beside the name)
-                        if (paused) Surface(shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.surfaceContainerHighest) {
-                            Text(stringResource(R.string.paused), Modifier.padding(horizontal = 6.dp, vertical = 1.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
                     }
-                    // which episodes and how it goes, one line ("paused" by the name: it fits)
+                    // which episodes and how it goes, one line
                     Text(
                         stringResource(R.string.season_n, g.season) + ", " +
                             (if (g.keys.size == 1) stringResource(R.string.episode_n, g.keys[0].episode).lowercase() else pluralStringResource(R.plurals.n_episodes, g.keys.size, g.keys.size)) +
@@ -104,8 +100,11 @@ private fun GroupCard(pc: Pc, g: Group) {
                     )
                 }
                 if (running) {
-                    IconButton({ scope.launch { runCatching { Api.pause(pc, g.keys, !paused) } } }) {
-                        Icon(if (paused) Icons.Filled.PlayArrow else Icons.Filled.Pause, stringResource(if (paused) R.string.resume else R.string.pause), tint = MaterialTheme.colorScheme.onSurface)
+                    // (paused: ▶ filled in the app's colour, what says it is paused and goes on)
+                    if (paused) FilledIconButton({ scope.launch { runCatching { Api.pause(pc, g.keys, false) } } }) {
+                        Icon(Icons.Filled.PlayArrow, stringResource(R.string.resume))
+                    } else IconButton({ scope.launch { runCatching { Api.pause(pc, g.keys, true) } } }) {
+                        Icon(Icons.Filled.Pause, stringResource(R.string.pause), tint = MaterialTheme.colorScheme.onSurface)
                     }
                 }
                 if (running || failed != null) {
