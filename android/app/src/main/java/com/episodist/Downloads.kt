@@ -67,10 +67,10 @@ private fun GroupCard(pc: Pc, g: Group) {
     val line = when {
         failed != null -> stringResource(R.string.failed, failed.why)
         // (paused: how much is there still said, the speed not)
-        paused && going.isNotEmpty() && total > 0 -> stringResource(R.string.paused) + ", " + "${size(done)}/${size(total)}"
+        paused && going.isNotEmpty() && total > 0 -> stringResource(R.string.paused) + ", " + sizes(done, total)
         paused -> stringResource(R.string.paused)
         going.isNotEmpty() && going.all { it.metadata } -> stringResource(R.string.reading)
-        going.isNotEmpty() -> "${size(done)}/${size(total)}, ${rate(rateNow)}"
+        going.isNotEmpty() -> "${sizes(done, total)}, ${rate(rateNow)}"
         statuses.all { it is Status.Done } -> stringResource(R.string.done)
         statuses.all { it is Status.Cancelled } -> stringResource(R.string.cancelled)
         else -> statuses.filterIsInstance<Status.Retrying>().firstOrNull()?.let { stringResource(R.string.retrying, it.inSecs.toInt(), it.why) } ?: stringResource(R.string.waiting)
@@ -89,8 +89,9 @@ private fun GroupCard(pc: Pc, g: Group) {
                     Text(g.show, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(
                         // ("Season 4, episode 10" for one; for more, how many)
-                        stringResource(R.string.season_n, g.season) + ", " +
-                            (if (g.keys.size == 1) stringResource(R.string.episode_n, g.keys[0].episode).lowercase() else pluralStringResource(R.plurals.n_episodes, g.keys.size, g.keys.size)) +
+                        // ("1×10" for one: short, the show's name above it; for more, the season and
+                        // how many)
+                        (if (g.keys.size == 1) "${g.season}×${g.keys[0].episode}" else stringResource(R.string.season_n, g.season) + ", " + pluralStringResource(R.plurals.n_episodes, g.keys.size, g.keys.size)) +
                             ", " + line,
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
