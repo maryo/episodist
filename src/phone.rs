@@ -173,7 +173,9 @@ pub fn answer(method: &str, path: &str, body: &[u8], queued: &[(u64, u32, u32)])
 }
 
 fn option_json(o: &SeasonOption, chosen: bool) -> serde_json::Value {
-    serde_json::json!({ "group": o.group, "quality": o.quality, "desc": o.desc, "count": o.count, "per_episode": o.per_episode, "picture": o.picture, "seeders": o.seeders, "several": o.several, "chosen": chosen })
+    // (no group: what its name says besides, to tell it apart)
+    let rest = o.group.strip_prefix('=').map(episodist::missing::name_rest);
+    serde_json::json!({ "rest": rest, "group": o.group, "quality": o.quality, "desc": o.desc, "count": o.count, "per_episode": o.per_episode, "picture": o.picture, "seeders": o.seeders, "several": o.several, "chosen": chosen })
 }
 
 /// Downloads what the phone chose: for each season its option's releases, each episode to its

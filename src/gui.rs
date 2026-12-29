@@ -5071,35 +5071,40 @@ impl RenameWindow {
                             let taken = option_releases(hunt, &ranked, &option);
                             episodes_to_get += taken.len();
                             // the release: the season's others to choose from
+                            // "DEPTH 1080p BluRay H.264, 17 seedů, 1,7 GB na díl, obraz: dobrý" (as the phone)
                             let label = |o: &SeasonOption| {
-                                // after it: its seeders (what counts most), then about how big an episode is
-                                let mut more = String::new();
+                                let mut parts: Vec<String> = Vec::new();
+                                // the group (none: said so, and what else its name says to tell it apart)
+                                parts.push(match o.group.strip_prefix('=') {
+                                    Some(title) => {
+                                        let rest = episodist::missing::name_rest(title);
+                                        let head = format!("{} {}", tr("Bez skupiny", "No group"), o.desc).trim().to_string();
+                                        if rest.is_empty() { head } else { format!("{head} – {rest}") }
+                                    }
+                                    None => format!("{} {}", o.group, o.desc).trim().to_string(),
+                                });
+                                // (what it has said only when it lacks some)
+                                if o.count < missing.len() {
+                                    parts.push(if czech() { format!("obsahuje {} z {} chybějících", o.count, missing.len()) } else { format!("has {} of the {} missing", o.count, missing.len()) });
+                                }
                                 if let Some(n) = o.seeders {
-                                    more.push_str(&format!(", {}", seeders_text(n, o.several)));
+                                    parts.push(seeders_text(n, o.several));
                                 }
                                 if let Some(b) = o.per_episode {
-                                    more.push_str(&format!(", ~{} {}", size_text(b), tr("na díl", "an episode")));
+                                    parts.push(format!("{} {}", size_text(b), tr("na díl", "an episode")));
                                 }
                                 // (how good its picture likely is: by its bit rate)
                                 if let Some(p) = o.picture {
                                     use episodist::release::Picture;
-                                    more.push_str(&format!(", {}", match p {
-                                        Picture::Poor => tr("kvalita obrazu: slabá", "picture quality: poor"),
-                                        Picture::Good => tr("kvalita obrazu: dobrá", "picture quality: good"),
-                                        Picture::VeryGood => tr("kvalita obrazu: velmi dobrá", "picture quality: very good"),
-                                        Picture::Excellent => tr("kvalita obrazu: výborná", "picture quality: excellent"),
+                                    parts.push(match p {
+                                        Picture::Poor => tr("obraz: slabý", "picture: poor"),
+                                        Picture::Good => tr("obraz: dobrý", "picture: good"),
+                                        Picture::VeryGood => tr("obraz: velmi dobrý", "picture: very good"),
+                                        Picture::Excellent => tr("obraz: výborný", "picture: excellent"),
                                         Picture::NeedlesslyBig => tr("zbytečně velký soubor", "needlessly big file"),
-                                    }));
+                                    }.to_string());
                                 }
-                                match o.group.strip_prefix('=') {
-                                    // without a group: no group said, only what it is
-                                    // (two such looking the same: told apart by their names)
-                                    Some(title) if options.iter().filter(|x| x.group.starts_with('=') && x.desc == o.desc).count() > 1 => {
-                                        format!("{} – {title}, {} {} {}{more}", o.desc, o.count, tr("z", "of"), episodes_of(missing.len()))
-                                    }
-                                    Some(_) => format!("{}, {} {} {}{more}", o.desc, o.count, tr("z", "of"), episodes_of(missing.len())),
-                                    None => format!("{} ({}), {} {} {}{more}", o.group, o.desc, o.count, tr("z", "of"), episodes_of(missing.len())),
-                                }
+                                parts.join(", ")
                             };
                             // (a usual drop-down: in a dialog it need not blend in)
                             let labels: Vec<String> = options.iter().map(label).collect();

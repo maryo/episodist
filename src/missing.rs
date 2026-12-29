@@ -96,6 +96,32 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
     (out, ranked)
 }
 
+/// What a release's name says besides what is read from it already: the show, the episode,
+/// resolution, source, codec, the file's extension, a site's tag left out ("Tulsa King S04E10
+/// 1080p WEB H264 CHS&ENG mkv": "CHS&ENG"). Tells apart releases without a group.
+pub fn name_rest(name: &str) -> String {
+    use std::sync::LazyLock;
+    static EPISODE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bS\d{1,2}(?:[ ._-]?E\d{1,3}(?:[ ._-]*E?\d{1,3})*)?\b").unwrap());
+    static KNOWN: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:2160p|1440p|1080p|720p|576p|480p|4k|uhd|web[ ._-]?dl|webrip|web|bluray|blu[ ._-]?ray|bdrip|hdtv|dvdrip|[hx][ ._]?26[45]|hevc|avc|av1|xvid|10[ ._-]?bit|mkv|mp4|avi|eztvx?|ettv|rartv|tgx)\b").unwrap()
+    });
+    static SPACES: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"[ _]+").unwrap());
+    let after = EPISODE.find(name).map_or(name, |m| &name[m.end()..]);
+    // (dots as spaces, but in a number: "5.1")
+    let chars: Vec<char> = after.chars().collect();
+    let spaced: String = chars
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            let in_number = c == '.' && i > 0 && chars[i - 1].is_ascii_digit() && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit());
+            if c == '.' && !in_number { ' ' } else { c }
+        })
+        .collect();
+    let rest = KNOWN.replace_all(&spaced, " ");
+    let rest = SPACES.replace_all(&rest, " ");
+    rest.trim_matches(|c: char| c == ' ' || c == '-' || c == '.').to_string()
+}
+
 pub fn same_option(c: &crate::release::Candidate, group: &str, kind: &str) -> bool {
     match group.strip_prefix('=') {
         // a release without a group: itself
@@ -314,4 +340,16 @@ pub fn library_had(library: &crate::plan::Library, show: &crate::tvmaze::Show, s
     had.sort_unstable();
     had.dedup();
     had
+}
+
+#[cfg(test)]
+mod name_rest_tests {
+    use super::name_rest;
+    #[test]
+    fn what_is_left() {
+        assert_eq!(name_rest("Tulsa King S04E10 1080p CHS&ENG"), "CHS&ENG");
+        assert_eq!(name_rest("Tulsa King S04e10 Final Vostfr Web H264"), "Final Vostfr");
+        assert_eq!(name_rest("Tulsa King S04E10 WEB-DL 1080p x264 DUAL 5.1"), "DUAL 5.1");
+        assert_eq!(name_rest("Tulsa King S04E01 - E10"), "");
+    }
 }

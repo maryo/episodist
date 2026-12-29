@@ -260,8 +260,7 @@ pub fn read_titled(name: &str, titles: &[String]) -> Info {
     // (a name whose dots became spaces: "H.264-MeM GP mkv", "h264-DiRT EZTV": the extension and
     // the site's tag after the group left out)
     let mut whole = whole.trim().to_string();
-    loop {
-        let Some((rest, last)) = whole.rsplit_once(' ') else { break };
+    while let Some((rest, last)) = whole.rsplit_once(' ') {
         let l = last.to_lowercase();
         if ["mkv", "mp4", "avi"].contains(&l.as_str()) || SITES.contains(&l.as_str()) {
             whole = rest.trim_end().to_string();
