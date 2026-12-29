@@ -738,22 +738,26 @@ fn release_facts(c: &episodist::release::Candidate, runtime: Option<u32>) -> Str
         parts.push(format!("~{} {}", size_text(c.per_episode), tr("na díl", "an episode")));
     }
     if let Some(m) = c.video_mbps(runtime) {
-        parts.push(picture_text(episodist::release::Picture::of(m / c.ideal_mbps())).to_string());
+        parts.push(picture_text(episodist::release::Picture::of(m / c.ideal_mbps())));
     }
     parts.join(", ")
 }
 
-/// How good a picture likely is, as said beside a release.
-fn picture_text(p: episodist::release::Picture) -> &'static str {
+/// How good a picture likely is, as said beside a release: "obraz ★★★☆☆" (five the most).
+fn picture_text(p: episodist::release::Picture) -> String {
     use episodist::release::Picture;
-    match p {
-        Picture::Poor => tr("obraz: slabý", "picture: poor"),
-        Picture::Fair => tr("obraz: ucházející", "picture: fair"),
-        Picture::Good => tr("obraz: dobrý", "picture: good"),
-        Picture::VeryGood => tr("obraz: velmi dobrý", "picture: very good"),
-        Picture::Excellent => tr("obraz: výborný", "picture: excellent"),
-        Picture::NeedlesslyBig => tr("zbytečně velký soubor", "needlessly big file"),
+    let stars = match p {
+        Picture::Poor => 1,
+        Picture::Fair => 2,
+        Picture::Good => 3,
+        Picture::VeryGood => 4,
+        Picture::Excellent | Picture::NeedlesslyBig => 5,
+    };
+    let mut t = format!("{} {}{}", tr("obraz", "picture"), "★".repeat(stars), "☆".repeat(5 - stars));
+    if p == Picture::NeedlesslyBig {
+        t.push_str(tr(", zbytečně velký soubor", ", needlessly big file"));
     }
+    t
 }
 
 fn seeders_text(n: i64, several: bool) -> String {
@@ -5181,7 +5185,7 @@ impl RenameWindow {
                                 }
                                 // (how good its picture likely is: by its bit rate)
                                 if let Some(p) = o.picture {
-                                    parts.push(picture_text(p).to_string());
+                                    parts.push(picture_text(p));
                                 }
                                 parts.join(", ")
                             };
