@@ -796,6 +796,8 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
         progress(&Progress { metadata: true, ..Default::default() });
         std::thread::sleep(Duration::from_millis(300));
     };
+    // (the torrent's own name: a magnet often has none)
+    crate::log(&format!("download: {release}: the torrent is {:?}, {} files", info.name(), info.files().len()));
     let files: Vec<(String, i64)> = info.files().into_iter().map(|f| (f.path, f.size)).collect();
     let named = crate::release::read(release);
     let alone = match (named.season, named.episodes.as_slice()) {
