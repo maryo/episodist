@@ -405,6 +405,24 @@ impl rlibtorrent::AlertListener for PortLog {
             }
             _ => {}
         }
+        // the peers, asked a minute apart: who lets us download (unchoked) and how much comes from
+        // those that keep us choked (only the pieces they allow: their "allowed fast" set)
+        if let AlertKind::PeerInfoList { peers } = &a.kind {
+            // (libtorrent's peer_info flags: 0x8 remote_choked, 0x400 seed)
+            let choked: Vec<_> = peers.iter().filter(|p| p.flags & 0x8 != 0).collect();
+            let open: Vec<_> = peers.iter().filter(|p| p.flags & 0x8 == 0).collect();
+            let speed = |l: &[&rlibtorrent::PeerInfo]| l.iter().map(|p| p.payload_down_speed as f64).sum::<f64>() / 1e6;
+            crate::log(&format!(
+                "download: peers {} ({} seeds): {} let us download, {:.1} MB/s; {} keep us choked, {:.1} MB/s from them",
+                peers.len(),
+                peers.iter().filter(|p| p.flags & 0x400 != 0).count(),
+                open.len(),
+                speed(&open),
+                choked.len(),
+                speed(&choked),
+            ));
+            return;
+        }
         if let AlertKind::ListenSucceeded { port, .. } = &a.kind {
             NET.lock().unwrap().port = *port;
         }
@@ -945,6 +963,8 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
                 }
                 let ahead = ((at as i64) * piece - f.offset).clamp(0, f.size);
                 let st = handle.status().ok();
+                // (who sends what: logged when libtorrent answers)
+                let _ = handle.post_peer_info();
                 // (in order, from the start: set again when it is not)
                 let in_order = st.as_ref().is_some_and(|s| s.flags.contains(TorrentFlags::SEQUENTIAL_DOWNLOAD));
                 if !in_order && let Err(e) = handle.set_flags(TorrentFlags::SEQUENTIAL_DOWNLOAD) {
