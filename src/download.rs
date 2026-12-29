@@ -768,6 +768,8 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
     let mut came: std::collections::VecDeque<(Instant, i64)> = std::collections::VecDeque::new();
     // the videos' lengths (minutes), read from their headers once there
     let mut lengths: std::collections::HashMap<i32, f64> = std::collections::HashMap::new();
+    // the pieces given a deadline (the window just past what is there from the start)
+    let mut hurried: std::collections::HashSet<i32> = std::collections::HashSet::new();
     loop {
         if control.ends() {
             let _ = manager.session().remove_torrent(&handle, RemoveFlags::DELETE_PARTFILE);
@@ -822,6 +824,24 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
             Some((t, d)) if !paused && now.duration_since(*t) >= Duration::from_secs(5) => (done - d) as f64 / now.duration_since(*t).as_secs_f64(),
             _ => 0.0,
         };
+        // the episode being downloaded, from its start: what follows what is there without a gap
+        // gets deadlines, the nearest soonest (as players that stream torrents do; in order
+        // alone, many peers each send another piece, and slow ones leave gaps for long)
+        if let Some((i, _)) = picked.iter().find(|(i, to)| is_video(to) && have.get(*i as usize).copied().unwrap_or(0) < files[*i as usize].1) {
+            let f = &entries[*i as usize];
+            let (first, last) = ((f.offset / piece) as i32, ((f.offset + f.size - 1) / piece) as i32);
+            let mut at = first;
+            while at <= last && handle.have_piece(at).unwrap_or(false) {
+                at += 1;
+            }
+            // (about 64 MB ahead: a minute or more of an episode)
+            let window = ((64i64 << 20) / piece).max(4) as i32;
+            for (k, p) in (at..=last.min(at + window)).enumerate() {
+                if !hurried.contains(&p) && !handle.have_piece(p).unwrap_or(true) && handle.set_piece_deadline(p, 1_000 + 400 * k as i32, false).is_ok() {
+                    hurried.insert(p);
+                }
+            }
+        }
         // a video whose start and end are there (and its sound told, when asked), and whose
         // rest comes before playing from its start would get to it: under its name already, so
         // it can be played (a player or DMS reads what is there; what is not there yet would
