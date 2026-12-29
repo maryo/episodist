@@ -66,9 +66,8 @@ private fun GroupCard(pc: Pc, g: Group) {
     val rateNow = going.sumOf { it.rate }
     val line = when {
         failed != null -> stringResource(R.string.failed, failed.why)
-        // (paused: how much is there still said, the speed not; that it is paused shown by its
-        // icon and the bar going grey)
-        paused && going.isNotEmpty() && total > 0 -> "${size(done)}/${size(total)}"
+        // (paused: how much is there still said, the speed not; the bar grey too)
+        paused && going.isNotEmpty() && total > 0 -> stringResource(R.string.paused) + ", " + "${size(done)}/${size(total)}"
         paused -> stringResource(R.string.paused)
         going.isNotEmpty() && going.all { it.metadata } -> stringResource(R.string.reading)
         going.isNotEmpty() -> "${size(done)}/${size(total)}, ${rate(rateNow)}"
@@ -88,17 +87,16 @@ private fun GroupCard(pc: Pc, g: Group) {
                 Column(Modifier.weight(1f)) {
                     // the show as the lists' names are; what goes on under it, grey
                     Text(g.show, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (paused) Icon(Icons.Filled.Pause, stringResource(R.string.paused), Modifier.size(16.dp).padding(end = 2.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    // which episodes, then how it goes: a line each (none broken in the middle)
                     Text(
-                        // ("Season 4, episode 10" for one; for more, how many)
                         stringResource(R.string.season_n, g.season) + ", " +
-                            (if (g.keys.size == 1) stringResource(R.string.episode_n, g.keys[0].episode).lowercase() else pluralStringResource(R.plurals.n_episodes, g.keys.size, g.keys.size)) +
-                            ", " + line,
+                            (if (g.keys.size == 1) stringResource(R.string.episode_n, g.keys[0].episode).lowercase() else pluralStringResource(R.plurals.n_episodes, g.keys.size, g.keys.size)),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
-                    }
+                    Text(line, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 if (running) {
                     IconButton({ scope.launch { runCatching { Api.pause(pc, g.keys, !paused) } } }) {
