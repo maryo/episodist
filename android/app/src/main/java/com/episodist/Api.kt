@@ -51,7 +51,7 @@ data class Season(val number: Int, val episodes: List<Episode>) {
 }
 
 /** A release to choose for a season: a group in a quality (as the PC's dialog has them). */
-data class Option(val group: String, val quality: String, val desc: String, val count: Int, val perEpisode: Long?, val seeders: Long?, val several: Boolean, val chosen: Boolean, val same: Boolean = false, val picture: String? = null, val rest: String? = null)
+data class Option(val group: String, val quality: String, val desc: String, val count: Int, val perEpisode: Long?, val seeders: Long?, val several: Boolean, val chosen: Boolean, val same: Boolean = false, val picture: String? = null, val rest: String? = null, val pages: List<Pair<String, String>> = emptyList())
 
 /** A season's releases looked for: the episodes missing, the options; or why none. */
 data class Options(val state: String, val why: String?, val missing: List<Int>, val options: List<Option>)
@@ -237,7 +237,8 @@ object Api {
                 Option(x.getString("group"), x.getString("quality"), x.optString("desc"), x.optInt("count"),
                     if (x.isNull("per_episode")) null else x.getLong("per_episode"),
                     if (x.isNull("seeders")) null else x.getLong("seeders"),
-                    x.optBoolean("several"), x.optBoolean("chosen"), x.optBoolean("same"), x.optString("picture").takeIf { it.isNotEmpty() && it != "null" }, x.optString("rest").takeIf { it.isNotEmpty() && it != "null" })
+                    x.optBoolean("several"), x.optBoolean("chosen"), x.optBoolean("same"), x.optString("picture").takeIf { it.isNotEmpty() && it != "null" }, x.optString("rest").takeIf { it.isNotEmpty() && it != "null" },
+                    x.optJSONArray("pages")?.let { p -> (0 until p.length()).map { k -> p.getJSONObject(k).let { it.getString("title") to it.getString("url") } } } ?: emptyList())
             },
         )
     }

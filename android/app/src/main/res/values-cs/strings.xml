@@ -85,4 +85,5 @@
     <string name="picture">Kvalita obrazu:</string>
     <string name="needlessly_big">zbytečně velký soubor</string>
     <string name="picture_fair">kvalita obrazu: ucházející</string>
+    <string name="release_page">Stránka vydání u zdroje</string>
 </resources>

@@ -14,6 +14,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.ui.semantics.contentDescription
@@ -235,39 +236,33 @@ fun ShowScreen(pc: Pc, show: Show, checkedAtFirst: Set<Int>, snackbar: SnackbarH
 @Composable
 private fun Release(season: Int, o: Options?, picked: Option?, pick: (Option) -> Unit, again: () -> Unit) {
     var open by remember { mutableStateOf(false) }
-    val indent = Modifier.padding(start = 16.dp)
+    // ("Release" small above it: the group's name stands out)
+    val label: @Composable () -> Unit = { Text(stringResource(R.string.release)) }
     when {
         o == null -> ListItem(
-            headlineContent = { Text(stringResource(R.string.release)) },
-            supportingContent = { Text(stringResource(R.string.searching)) },
+            overlineContent = label,
+            headlineContent = { Text(stringResource(R.string.searching), style = MaterialTheme.typography.bodyMedium) },
             trailingContent = { CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp) },
             colors = rowColors(),
-            modifier = indent,
         )
         o.state == "failed" -> ListItem(
-            headlineContent = { Text(stringResource(R.string.release)) },
-            supportingContent = { Text(o.why ?: "", color = MaterialTheme.colorScheme.error) },
+            overlineContent = label,
+            headlineContent = { Text(o.why ?: "", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) },
             trailingContent = { TextButton(again) { Text(stringResource(R.string.try_again)) } },
             colors = rowColors(),
-            modifier = indent,
         )
         o.options.isEmpty() -> ListItem(
-            headlineContent = { Text(stringResource(R.string.release)) },
-            supportingContent = { Text(stringResource(R.string.nothing_found)) },
+            overlineContent = label,
+            headlineContent = { Text(stringResource(R.string.nothing_found), style = MaterialTheme.typography.bodyMedium) },
             colors = rowColors(),
-            modifier = indent,
         )
         else -> ListItem(
-            headlineContent = { Text(stringResource(R.string.release)) },
-            supportingContent = {
-                picked?.let { p ->
-                    Column {
-                        OptionLines(p, o.missing.size)
-                    }
-                }
-            },
+            overlineContent = label,
+            headlineContent = { picked?.let { OptionLines(it, o.missing.size) } },
+            // its page at its source (several, one an episode: a menu of them)
+            trailingContent = picked?.pages?.takeIf { it.isNotEmpty() }?.let { pages -> { PagesButton(pages) } },
             colors = rowColors(),
-            modifier = indent.clickable { open = true },
+            modifier = Modifier.clickable { open = true },
         )
     }
     if (open && o != null) {
@@ -293,6 +288,22 @@ private fun Release(season: Int, o: Options?, picked: Option?, pick: (Option) ->
             confirmButton = {},
             dismissButton = { TextButton({ open = false }) { Text(stringResource(R.string.cancel)) } },
         )
+    }
+}
+
+/** ↗: a release's page at its source, opened in the browser; several (one an episode): a menu. */
+@Composable
+private fun PagesButton(pages: List<Pair<String, String>>) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var menu by remember { mutableStateOf(false) }
+    val go = { url: String -> runCatching { context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))) } }
+    Box {
+        IconButton({ if (pages.size == 1) go(pages[0].second) else menu = true }) {
+            Icon(Icons.AutoMirrored.Filled.OpenInNew, stringResource(R.string.release_page))
+        }
+        DropdownMenu(menu, { menu = false }) {
+            for ((title, url) in pages) DropdownMenuItem(text = { Text(title, maxLines = 2, overflow = TextOverflow.Ellipsis) }, onClick = { menu = false; go(url) })
+        }
     }
 }
 

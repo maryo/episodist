@@ -85,4 +85,5 @@
     <string name="picture">Picture quality:</string>
     <string name="needlessly_big">needlessly big file</string>
     <string name="picture_fair">picture quality: fair</string>
+    <string name="release_page">The release\'s page at its source</string>
 </resources>

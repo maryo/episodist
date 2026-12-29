@@ -131,13 +131,23 @@ pub fn answer(method: &str, path: &str, body: &[u8], queued: &[(u64, u32, u32)])
             let search = found.into_inner().unwrap().ok_or("nothing searched")?;
             let reply = match &search {
                 SeasonSearch::Done { missing, .. } => {
-                    let (options, _) = season_options(&search, season, &c.torrents.prefs);
+                    let (options, ranked) = season_options(&search, season, &c.torrents.prefs);
                     let chosen = season_option(&search, &options, None);
                     serde_json::json!({
                         "state": "done",
                         "missing": missing.iter().map(|m| serde_json::json!({ "episode": m.episode, "title": m.title })).collect::<Vec<_>>(),
                         "options": options.iter().map(|o| {
                             let mut j = option_json(o, chosen.as_ref() == Some(o));
+                            // its releases' pages at their source (one each, by name)
+                            let mut pages: Vec<(String, String)> = Vec::new();
+                            for (_, c) in episodist::missing::option_releases(&search, &ranked, o) {
+                                if let Some(u) = c.release.info_url.clone().filter(|u| u.starts_with("http"))
+                                    && !pages.iter().any(|(t, _)| *t == c.release.title)
+                                {
+                                    pages.push((c.release.title.clone(), u));
+                                }
+                            }
+                            j["pages"] = serde_json::json!(pages.iter().map(|(t, u)| serde_json::json!({ "title": t, "url": u })).collect::<Vec<_>>());
                             // (the group the season's episodes had: the same release)
                             j["same"] = serde_json::json!(group.as_deref().is_some_and(|g| o.group.eq_ignore_ascii_case(g)));
                             j
