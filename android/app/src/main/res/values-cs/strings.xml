@@ -82,7 +82,7 @@
     <string name="picture_needlessly_big">kvalita obrazu: výborná, zbytečně velký soubor</string>
     <string name="filter_hint">Hledat v chybějících</string>
     <string name="release_for">Vydání pro řadu %1$d</string>
-    <string name="picture">Obraz</string>
+    <string name="picture">Kvalita obrazu:</string>
     <string name="needlessly_big">zbytečně velký soubor</string>
     <string name="picture_fair">kvalita obrazu: ucházející</string>
 </resources>

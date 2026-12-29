@@ -39,6 +39,10 @@ pub struct Info {
     pub multi: bool,
     /// 10-bit video (a TV may have to convert it: 8-bit preferred)
     pub ten_bit: bool,
+    /// Dolby Vision (alone, or with HDR10 for what lacks it: `hdr10` too)
+    pub dolby_vision: bool,
+    /// HDR10 (or HDR10+): what every HDR player shows
+    pub hdr10: bool,
 }
 
 /// Sound languages as release names say them: (word, language). Only words that are not
@@ -61,6 +65,29 @@ const LANGUAGE_WORDS: &[(&str, &str)] = &[
 ];
 
 impl Info {
+    /// The dynamic ranges it plays in: "SDR", "HDR10", "Dolby Vision" (Dolby Vision with HDR10
+    /// beside: both, whichever a player has).
+    pub fn ranges(&self) -> Vec<&'static str> {
+        match (self.dolby_vision, self.hdr10) {
+            (true, true) => vec!["HDR10", "Dolby Vision"],
+            (true, false) => vec!["Dolby Vision"],
+            (false, true) => vec!["HDR10"],
+            (false, false) => vec!["SDR"],
+        }
+    }
+
+    /// What its picture is besides its resolution, source and codec: "HDR10", "Dolby Vision",
+    /// "DV HDR10", "10bit" (said only when its name says so).
+    pub fn picture_kind(&self) -> Option<&'static str> {
+        match (self.dolby_vision, self.hdr10) {
+            (true, true) => Some("DV HDR10"),
+            (true, false) => Some("Dolby Vision"),
+            (false, true) => Some("HDR10"),
+            (false, false) if self.ten_bit && self.codec == Some("H.265") => Some("10bit"),
+            _ => None,
+        }
+    }
+
     /// Where its sound is in the languages wanted (`sounds`: "original", "czech", "any"; best
     /// first): the first one it has. The original is always fine as the last resort (after
     /// them all: offered, never taken by itself). None: none of them, nor the original.
@@ -311,7 +338,9 @@ pub fn read_titled(name: &str, titles: &[String]) -> Info {
         (None, None, Vec::new())
     };
     let ten_bit = has("10bit") || pair("10", "bit") || has("hi10p") || has("hdr") || has("hdr10") || has("dv");
-    Info { quality, source, codec, group, show, season, episodes, cam, dubbed, languages, multi, ten_bit }
+    let dolby_vision = has("dv") || has("dovi") || has("dolbyvision") || pair("dolby", "vision");
+    let hdr10 = has("hdr") || w.iter().any(|y| y.starts_with("hdr10"));
+    Info { quality, source, codec, group, show, season, episodes, cam, dubbed, languages, multi, ten_bit, dolby_vision, hdr10 }
 }
 
 static SEASON_WORDS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)^(?P<show>.*?)\b(?:season|série|serie|řada|staffel|saison)\s*(?P<s>\d{1,2})\b").unwrap());
@@ -330,6 +359,9 @@ pub struct Prefs {
     pub sources: Vec<String>,
     /// Codecs, best first; "H.265 10bit" sets 10-bit apart ("H.265" alone: both)
     pub codecs: Vec<String>,
+    /// Dynamic ranges, best first: "SDR", "HDR10", "Dolby Vision" (one not listed: after them;
+    /// what a player cannot show it converts, or shows wrong)
+    pub ranges: Vec<String>,
     /// The sound's languages wanted, best first: "original" (the show's own), a language
     /// ("czech": a dub), "any". The original is always fine as the last resort.
     pub sounds: Vec<String>,
@@ -346,6 +378,10 @@ pub struct Prefs {
     /// (how good its picture is). Not kept.
     #[serde(skip)]
     pub runtime: Option<u32>,
+    /// The qualities the user allows, when `qualities` was widened to every one (see
+    /// `any_quality`; empty: `qualities` are). Not kept.
+    #[serde(skip)]
+    pub allowed: Vec<String>,
 }
 
 impl Default for Prefs {
@@ -360,11 +396,13 @@ impl Default for Prefs {
             // H.264 (every TV), AV1 last (only newer TVs, about 2021 on, play it). An older TV
             // may want H.264 first. The bit depth told apart only when listed: "H.265 10bit"
             codecs: vec!["H.265".into(), "H.264".into(), "AV1".into()],
+            ranges: vec!["SDR".into(), "HDR10".into(), "Dolby Vision".into()],
             sounds: vec!["original".into()],
             min_seeders: 3,
             sure_seeders: 10,
             titles: Vec::new(),
             runtime: None,
+            allowed: Vec::new(),
         }
     }
 }
@@ -558,7 +596,7 @@ pub fn why_not(r: &Release, show: &str, original: Option<&str>, season: u32, wan
 /// seeders) first; then the group wanted (the library's), how good its picture is by its bit
 /// rate (see `Candidate::picture`), codec (with its bit depth, as listed), source, preferred
 /// groups, original sound, seeders.
-type Score = (bool, bool, i64, i64, i64, i64, bool, i64);
+type Score = (bool, bool, i64, i64, i64, i64, i64, bool, i64);
 
 /// Where a release's source is in `sources` (higher is better); an entry may name several sharing
 /// one place ("WEB-DL / BluRay": the codec then decides between them).
@@ -580,11 +618,22 @@ fn score(c: &Candidate, prefs: &Prefs, group: Option<&str>) -> Score {
         group.is_some_and(|want| g.is_some_and(|g| g.eq_ignore_ascii_case(want))),
         c.picture(prefs.runtime),
         codec_rank(&prefs.codecs, &c.info),
+        range_rank(&prefs.ranges, &c.info),
         source_rank(&prefs.sources, c.info.source),
         rank(&prefs.groups, g),
         !c.info.dubbed,
         seeders,
     )
+}
+
+/// Where a release's dynamic range is in `ranges` (higher is better): the best of those it plays
+/// in; none listed: after all.
+pub fn range_rank(ranges: &[String], info: &Info) -> i64 {
+    info.ranges()
+        .iter()
+        .filter_map(|r| ranges.iter().position(|x| x.eq_ignore_ascii_case(r)))
+        .min()
+        .map_or(-(ranges.len() as i64) - 1, |p| -(p as i64))
 }
 
 /// Where a release's codec is in `codecs` (higher is better): "H.265 10bit" when listed so,
@@ -613,6 +662,8 @@ pub enum Doubt {
     /// In a quality not allowed (nothing in one allowed): which, and whether it is better than
     /// the best allowed
     Quality { release: String, quality: String, higher: bool },
+    /// Its picture likely poor (two stars or fewer, by its bit rate)
+    PoorPicture { release: String },
 }
 
 /// What doubts a release taken leaves (see `Doubt`).
@@ -633,6 +684,9 @@ pub fn doubts_of(c: &Candidate, prefs: &Prefs, original: Option<&str>) -> Vec<Do
     if c.info.sound_rank(&prefs.sounds, original).is_none_or(|r| r > 0) {
         out.push(Doubt::Sound { release: title() });
     }
+    if c.video_mbps(prefs.runtime).is_some_and(|m| m / c.ideal_mbps() < GOOD_PICTURE) {
+        out.push(Doubt::PoorPicture { release: title() });
+    }
     if let Some(q) = c.info.quality
         && !prefs.qualities.iter().any(|x| x == q)
     {
@@ -650,6 +704,9 @@ pub const QUALITIES: &[&str] = &["2160p", "1440p", "1080p", "720p", "576p", "480
 /// allowed is to be had, the best there is).
 pub fn any_quality(prefs: &Prefs) -> Prefs {
     let mut p = prefs.clone();
+    if p.allowed.is_empty() {
+        p.allowed = prefs.qualities.clone();
+    }
     for q in QUALITIES {
         if !p.qualities.iter().any(|x| x == q) {
             p.qualities.push(q.to_string());
@@ -676,8 +733,31 @@ pub fn ranked(found: &[Release], show: &str, original: Option<&str>, season: u32
     let mut all = candidates(found, show, original, season, wanted, prefs);
     let quality = |c: &Candidate| prefs.qualities.iter().position(|q| Some(q.as_str()) == c.info.quality).unwrap_or(usize::MAX);
     let sound = |c: &Candidate| c.info.sound_rank(&prefs.sounds, original).unwrap_or(usize::MAX);
-    all.sort_by_key(|c| (quality(c), sound(c), std::cmp::Reverse(score(c, prefs, None))));
+    all.sort_by_key(|c| (picture_tier(c, prefs), quality(c), sound(c), std::cmp::Reverse(score(c, prefs, None))));
     all
+}
+
+/// Under this share of the ideal bit rate a picture is poor (two stars or fewer).
+const GOOD_PICTURE: f64 = 0.6;
+
+/// Where a release stands before its resolution is looked at: 0 a good picture (or not known);
+/// 1 a resolution above every allowed one, with a good picture, in a dynamic range listed (a 4K
+/// one scaled down beats a poor 1080p); 2 a poor picture, or above and in no range listed.
+fn picture_tier(c: &Candidate, prefs: &Prefs) -> u8 {
+    if c.video_mbps(prefs.runtime).is_some_and(|m| m / c.ideal_mbps() < GOOD_PICTURE) {
+        return 2;
+    }
+    let allowed = if prefs.allowed.is_empty() { &prefs.qualities } else { &prefs.allowed };
+    let rank = |x: &str| QUALITIES.iter().position(|y| *y == x).unwrap_or(QUALITIES.len());
+    let best_allowed = allowed.iter().map(|x| rank(x)).min().unwrap_or(QUALITIES.len());
+    let above = c.info.quality.is_some_and(|q| q != "?" && rank(q) < best_allowed);
+    if !above {
+        0
+    } else if range_rank(&prefs.ranges, &c.info) > -(prefs.ranges.len() as i64) - 1 {
+        1
+    } else {
+        2
+    }
 }
 
 /// Which releases to take for `wanted` (episodes of one season), by the rules above. `library`:
@@ -940,13 +1020,35 @@ mod tests {
         assert!(matches!(choose(&few, "Show", Some("English"), 1, &[2], &prefs, None), Choice::Picked { doubts, .. } if matches!(doubts[0], Doubt::FewSeeders { seeders: 4, .. })));
         // a codec or source listed, though not first: no warning; one not listed: a warning
         let listed = Prefs { codecs: vec!["H.265".into(), "H.264".into()], sources: vec!["WEB-DL".into(), "WEB".into(), "WEBRip".into()], ..Prefs::default() };
-        let second = vec![rel("Show.S01E02.1080p.WEBRip.H264-A", 1500, 40)];
+        // (H.264 big enough for a good picture: no doubt about that either)
+        let second = vec![rel("Show.S01E02.1080p.WEBRip.H264-A", 3000, 40)];
         assert!(matches!(choose(&second, "Show", Some("English"), 1, &[2], &listed, None), Choice::Picked { doubts, .. } if doubts.is_empty()));
         let only = Prefs { codecs: vec!["H.265".into()], sources: vec!["WEB-DL".into()], ..Prefs::default() };
         let codec = vec![rel("Show.S01E02.1080p.WEB-DL.H264-A", 1500, 40)];
         assert!(matches!(choose(&codec, "Show", Some("English"), 1, &[2], &only, None), Choice::Picked { doubts, .. } if matches!(doubts[0], Doubt::Codec { .. })));
         let hdtv = vec![rel("Show.S01E02.1080p.HDTV.H265-A", 1500, 40)];
         assert!(matches!(choose(&hdtv, "Show", Some("English"), 1, &[2], &only, None), Choice::Picked { doubts, .. } if matches!(doubts[0], Doubt::Source { .. })));
+    }
+
+    #[test]
+    fn dynamic_range_and_poor_pictures() {
+        let i = read("Show.S01E01.2160p.ATVP.WEB-DL.DDP5.1.DV.HDR.H.265-FLUX");
+        assert!(i.dolby_vision && i.hdr10);
+        assert_eq!(i.ranges(), vec!["HDR10", "Dolby Vision"]);
+        assert_eq!(read("Show.S01E01.2160p.WEB-DL.DV.H.265-X").ranges(), vec!["Dolby Vision"]);
+        assert_eq!(read("Show.S01E01.1080p.WEB-DL.H.264-X").ranges(), vec!["SDR"]);
+        // a poor allowed one (1080p, 900 MB H.264) after a good 4K one in HDR10; a Dolby Vision
+        // alone one not listed after both
+        let prefs = Prefs { runtime: Some(45), ranges: vec!["SDR".into(), "HDR10".into()], ..Prefs::default() };
+        let found = vec![
+            rel("Show.S01E01.1080p.WEB-DL.H264-POOR", 900, 90),
+            rel("Show.S01E01.2160p.WEB-DL.HDR.H265-UHD", 12000, 30),
+            rel("Show.S01E01.2160p.WEB-DL.DV.H265-DVONLY", 12000, 30),
+        ];
+        let order: Vec<String> = ranked(&found, "Show", Some("English"), 1, &[1], &any_quality(&prefs)).into_iter().filter_map(|c| c.info.group).collect();
+        assert_eq!(order, vec!["UHD", "POOR", "DVONLY"]);
+        // the poor one, when taken by itself (allowed): a doubt, so asked
+        assert!(matches!(choose(&found, "Show", Some("English"), 1, &[1], &prefs, None), Choice::Picked { doubts, .. } if doubts.iter().any(|d| matches!(d, Doubt::PoorPicture { .. }))));
     }
 
     #[test]

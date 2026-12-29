@@ -581,6 +581,14 @@ const CODEC_ORDERS: &[(&str, &str, &[&str])] = &[
     ("AV1 nejdřív (nejmenší, nové televize)", "AV1 first (smallest, newer TVs)", &["AV1", "H.265", "H.264"]),
 ];
 
+/// The dynamic ranges' orders offered in Settings: (Czech, English, order).
+const RANGE_ORDERS: &[(&str, &str, &[&str])] = &[
+    ("SDR nejdřív (přehraje vše)", "SDR first (plays anywhere)", &["SDR", "HDR10", "Dolby Vision"]),
+    ("HDR10 nejdřív (HDR televize)", "HDR10 first (HDR TVs)", &["HDR10", "SDR", "Dolby Vision"]),
+    ("Dolby Vision nejdřív (televize s Dolby Vision)", "Dolby Vision first (Dolby Vision TVs)", &["Dolby Vision", "HDR10", "SDR"]),
+    ("Bez Dolby Vision (jen SDR a HDR10)", "No Dolby Vision (SDR and HDR10 only)", &["SDR", "HDR10"]),
+];
+
 /// The buttons in Settings are all this wide (the widest of them).
 const SETTINGS_BUTTON: f64 = 120.0;
 
@@ -770,6 +778,7 @@ fn doubt_text(d: &episodist::release::Doubt) -> String {
         Doubt::Sound { .. } => tr("Nepreferovaný jazyk zvuku", "Sound language not preferred").to_string(),
         Doubt::Quality { quality, .. } if quality == "?" => tr("Neuvedená kvalita", "Quality not said").to_string(),
         Doubt::Quality { quality, .. } => format!("{} {quality}", tr("Nepreferovaná kvalita", "Quality not preferred:")),
+        Doubt::PoorPicture { .. } => tr("Slabý obraz", "Poor picture").to_string(),
     }
 }
 
@@ -1700,6 +1709,7 @@ enum Msg {
     Quality(&'static str, bool),
     Sound(Vec<String>),
     Codecs(usize),
+    Ranges(usize),
     /// A source order (of `SOURCE_ORDERS`)
     Sources(usize),
     Groups(String, bool),
@@ -3896,7 +3906,7 @@ impl RenameWindow {
             1 => vec![1, 2],
             2 => vec![4, 10, 11, 12, 5, 6, 7],
             3 if !self.torrents_on() => vec![27],
-            3 => vec![27, 20, 26, 21, 22, 28, 23, 24, 25],
+            3 => vec![27, 20, 26, 21, 22, 28, 23, 29, 24, 25],
             4 if !self.config.remote.enabled => vec![30],
             4 => vec![30, 31, 32, 33],
             _ => vec![0, 3, 8, 9],
@@ -4409,6 +4419,31 @@ impl RenameWindow {
                                 .tip(wrap(tr(
                                     "Kterému kodeku dát přednost. Dostupnost (seedy) rozhoduje dřív; starší televize nemusí přehrát H.265 10bit ani AV1.",
                                     "Which codec comes first. Availability (seeders) counts before it; an older TV may not play H.265 10-bit or AV1.",
+                                ), 50))
+                                .into()
+                        }),
+                        (29, heading(tr("Dynamický rozsah", "Dynamic range")).grid_row(at(29)).vertical_alignment(VerticalAlignment::Center).into()),
+                        (29, {
+                            let now = &self.config.torrents.prefs.ranges;
+                            let at_now = RANGE_ORDERS.iter().position(|(_, _, o)| o.iter().map(|x| x.to_lowercase()).eq(now.iter().map(|x| x.to_lowercase())));
+                            let mut names: Vec<String> = RANGE_ORDERS.iter().map(|(cs, en, _)| tr(cs, en).to_string()).collect();
+                            // set otherwise (by hand in config.json): shown as it is
+                            if at_now.is_none() {
+                                names.push(format!("{}: {}", tr("Vlastní", "Own"), now.join(", ")));
+                            }
+                            ComboBox::new()
+                                .grid_row(at(29))
+                                .grid_column(1)
+                                .horizontal_alignment(HorizontalAlignment::Stretch)
+                                .items_source(names)
+                                .selected_index(Some(at_now.unwrap_or(RANGE_ORDERS.len())))
+                                .on_selection_changed(context.callback(|i: Option<usize>| match i.filter(|i| *i < RANGE_ORDERS.len()) {
+                                    Some(i) => Msg::Ranges(i),
+                                    None => Msg::Nothing,
+                                }))
+                                .tip(wrap(tr(
+                                    "Kterému obrazu dát přednost (rozhoduje až po kvalitě obrazu a kodeku). SDR: obyčejný obraz, přehraje ho cokoli. HDR10: větší rozsah jasu a barev, přehraje ho každá HDR televize; jinde se převede. Dolby Vision: formát HDR od Dolby; vydání jen v Dolby Vision ukáže zařízení bez jeho podpory se špatnými barvami, vydání „DV HDR“ má i HDR10. Co v pořadí není, přijde až nakonec.",
+                                    "Which picture comes first (after the picture's quality and the codec). SDR: an ordinary picture, anything plays it. HDR10: a wider range of brightness and colour, every HDR TV plays it; elsewhere converted. Dolby Vision: Dolby's HDR format; a release in Dolby Vision alone shows wrong colours where it is not supported, a \"DV HDR\" one has HDR10 too. What the order lacks comes last.",
                                 ), 50))
                                 .into()
                         }),
@@ -6772,6 +6807,12 @@ impl Component for RenameWindow {
             Msg::Sources(i) => {
                 if let Some((_, _, order)) = SOURCE_ORDERS.get(i) {
                     self.config.torrents.prefs.sources = order.iter().map(|x| x.to_string()).collect();
+                    let _ = self.config.save(&self.config_path);
+                }
+            }
+            Msg::Ranges(i) => {
+                if let Some((_, _, order)) = RANGE_ORDERS.get(i) {
+                    self.config.torrents.prefs.ranges = order.iter().map(|x| x.to_string()).collect();
                     let _ = self.config.save(&self.config_path);
                 }
             }

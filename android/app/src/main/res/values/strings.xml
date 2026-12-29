@@ -82,7 +82,7 @@
     <string name="picture_needlessly_big">picture quality: excellent, needlessly big file</string>
     <string name="filter_hint">Search the missing</string>
     <string name="release_for">Release for season %1$d</string>
-    <string name="picture">Picture</string>
+    <string name="picture">Picture quality:</string>
     <string name="needlessly_big">needlessly big file</string>
     <string name="picture_fair">picture quality: fair</string>
 </resources>

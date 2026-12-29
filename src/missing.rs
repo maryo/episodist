@@ -73,7 +73,7 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
         let count = numbers.iter().filter(|&&e| option_has(c, e) || ranked.iter().any(|d| same_option(d, &g, &kind) && option_has(d, e))).count();
         // (no quality said: nothing written, its absence says it)
         let shown_quality = (q != "?").then_some(q);
-        let desc = [shown_quality, c.info.source, c.info.codec].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let desc = [shown_quality, c.info.source, c.info.codec, c.info.picture_kind()].into_iter().flatten().collect::<Vec<_>>().join(" ");
         // its releases (the best of each episode): an average size an episode, the fewest seeders
         let mut taken: Vec<&crate::release::Candidate> = Vec::new();
         for &e in &numbers {
@@ -132,7 +132,7 @@ pub fn same_option(c: &crate::release::Candidate, group: &str, kind: &str) -> bo
 
 /// A candidate's quality, source and codec ("1080p|WEB-DL|H.264"): with its group, an option.
 pub fn kind_of(c: &crate::release::Candidate) -> String {
-    format!("{}|{}|{}", c.info.quality.unwrap_or(""), c.info.source.unwrap_or(""), c.info.codec.unwrap_or(""))
+    format!("{}|{}|{}|{}", c.info.quality.unwrap_or(""), c.info.source.unwrap_or(""), c.info.codec.unwrap_or(""), c.info.picture_kind().unwrap_or(""))
 }
 
 pub fn option_has(c: &crate::release::Candidate, episode: u32) -> bool {
@@ -148,7 +148,11 @@ pub fn season_option(hunt: &SeasonSearch, options: &[SeasonOption], picked: Opti
     {
         return Some(o.clone());
     }
-    if let SeasonSearch::Done { choice: Choice::Picked { pack, episodes, .. }, .. } = hunt {
+    // (what the choice took, unless its picture is poor: then the first offered, a good one
+    // when there is one)
+    if let SeasonSearch::Done { choice: Choice::Picked { pack, episodes, doubts, .. }, .. } = hunt
+        && !doubts.iter().any(|d| matches!(d, crate::release::Doubt::PoorPicture { .. }))
+    {
         let c = pack.as_ref().or(episodes.first().map(|(_, c)| c));
         if let Some(c) = c
             && let Some(o) = options.iter().find(|o| same_option(c, &o.group, &o.quality))
