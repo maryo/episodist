@@ -175,6 +175,60 @@ pub fn local_addresses() -> Vec<IpAddr> {
     out
 }
 
+/// The router's settings page, when it answers on the web: its address on the home network (the
+/// default gateway), asked for its first page (any answer, a redirect to its login too). None: no
+/// gateway, or it does not answer.
+pub fn router_page() -> Option<String> {
+    let gateway = default_gateway()?;
+    let answers = |port: u16| -> bool {
+        use std::io::{Read, Write};
+        let Ok(mut s) = std::net::TcpStream::connect_timeout(&std::net::SocketAddr::new(gateway.into(), port), std::time::Duration::from_secs(2)) else { return false };
+        if port == 443 {
+            // (TLS: that it takes the connection is enough)
+            return true;
+        }
+        let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+        if s.write_all(format!("GET / HTTP/1.0\r\nHost: {gateway}\r\n\r\n").as_bytes()).is_err() {
+            return false;
+        }
+        let mut b = [0u8; 12];
+        s.read(&mut b).is_ok_and(|n| n >= 5 && &b[..5] == b"HTTP/")
+    };
+    if answers(80) {
+        Some(format!("http://{gateway}/"))
+    } else if answers(443) {
+        Some(format!("https://{gateway}/"))
+    } else {
+        None
+    }
+}
+
+/// The default gateway (IPv4): where traffic to the internet goes, the home router.
+#[cfg(windows)]
+fn default_gateway() -> Option<std::net::Ipv4Addr> {
+    use windows::Win32::NetworkManagement::IpHelper::{GetBestRoute, MIB_IPFORWARDROW};
+    let mut row = MIB_IPFORWARDROW::default();
+    // (the route to an address out on the internet)
+    let to = u32::from_ne_bytes([1, 1, 1, 1]);
+    let r = unsafe { GetBestRoute(to, 0, &mut row) };
+    if r != 0 {
+        return None;
+    }
+    let hop = std::net::Ipv4Addr::from(row.dwForwardNextHop.to_ne_bytes());
+    (!hop.is_unspecified()).then_some(hop)
+}
+
+#[cfg(not(windows))]
+fn default_gateway() -> Option<std::net::Ipv4Addr> {
+    // /proc/net/route: the default route (destination 0), its gateway in hex, little-endian
+    let t = std::fs::read_to_string("/proc/net/route").ok()?;
+    t.lines().skip(1).find_map(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        (f.get(1) == Some(&"00000000")).then(|| u32::from_str_radix(f.get(2)?, 16).ok()).flatten().map(|g| std::net::Ipv4Addr::from(g.to_le_bytes()))
+    })
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;

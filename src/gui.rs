@@ -1822,6 +1822,7 @@ enum Msg {
     /// Sending to the downloading process failed (why)
     AgentFailed(String),
     Network(Option<bool>, u16, String),
+    RouterPage(Option<String>),
     NetworkWarningOff(bool),
     /// A .torrent dropped, a magnet link dropped or pasted: downloaded into the library
     TorrentGiven(Given),
@@ -1918,6 +1919,8 @@ struct RenameWindow {
     prowlarr_here: bool,
     /// What Prowlarr is like (Settings): found or not, how many sources it has
     prowlarr_state: Option<String>,
+    /// The router's settings page, when it answers (found when Settings open)
+    router_page: Option<String>,
     /// The phones: the code shown to pair one, the phones paired, whether the firewall lets them in
     pairing: Option<String>,
     devices: Vec<episodist::remote::Device>,
@@ -4455,6 +4458,15 @@ impl RenameWindow {
                                 .margin(Thickness::new(0.0, 6.0, 0.0, 0.0))
                                 .children((
                                     TextBlock::new().text(state).text_wrapping(TextWrapping::Wrap),
+                                    // (only when its page answers)
+                                    match self.router_page.clone() {
+                                        Some(url) => HyperlinkButton::new()
+                                            .padding(Thickness::new(0.0, 2.0, 0.0, 2.0))
+                                            .content(format!("{} ({})", tr("Otevřít nastavení routeru", "Open the router's settings"), url.trim_start_matches("http://").trim_start_matches("https://").trim_end_matches('/')))
+                                            .on_click(context.callback(move |()| Msg::OpenUrl(url.clone())))
+                                            .into(),
+                                        None => View::from(Border::new()),
+                                    },
                                     CheckBox::new()
                                         .is_checked(!self.config.network_warning_off)
                                         .content(tr("Upozornit v okně, když router nepouští spojení", "Warn in the window when the router lets no connections in"))
@@ -5544,6 +5556,7 @@ impl Component for RenameWindow {
             autostart: false,
             prowlarr_here: episodist::prowlarr::find(None, None).is_some(),
             prowlarr_state: None,
+            router_page: None,
             lang_focus: false,
             lang_text: String::new(),
             ignored: Vec::new(),
@@ -6258,6 +6271,18 @@ impl Component for RenameWindow {
                 let _ = self.config.save(&self.config_path);
             }
             Msg::SettingsOpen => {
+                // the router's settings page (its address checked to answer), and whether peers
+                // reach the downloads, asked again
+                if self.torrents_on() {
+                    let report = context.completion();
+                    std::thread::spawn(move || {
+                        let _ = report.complete(Msg::RouterPage(episodist::remote::router_page()));
+                    });
+                    self.network_asked = None;
+                    if let Ok((r, port, address)) = episodist::queue::network() {
+                        self.network = Some((r, port, address));
+                    }
+                }
                 self.cache_size = episodist::tvmaze::cache_size();
                 self.autostart = crate::autostart::enabled();
                 self.check_prowlarr(context);
@@ -6368,6 +6393,9 @@ impl Component for RenameWindow {
             }
             Msg::Network(r, port, address) => {
                 self.network = Some((r, port, address));
+            }
+            Msg::RouterPage(page) => {
+                self.router_page = page;
             }
             Msg::NetworkWarningOff(off) => {
                 self.config.network_warning_off = off;
