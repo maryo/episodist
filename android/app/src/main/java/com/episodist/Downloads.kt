@@ -66,8 +66,9 @@ private fun GroupCard(pc: Pc, g: Group) {
     val rateNow = going.sumOf { it.rate }
     val line = when {
         failed != null -> stringResource(R.string.failed, failed.why)
-        // (paused: how much is there still said, the speed not; the bar grey too)
-        paused && going.isNotEmpty() && total > 0 -> stringResource(R.string.paused) + ", " + "${size(done)}/${size(total)}"
+        // (paused: how much is there still said, the speed not; "paused" by its name, the bar
+        // grey)
+        paused && going.isNotEmpty() && total > 0 -> "${size(done)}/${size(total)}"
         paused -> stringResource(R.string.paused)
         going.isNotEmpty() && going.all { it.metadata } -> stringResource(R.string.reading)
         going.isNotEmpty() -> "${size(done)}/${size(total)}, ${rate(rateNow)}"
@@ -86,7 +87,13 @@ private fun GroupCard(pc: Pc, g: Group) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     // the show as the lists' names are; what goes on under it, grey
-                    Text(g.show, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(g.show, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        // (paused: a small label beside the name)
+                        if (paused) Surface(shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.surfaceContainerHighest) {
+                            Text(stringResource(R.string.paused), Modifier.padding(horizontal = 6.dp, vertical = 1.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
                     // which episodes, then how it goes: a line each (none broken in the middle)
                     Text(
                         stringResource(R.string.season_n, g.season) + ", " +
