@@ -86,18 +86,21 @@ private fun GroupCard(pc: Pc, g: Group) {
                     // the show as the lists' names are; what goes on under it, grey
                     Text(g.show, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(
-                        stringResource(R.string.season_n, g.season) + ", " + pluralStringResource(R.plurals.n_episodes, g.keys.size, g.keys.size) + ", " + line,
+                        // ("Season 4, episode 10" for one; for more, how many)
+                        stringResource(R.string.season_n, g.season) + ", " +
+                            (if (g.keys.size == 1) stringResource(R.string.episode_n, g.keys[0].episode).lowercase() else pluralStringResource(R.plurals.n_episodes, g.keys.size, g.keys.size)) +
+                            ", " + line,
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 if (running) {
                     IconButton({ scope.launch { runCatching { Api.pause(pc, g.keys, !paused) } } }) {
-                        Icon(if (paused) Icons.Filled.PlayArrow else Icons.Filled.Pause, stringResource(if (paused) R.string.resume else R.string.pause))
+                        Icon(if (paused) Icons.Filled.PlayArrow else Icons.Filled.Pause, stringResource(if (paused) R.string.resume else R.string.pause), tint = MaterialTheme.colorScheme.onSurface)
                     }
                 }
                 if (running || failed != null) {
-                    IconButton({ cancelling = true }) { Icon(Icons.Filled.Delete, stringResource(R.string.cancel_download)) }
+                    IconButton({ cancelling = true }) { Icon(Icons.Filled.Delete, stringResource(R.string.cancel_download), tint = MaterialTheme.colorScheme.onSurface) }
                 }
             }
             if (going.isNotEmpty() && total > 0) LinearProgressIndicator({ (done.toFloat() / total).coerceIn(0f, 1f) }, Modifier.fillMaxWidth())

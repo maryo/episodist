@@ -764,6 +764,10 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
     let mut ranked = -1i64;
     // the files sharing pieces with those wanted, let in when the last bytes do not come
     let mut neighbours: Vec<usize> = Vec::new();
+    // how much had come when (the last half minute): how fast it comes
+    let mut came: std::collections::VecDeque<(Instant, i64)> = std::collections::VecDeque::new();
+    // the videos' lengths (minutes), read from their headers once there
+    let mut lengths: std::collections::HashMap<i32, f64> = std::collections::HashMap::new();
     loop {
         if control.ends() {
             let _ = manager.session().remove_torrent(&handle, RemoveFlags::DELETE_PARTFILE);
@@ -808,8 +812,20 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
         }
         let have = handle.file_progress(false)?;
         let done: i64 = picked.iter().map(|(i, _)| have.get(*i as usize).copied().unwrap_or(0)).sum();
-        // a video whose start and end are there (and its sound told, when asked): under its name
-        // already, so it can be played (a player or DMS reads what is there; past it, it waits)
+        let now = Instant::now();
+        came.push_back((now, done));
+        while came.front().is_some_and(|(t, _)| now.duration_since(*t) > Duration::from_secs(30)) {
+            came.pop_front();
+        }
+        // bytes a second, of late (paused: none)
+        let rate = match came.front() {
+            Some((t, d)) if !paused && now.duration_since(*t) >= Duration::from_secs(5) => (done - d) as f64 / now.duration_since(*t).as_secs_f64(),
+            _ => 0.0,
+        };
+        // a video whose start and end are there (and its sound told, when asked), and whose
+        // rest comes before playing from its start would get to it: under its name already, so
+        // it can be played (a player or DMS reads what is there; what is not there yet would
+        // play as broken, so it must not be got to)
         for (i, to) in &picked {
             if playable.contains(to) || !is_video(to) || to.exists() || unchecked.iter().any(|(j, _)| j == i) {
                 continue;
@@ -820,7 +836,23 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
             }
             let (first, last) = ((f.offset / piece) as i32, ((f.offset + f.size - 1) / piece) as i32);
             let ends = (first..(first + 8).min(last + 1)).chain(last.saturating_sub(3).max(first)..=last);
-            if ends.into_iter().all(|p| handle.have_piece(p).unwrap_or(false)) && handle.rename_file(*i, &to.to_string_lossy()).is_ok() {
+            if !ends.into_iter().all(|p| handle.have_piece(p).unwrap_or(false)) {
+                continue;
+            }
+            // what is there from its start on, without a gap
+            let mut at = first;
+            while at <= last && handle.have_piece(at).unwrap_or(false) {
+                at += 1;
+            }
+            let ahead = ((at as i64) * piece - f.offset).clamp(0, f.size);
+            // how long it plays (its header; not told: as a usual episode)
+            if !lengths.contains_key(i) && let Some(m) = crate::sync::video_minutes(&part_of(to)) {
+                lengths.insert(*i, m);
+            }
+            let seconds = lengths.get(i).copied().unwrap_or(45.0) * 60.0;
+            // the rest comes in 80 % of the time it plays (a margin for a slower while)
+            let in_time = (f.size - ahead) as f64 <= 0.8 * rate * seconds;
+            if in_time && handle.rename_file(*i, &to.to_string_lossy()).is_ok() {
                 remember_playable(to);
                 playable.push(to.clone());
             }
