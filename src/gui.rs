@@ -352,7 +352,13 @@ fn clipboard_files() -> Vec<PathBuf> {
     const CF_HDROP: u32 = 15;
     let mut out = Vec::new();
     unsafe {
-        if OpenClipboard(0) == 0 {
+        // (held by another program a moment, as a browser right after copying: tried again)
+        if !(0..10).any(|k| {
+            if k > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            OpenClipboard(0) != 0
+        }) {
             return out;
         }
         let h = GetClipboardData(CF_HDROP);
@@ -385,7 +391,13 @@ fn clipboard_text() -> Option<String> {
     }
     const CF_UNICODETEXT: u32 = 13;
     unsafe {
-        if OpenClipboard(0) == 0 {
+        // (held by another program a moment, as a browser right after copying: tried again)
+        if !(0..10).any(|k| {
+            if k > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            OpenClipboard(0) != 0
+        }) {
             return None;
         }
         let h = GetClipboardData(CF_UNICODETEXT);
@@ -9151,7 +9163,18 @@ impl Component for RenameWindow {
                         || unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) } < 0;
                     let ours = match (k.key.0, control) {
                         (0x0d, true) | (0x4f, true) | (0x53, true) | (0x74, _) => true,
-                        (0x56, true) => !dialog && (!clipboard_files().is_empty() || clipboard_text().is_some_and(|t| torrent_link(&t).is_some())),
+                        (0x56, true) => {
+                            let files = clipboard_files().len();
+                            let text = clipboard_text();
+                            let link = text.as_deref().is_some_and(|t| torrent_link(t).is_some());
+                            // (what came of it, in the log: when nothing seems to happen)
+                            episodist::log(&format!(
+                                "window: Ctrl+V: {files} file(s), text {}, a link: {link}{}",
+                                text.as_ref().map_or("none (the clipboard not read)".to_string(), |t| format!("of {} characters", t.len())),
+                                if dialog { ", a dialog open: left to it" } else { "" }
+                            ));
+                            !dialog && (files > 0 || link)
+                        }
                         (0x0d, false) | (0x1b, _) => own_format || (changing && k.key.0 == 0x1b),
                         _ => false,
                     };
