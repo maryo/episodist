@@ -627,6 +627,8 @@ fn episode_progress(g: &episodist::download::Progress, stem: Option<&Path>) -> e
     {
         one.done = *done;
         one.total = *total;
+        // (playable: this episode, not the torrent's others)
+        one.playable.retain(|p| p.with_extension("") == stem);
     }
     one
 }
@@ -640,7 +642,7 @@ fn progress_text(g: &episodist::download::Progress) -> View {
         Some(s) => format!("{} {s} s", tr("zbývá", "left")),
         None => format!("{} ∞", tr("zbývá", "left")),
     };
-    let playable = if g.playable.is_empty() { String::new() } else { format!("\n{}", tr("Lze přehrát (začátek i konec jsou stažené).", "Can be played already (its start and end are there).")) };
+    let playable = if g.playable.is_empty() { String::new() } else { format!("\n{}", tr("Lze přehrát: zbytek se stáhne dřív, než ho přehrávání dožene.", "Can be played: the rest comes before playing gets to it.")) };
     let tip = format!(
         "{:.1} / {:.1} MB\n{:.1} MB/s, {left}\n{} {}, {} {}{playable}",
         g.done as f64 / 1e6,
