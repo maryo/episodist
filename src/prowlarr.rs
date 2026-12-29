@@ -99,25 +99,29 @@ pub fn find(url: Option<&str>, key: Option<&str>) -> Option<Prowlarr> {
     Some(p)
 }
 
-/// The query for Prowlarr's search API: the name, then the IDs and numbers as Prowlarr reads
-/// them out of it ("Supacell{ImdbId:tt…}{TvdbId:…}{Season:01}{Episode:03}"); each indexer gets
-/// what it understands (Prowlarr does not put a name for an ID: both go).
-pub fn query(w: &Wanted) -> String {
-    let mut q = w.show.to_string();
+/// The queries for Prowlarr's search API: the name, then an ID and the numbers as Prowlarr reads
+/// them out of it ("Supacell{ImdbId:tt…}{Season:01}{Episode:03}"), one query for each ID known
+/// (IMDb first; the name alone when none is): an indexer that does not know one of the IDs asked
+/// finds nothing at all, even by another it knows (an IMDb one with a TVDB one: none).
+pub fn queries(w: &Wanted) -> Vec<String> {
+    let mut numbers = format!("{{Season:{:02}}}", w.season);
+    if let Some(e) = w.episode {
+        numbers.push_str(&format!("{{Episode:{e:02}}}"));
+    }
+    let mut ids = Vec::new();
     if let Some(i) = w.imdb.filter(|i| i.starts_with("tt")) {
-        q.push_str(&format!("{{ImdbId:{i}}}"));
+        ids.push(format!("{{ImdbId:{i}}}"));
     }
     if let Some(t) = w.tvdb {
-        q.push_str(&format!("{{TvdbId:{t}}}"));
+        ids.push(format!("{{TvdbId:{t}}}"));
     }
     if let Some(t) = w.tvmaze {
-        q.push_str(&format!("{{TvMazeId:{t}}}"));
+        ids.push(format!("{{TvMazeId:{t}}}"));
     }
-    q.push_str(&format!("{{Season:{:02}}}", w.season));
-    if let Some(e) = w.episode {
-        q.push_str(&format!("{{Episode:{e:02}}}"));
+    if ids.is_empty() {
+        ids.push(String::new());
     }
-    q
+    ids.into_iter().map(|id| format!("{}{id}{numbers}", w.show)).collect()
 }
 
 impl Prowlarr {
@@ -205,7 +209,7 @@ impl Prowlarr {
     /// of which the releases that are the episode, as Episodist reads names (sites write
     /// "S01 E03", "1x03", "Season 1 Episode 3"…). Each release once.
     pub fn find_episode(&self, w: &Wanted) -> Result<Vec<Release>> {
-        let mut found = self.search(&query(w), "tvsearch")?;
+        let mut found = Vec::new();
         let add = |list: Vec<Release>, found: &mut Vec<Release>| {
             for r in list {
                 let same = |x: &Release| match (&x.info_hash, &r.info_hash) {
@@ -217,6 +221,9 @@ impl Prowlarr {
                 }
             }
         };
+        for q in queries(w) {
+            add(self.search(&q, "tvsearch")?, &mut found);
+        }
         match w.episode {
             None => {
                 // both ways sites write a season ("Show S04", "Show Season 4"): a source may answer
@@ -226,48 +233,25 @@ impl Prowlarr {
                 for name in [&short, &long] {
                     let text = self.search(name, "search")?;
                     // as many as a source gives at most: what is left out is asked for more
-                    // closely, by quality ("Show S04 1080p"), and by the name as releases write
-                    // it ("12.12.12 S01": a name of common words or numbers finds all else first)
+                    // closely, by quality ("Show S04 1080p")
                     let full = text.len() >= 50;
                     add(text, &mut found);
                     if full {
                         for q in w.qualities.iter().filter(|q| q.as_str() != "?") {
                             add(self.search(&format!("{name} {q}"), "search")?, &mut found);
                         }
-                        if let Some(dotted) = dotted(name, w.show) {
-                            add(self.search(&dotted, "search")?, &mut found);
-                        }
                     }
                 }
             }
             Some(episode) => {
-                let name = format!("{} S{:02}E{episode:02}", w.show, w.season);
-                let text = self.search(&name, "search")?;
-                let full = text.len() >= 50;
-                add(text, &mut found);
-                let short = format!("{} S{:02}", w.show, w.season);
-                let season = self.search(&short, "search")?;
-                let season_full = season.len() >= 50;
+                add(self.search(&format!("{} S{:02}E{episode:02}", w.show, w.season), "search")?, &mut found);
+                let season = self.search(&format!("{} S{:02}", w.show, w.season), "search")?;
                 add(of_episode(season, w.show, w.season, episode), &mut found);
-                // (too many found: the name as releases write it too, see above)
-                if full && let Some(d) = dotted(&name, w.show) {
-                    add(self.search(&d, "search")?, &mut found);
-                }
-                if season_full && let Some(d) = dotted(&short, w.show) {
-                    add(of_episode(self.search(&d, "search")?, w.show, w.season, episode), &mut found);
-                }
             }
         }
         found.sort_by_key(|x| std::cmp::Reverse(x.seeders.unwrap_or(-1)));
         Ok(found)
     }
-}
-
-/// `query` with the show's name written as releases write it, dots between its words
-/// ("12 12 12 S01" → "12.12.12 S01"); None for a name of one word.
-fn dotted(query: &str, show: &str) -> Option<String> {
-    let words: Vec<&str> = show.split_whitespace().collect();
-    (words.len() > 1).then(|| query.replacen(show, &words.join("."), 1))
 }
 
 /// The releases of `list` that are the episode, as Episodist reads their names.
@@ -311,16 +295,13 @@ mod tests {
     }
 
     #[test]
-    fn dotted_names() {
-        assert_eq!(dotted("12 12 12 S01", "12 12 12").as_deref(), Some("12.12.12 S01"));
-        assert_eq!(dotted("Supacell S01", "Supacell"), None);
-    }
-
-    #[test]
     fn query_with_ids() {
         let w = Wanted { show: "Supacell", imdb: Some("tt14966898"), tvdb: Some(372151), tvmaze: Some(60521), season: 1, episode: Some(3), qualities: &[] };
-        assert_eq!(query(&w), "Supacell{ImdbId:tt14966898}{TvdbId:372151}{TvMazeId:60521}{Season:01}{Episode:03}");
+        assert_eq!(
+            queries(&w),
+            ["Supacell{ImdbId:tt14966898}{Season:01}{Episode:03}", "Supacell{TvdbId:372151}{Season:01}{Episode:03}", "Supacell{TvMazeId:60521}{Season:01}{Episode:03}"]
+        );
         let season = Wanted { show: "Supacell", imdb: None, tvdb: None, tvmaze: None, season: 2, episode: None, qualities: &[] };
-        assert_eq!(query(&season), "Supacell{Season:02}");
+        assert_eq!(queries(&season), ["Supacell{Season:02}"]);
     }
 }

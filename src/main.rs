@@ -485,7 +485,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                             .ok_or_else(|| anyhow::anyhow!("TVmaze does not know {name}"))?;
                         println!("{} (TVmaze {}, IMDb {}, TVDB {})", s.label(), s.id, s.externals.imdb.as_deref().unwrap_or("-"), s.externals.thetvdb.map_or("-".into(), |t| t.to_string()));
                         let w = prowlarr::Wanted { show: &s.name, imdb: s.externals.imdb.as_deref(), tvdb: s.externals.thetvdb, tvmaze: Some(s.id), season, episode, qualities: &config.torrents.prefs.qualities };
-                        println!("query: {}", prowlarr::query(&w));
+                        println!("queries: {:?}", prowlarr::queries(&w));
                         let found = p.find_episode(&w)?;
                         // which of them to take: the episode, or all of the season's (from TVmaze)
                         let wanted: Vec<u32> = match episode {
