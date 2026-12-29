@@ -8252,12 +8252,29 @@ impl Component for RenameWindow {
                         row += 1;
                         cells.push(line(row));
                         let left = TextBlock::new().text(release).text_trimming(TextTrimming::CharacterEllipsis).vertical_alignment(VerticalAlignment::Center);
+                        // where it goes: its file there (named already to be played, or still its .part)
+                        let (folder, file) = {
+                            let dir = goes.parent().map(Path::to_path_buf).unwrap_or_default();
+                            let stem = goes.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            let file = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&format!("{stem}."))));
+                            let folder = dir.ancestors().find(|d| d.is_dir()).map(Path::to_path_buf).unwrap_or_default();
+                            (folder, file)
+                        };
                         let menu = Menu::new(
                             vec![
+                                MenuItem::item("explorer", tr("Otevřít v Průzkumníku", "Open in Explorer")),
                                 if self.download_paused(k) { MenuItem::item("resume", tr("Pokračovat", "Go on")) } else { MenuItem::item("pause", tr("Pozastavit", "Pause")) },
                                 MenuItem::item("cancel", tr("Zrušit stahování", "Cancel the download")),
                             ],
-                            context.callback(move |key: Key| if key == Key::from("cancel") { Msg::DownloadCancel(vec![k]) } else { Msg::DownloadPause(vec![k], key == Key::from("pause")) }),
+                            context.callback(move |key: Key| {
+                                if key == Key::from("explorer") {
+                                    Msg::OpenFolder(folder.clone(), file.clone())
+                                } else if key == Key::from("cancel") {
+                                    Msg::DownloadCancel(vec![k])
+                                } else {
+                                    Msg::DownloadPause(vec![k], key == Key::from("pause"))
+                                }
+                            }),
                         );
                         cells.push(with_menu(
                             Some(menu),

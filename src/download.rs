@@ -376,6 +376,10 @@ struct Net {
     incoming: bool,
 }
 
+/// (for the log: the current episode's first piece missing from its start, its priority, the
+/// file priorities: told with the swarm's answers)
+static FIRST_MISSING: std::sync::Mutex<Option<(i32, u8, String)>> = std::sync::Mutex::new(None);
+
 static NET: std::sync::Mutex<Net> = std::sync::Mutex::new(Net { started: None, port: 0, mapped: None, incoming: false });
 
 impl rlibtorrent::AlertListener for PortLog {
@@ -404,6 +408,28 @@ impl rlibtorrent::AlertListener for PortLog {
                 return;
             }
             _ => {}
+        }
+        // why the start has a gap: the pieces in progress, how many peers have the first missing
+        if let AlertKind::PieceInfo { pieces } = &a.kind {
+            let mut ids: Vec<i32> = pieces.iter().map(|p| p.piece_index).collect();
+            ids.sort_unstable();
+            let first = FIRST_MISSING.lock().unwrap().clone();
+            crate::log(&format!(
+                "download: pieces in progress ({}): {:?}{}; first missing {:?}",
+                ids.len(),
+                ids.iter().take(24).collect::<Vec<_>>(),
+                if ids.len() > 24 { " …" } else { "" },
+                first,
+            ));
+            return;
+        }
+        if let AlertKind::PieceAvailability { availability } = &a.kind {
+            let first = FIRST_MISSING.lock().unwrap().clone();
+            if let Some((at, ..)) = first {
+                let near: Vec<i32> = (at..at + 12).filter_map(|p| availability.get(p as usize).copied()).collect();
+                crate::log(&format!("download: peers having the pieces from the first missing on: {near:?}"));
+            }
+            return;
         }
         // the peers, asked a minute apart: who lets us download (unchoked) and how much comes from
         // those that keep us choked (only the pieces they allow: their "allowed fast" set)
@@ -978,6 +1004,14 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
                 let st = handle.status().ok();
                 // (who sends what: logged when libtorrent answers)
                 let _ = handle.post_peer_info();
+                // (why a gap stays at the start: logged when libtorrent answers)
+                *FIRST_MISSING.lock().unwrap() = Some((
+                    at,
+                    handle.piece_priority(at).unwrap_or(255),
+                    format!("files {:?}", handle.file_priorities().unwrap_or_default().iter().take(12).collect::<Vec<_>>()),
+                ));
+                let _ = handle.post_download_queue();
+                let _ = handle.post_piece_availability();
                 // (in order, from the start: set again when it is not)
                 let in_order = st.as_ref().is_some_and(|s| s.flags.contains(TorrentFlags::SEQUENTIAL_DOWNLOAD));
                 if !in_order && let Err(e) = handle.set_flags(TorrentFlags::SEQUENTIAL_DOWNLOAD) {
