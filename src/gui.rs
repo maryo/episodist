@@ -7078,10 +7078,27 @@ impl Component for RenameWindow {
         // Downloads, one button: a show found (the button; when Prowlarr is on), a torrent from a
         // file or a link (its arrow)
         {
+            // (every way to download: finding a show too, as the button does, when Prowlarr is on)
+            let find = self.torrents_on();
             let torrents = || {
+                let mut items = Vec::new();
+                if find {
+                    items.push(MenuItem::item("show", tr("Najít seriál…", "Find a show…")));
+                    items.push(MenuItem::separator("sep"));
+                }
+                items.push(MenuItem::item("file", tr("Otevřít soubor .torrent…", "Open a .torrent file…")));
+                items.push(MenuItem::item("link", tr("Vložit odkaz ze schránky (Ctrl+V)", "Paste a link from the clipboard (Ctrl+V)")));
                 Menu::new(
-                    vec![MenuItem::item("file", tr("Otevřít soubor .torrent…", "Open a .torrent file…")), MenuItem::item("link", tr("Vložit odkaz ze schránky (Ctrl+V)", "Paste a link from the clipboard (Ctrl+V)"))],
-                    context.callback(|k: Key| if k == Key::from("file") { Msg::TorrentPick } else { Msg::TorrentPaste }),
+                    items,
+                    context.callback(|k: Key| {
+                        if k == Key::from("show") {
+                            Msg::NewShowOpen
+                        } else if k == Key::from("file") {
+                            Msg::TorrentPick
+                        } else {
+                            Msg::TorrentPaste
+                        }
+                    }),
                 )
             };
             let label = |text: &'static str| {
