@@ -884,6 +884,18 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
         }
     };
     ends_first(&priorities);
+    // in order again, a moment on (once the files' levels are applied) and each minute: this
+    // libtorrent picks in order only between two cursors, which skip the pieces not wanted; a
+    // torrent added with nothing wanted (as here) has them closed, and wanting pieces later does
+    // not open them again, so it then picks in any order. Turning in order off sets the cursors
+    // again (from the first piece wanted and not there), so: off, then on
+    let resequence = || {
+        let _ = handle.unset_flags(TorrentFlags::SEQUENTIAL_DOWNLOAD);
+        if let Err(e) = handle.set_flags(TorrentFlags::SEQUENTIAL_DOWNLOAD) {
+            crate::log(&format!("download: in order not set: {e:#}"));
+        }
+    };
+    let mut reseq = Some(Instant::now() + Duration::from_secs(3));
 
     let total: i64 = picked.iter().map(|(i, _)| files[*i as usize].1).sum();
     let mut last = Instant::now() - Duration::from_secs(10);
@@ -1017,11 +1029,9 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
                 ends_first(&priorities);
                 let _ = handle.post_download_queue();
                 let _ = handle.post_piece_availability();
-                // (in order, from the start: set again when it is not)
+                // (in order, from the first piece not there: its cursors set again)
                 let in_order = st.as_ref().is_some_and(|s| s.flags.contains(TorrentFlags::SEQUENTIAL_DOWNLOAD));
-                if !in_order && let Err(e) = handle.set_flags(TorrentFlags::SEQUENTIAL_DOWNLOAD) {
-                    crate::log(&format!("download: in order not set: {e:#}"));
-                }
+                resequence();
                 crate::log(&format!(
                     "download: {}: {} MB whole from its start, {} of {} MB come; {} seeds, {} peers, {:.1} MB/s, pieces {} kB; sent to others {} MB, {:.1} MB/s; in order: {}",
                     to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
@@ -1136,6 +1146,7 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
             }
             handle.prioritize_files(&priorities)?;
             ends_first(&priorities);
+            reseq = Some(Instant::now() + Duration::from_secs(3));
         }
         // an episode done: the highest level to the next one (and the middle one on)
         if let Ok(have) = handle.file_progress(true) {
@@ -1147,8 +1158,13 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
             if now != priorities {
                 priorities = now;
                 handle.prioritize_files(&priorities)?;
-            ends_first(&priorities);
+                ends_first(&priorities);
+                reseq = Some(Instant::now() + Duration::from_secs(3));
             }
+        }
+        if reseq.is_some_and(|at| Instant::now() >= at) {
+            reseq = None;
+            resequence();
         }
         if last.elapsed() >= Duration::from_millis(1000) {
             last = Instant::now();
