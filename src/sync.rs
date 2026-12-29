@@ -748,6 +748,36 @@ pub fn embedded_from_mkv(video: &Path) -> Result<Embedded> {
     Ok(Embedded { reference: best.filter(|b| b.spans.len() >= 20), tracks: out })
 }
 
+/// The times to compare subtitles with from an MKV's header and index alone: its longest text
+/// track (not forced) whose every line the index lists with its duration. Read from the file's
+/// start and end only: there while the rest still downloads. None: no such index.
+pub fn reference_from_index(video: &Path) -> Option<Reference> {
+    use matroska_demuxer::{MatroskaFile, TrackType};
+    let ext = video.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if !matches!(ext.as_str(), "mkv" | "mka" | "webm") {
+        return None;
+    }
+    let file = std::io::BufReader::with_capacity(1 << 16, std::fs::File::open(video).ok()?);
+    let mkv = MatroskaFile::open(file).ok()?;
+    let tracks: Vec<(u64, String)> = mkv
+        .tracks()
+        .iter()
+        .filter(|t| t.track_type() == TrackType::Subtitle && t.codec_id().starts_with("S_TEXT") && !t.flag_forced())
+        .filter(|t| !t.name().is_some_and(|n| n.to_lowercase().contains("forced")))
+        .map(|t| (t.track_number().get(), [t.language_bcp47().or(t.language()), t.name()].into_iter().flatten().collect::<Vec<_>>().join(", ")))
+        .collect();
+    drop(mkv);
+    let cues = cue_times(video)?;
+    let (number, label, list) = tracks
+        .into_iter()
+        .filter_map(|(n, l)| cues.get(&n).filter(|c| !c.is_empty() && c.iter().all(|(_, d)| d.is_some())).map(|c| (n, l, c)))
+        .max_by_key(|(_, _, c)| c.len())?;
+    let mut list = list.clone();
+    list.sort_by_key(|c| c.0);
+    let spans: Vec<TimeSpan> = list.iter().map(|&(start, d)| span(start, start + d.unwrap_or(2000))).collect();
+    (spans.len() >= 20).then(|| Reference { spans, label: format!("track {number} ({label}), from the index") })
+}
+
 /// The times to compare subtitles with: the video's longest subtitle track (None: it has none).
 pub fn reference_from_mkv(video: &Path) -> Result<Option<Reference>> {
     Ok(embedded_from_mkv(video)?.reference)

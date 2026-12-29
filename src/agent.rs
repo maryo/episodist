@@ -331,8 +331,13 @@ fn subtitle_worker(job: &Job) -> Option<std::sync::mpsc::Sender<SubsTask>> {
                         waiting.push((video.clone(), release.clone(), Instant::now()));
                         continue;
                     }
-                    // the torrent's subtitles in pictures there already: the times to check against
-                    let reference = pictures.get(&stem).and_then(|p| episodist::sync::Reference::from_subtitles_for(p, Some(&video)).ok());
+                    // the times to check against: the torrent's subtitles in pictures there
+                    // already, else the video's own text subtitles as its index lists them (an
+                    // MKV's end comes first: there while the rest still downloads)
+                    let reference = pictures
+                        .get(&stem)
+                        .and_then(|p| episodist::sync::Reference::from_subtitles_for(p, Some(&video)).ok())
+                        .or_else(|| episodist::sync::reference_from_index(&video));
                     if let Some(r) = &reference {
                         episodist::subtitles::check_downloaded(&sites, &d, &text_subs(&video), Some(r));
                     }
@@ -340,8 +345,15 @@ fn subtitle_worker(job: &Job) -> Option<std::sync::mpsc::Sender<SubsTask>> {
                     saved.push((video.clone(), s));
                     continue;
                 }
-                // whole: those saved while it played checked; those still missing fetched, checked
-                let before: Vec<(String, PathBuf)> = saved.iter().filter(|(v, _)| *v == video).flat_map(|(_, s)| s.clone()).collect();
+                // whole: those saved while it played checked (and any beside it not known to fit:
+                // after a restart, those saved before it are not known here); those still missing
+                // fetched, checked
+                let mut before: Vec<(String, PathBuf)> = saved.iter().filter(|(v, _)| *v == video).flat_map(|(_, s)| s.clone()).collect();
+                for (l, f) in text_subs(&video) {
+                    if !before.iter().any(|(_, b)| *b == f) {
+                        before.push((l, f));
+                    }
+                }
                 episodist::subtitles::check_downloaded(&sites, &d, &before, None);
                 let reference = episodist::sync::reference_for(&video, None).ok().flatten();
                 let _ = episodist::subtitles::save_for_download(&sites, &mut memo, &d, reference.as_ref());
