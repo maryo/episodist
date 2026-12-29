@@ -336,6 +336,13 @@ fn subtitle_worker(job: &Job) -> Option<std::sync::mpsc::Sender<SubsTask>> {
                         waiting.push((video.clone(), release.clone(), Instant::now()));
                         continue;
                     }
+                    // (libtorrent renames it a moment after it is asked to: waited for)
+                    for _ in 0..50 {
+                        if video.exists() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
                     // the times to check against: the torrent's subtitles in pictures there
                     // already, else the video's own text subtitles as its index lists them (an
                     // MKV's end comes first: there while the rest still downloads)
@@ -343,6 +350,13 @@ fn subtitle_worker(job: &Job) -> Option<std::sync::mpsc::Sender<SubsTask>> {
                         .get(&stem)
                         .and_then(|p| episodist::sync::Reference::from_subtitles_for(p, Some(&video)).ok())
                         .or_else(|| episodist::sync::reference_from_index(&video));
+                    if reference.is_none() {
+                        episodist::log(&format!(
+                            "subtitles: {}: no times to check against yet ({})",
+                            video.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                            if !video.exists() { "the video is not there under its name" } else if episodist::sync::cue_times(&video).is_none() { "no index read" } else { "its index lists no subtitle lines with their durations" }
+                        ));
+                    }
                     if let Some(r) = &reference {
                         episodist::subtitles::check_downloaded(&sites, &d, &text_subs(&video), Some(r));
                     }

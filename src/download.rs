@@ -855,6 +855,8 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
     let mut lengths: std::collections::HashMap<i32, f64> = std::collections::HashMap::new();
     // (how it goes logged a minute apart)
     let mut logged = Instant::now();
+    // how far the current episode was whole from its start, when (the last minute)
+    let mut grew: std::collections::VecDeque<(Instant, i64)> = std::collections::VecDeque::new();
     loop {
         if control.ends() {
             let _ = manager.session().remove_torrent(&handle, RemoveFlags::DELETE_PARTFILE);
@@ -907,6 +909,27 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
         // bytes a second, of late (paused: none)
         let rate = match came.front() {
             Some((t, d)) if !paused && now.duration_since(*t) >= Duration::from_secs(5) => (done - d) as f64 / now.duration_since(*t).as_secs_f64(),
+            _ => 0.0,
+        };
+        // how fast the current episode's whole start grows, of late: what playing it needs (the
+        // pieces may come in any order: the swarm's seeds choose what they give)
+        let whole_start = picked.iter().find(|(i, to)| is_video(to) && have.get(*i as usize).copied().unwrap_or(0) < files[*i as usize].1).map(|(i, _)| {
+            let f = &entries[*i as usize];
+            let (first, last) = ((f.offset / piece) as i32, ((f.offset + f.size - 1) / piece) as i32);
+            let mut at = first;
+            while at <= last && handle.have_piece(at).unwrap_or(false) {
+                at += 1;
+            }
+            ((at as i64) * piece - f.offset).clamp(0, f.size)
+        });
+        if let Some(w) = whole_start {
+            grew.push_back((now, w));
+        }
+        while grew.front().is_some_and(|(t, _)| now.duration_since(*t) > Duration::from_secs(60)) {
+            grew.pop_front();
+        }
+        let start_rate = match (grew.front(), grew.back()) {
+            (Some((t0, w0)), Some((t1, w1))) if !paused && t1.duration_since(*t0) >= Duration::from_secs(20) => (w1 - w0) as f64 / t1.duration_since(*t0).as_secs_f64(),
             _ => 0.0,
         };
         // how it goes, a minute apart (in the log): what is there from the start without a gap
@@ -971,8 +994,10 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
                 lengths.insert(*i, m);
             }
             let seconds = lengths.get(i).copied().unwrap_or(45.0) * 60.0;
-            // the rest comes in 80 % of the time it plays (a margin for a slower while)
-            let in_time = (f.size - ahead) as f64 <= 0.8 * rate * seconds;
+            // the rest comes in 80 % of the time it plays (a margin for a slower while), as fast
+            // as its whole start has grown of late (not as all comes: in any order, it may leave
+            // the gap just ahead of the player)
+            let in_time = (f.size - ahead) as f64 <= 0.8 * start_rate.min(rate) * seconds;
             if in_time && handle.rename_file(*i, &to.to_string_lossy()).is_ok() {
                 remember_playable(to);
                 playable.push(to.clone());
