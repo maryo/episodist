@@ -867,6 +867,8 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
     // files' levels are applied later by libtorrent (after the disk thread), setting every piece
     // to its file's level again: so set again each minute too
     let ends_first = |levels: &[u8]| {
+        // (a piece two files share: the higher of their levels, set once)
+        let mut want: std::collections::BTreeMap<i32, u8> = std::collections::BTreeMap::new();
         for (i, _) in &picked {
             let f = &entries[*i as usize];
             if f.size <= 0 {
@@ -879,8 +881,12 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
                 continue;
             }
             for p in (first..(first + 8).min(last + 1)).chain(last.saturating_sub(3).max(first)..=last) {
-                let _ = handle.set_piece_priority(p, level + 1);
+                let w = want.entry(p).or_insert(0);
+                *w = (*w).max(level + 1);
             }
+        }
+        for (p, level) in want {
+            let _ = handle.set_piece_priority(p, level);
         }
     };
     ends_first(&priorities);
@@ -896,6 +902,8 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
         }
     };
     let mut reseq = Some(Instant::now() + Duration::from_secs(3));
+    // the piece the current episode's start waits for: (which, since when, deadline set)
+    let (mut stuck, mut checked_stuck): (Option<(i32, Instant, bool)>, Instant) = (None, Instant::now());
 
     let total: i64 = picked.iter().map(|(i, _)| files[*i as usize].1).sum();
     let mut last = Instant::now() - Duration::from_secs(10);
@@ -1027,6 +1035,24 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
                 ));
                 // (its ends a level up again: libtorrent set them back to the file's level)
                 ends_first(&priorities);
+                // (why it is not playable yet: its ends, how long it plays, how fast its start grows)
+                let ends: Vec<(i32, u8)> = (first..(first + 8).min(last + 1))
+                    .chain(last.saturating_sub(3).max(first)..=last)
+                    .filter(|p| !handle.have_piece(*p).unwrap_or(false))
+                    .map(|p| (p, handle.piece_priority(p).unwrap_or(255)))
+                    .collect();
+                // (held up a minute: asked of the fastest peers too)
+                for (p, _) in &ends {
+                    let _ = handle.set_piece_deadline(*p, 0, false);
+                }
+                crate::log(&format!(
+                    "download: playable? ends missing {ends:?}, plays {:?} min, start grows {:.1} MB/s (all {:.1}), {} MB to come; {}",
+                    lengths.get(i).copied(),
+                    start_rate / 1e6,
+                    rate / 1e6,
+                    (f.size - ahead) >> 20,
+                    if playable.contains(to) { "playable" } else if unchecked.iter().any(|(j, _)| j == i) { "sound not checked yet" } else { "not yet" }
+                ));
                 let _ = handle.post_download_queue();
                 let _ = handle.post_piece_availability();
                 // (in order, from the first piece not there: its cursors set again)
@@ -1165,6 +1191,34 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
         if reseq.is_some_and(|at| Instant::now() >= at) {
             reseq = None;
             resequence();
+        }
+        // the piece the current episode's start waits for, held up by a slow peer (in order, the
+        // rest goes on past it, the start stays): after half a minute a deadline for it alone,
+        // libtorrent then asks the fastest peers for it too
+        if checked_stuck.elapsed() >= Duration::from_secs(5) {
+            checked_stuck = Instant::now();
+            let current = picked.iter().map(|(i, _)| *i).find(|i| videos.contains(i) && priorities.get(*i as usize) == Some(&6));
+            if let Some(i) = current {
+                let f = &entries[i as usize];
+                let (first, last) = ((f.offset / piece) as i32, ((f.offset + f.size - 1) / piece) as i32);
+                let mut at = stuck.map_or(first, |(p, _, _)| p.max(first));
+                while at <= last && handle.have_piece(at).unwrap_or(false) {
+                    at += 1;
+                }
+                match stuck {
+                    Some((p, _, _)) if p != at => {
+                        let _ = handle.reset_piece_deadline(p);
+                        stuck = (at <= last).then(|| (at, Instant::now(), false));
+                    }
+                    Some((p, since, false)) if since.elapsed() >= Duration::from_secs(30) => {
+                        crate::log(&format!("download: piece {p} held up half a minute: asked of the fastest peers"));
+                        let _ = handle.set_piece_deadline(p, 0, false);
+                        stuck = Some((p, since, true));
+                    }
+                    None if at <= last => stuck = Some((at, Instant::now(), false)),
+                    _ => {}
+                }
+            }
         }
         if last.elapsed() >= Duration::from_millis(1000) {
             last = Instant::now();
