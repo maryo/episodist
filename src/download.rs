@@ -834,18 +834,31 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
     // each video's start and end first
     let piece = info.piece_length() as i64;
     let entries = info.files();
-    for (n, (i, _)) in picked.iter().enumerate() {
-        let f = &entries[*i as usize];
-        if f.size <= 0 {
-            continue;
+    // by priority, not deadlines (deadlines take libtorrent off downloading in order: the rest
+    // then came in any order); the files' priorities set again later, so these too
+    let ends_first = |levels: &[u8]| {
+        for (i, _) in &picked {
+            let f = &entries[*i as usize];
+            if f.size <= 0 {
+                continue;
+            }
+            let first = (f.offset / piece) as i32;
+            let last = ((f.offset + f.size - 1) / piece) as i32;
+            // (the file's level as just set: libtorrent applies it later)
+            let level = levels.get(*i as usize).copied().unwrap_or(0);
+            if level == 0 {
+                continue;
+            }
+            // (its body a step below its ends: they come first, then it in order)
+            for p in first..=last {
+                let _ = handle.set_piece_priority(p, level.saturating_sub(1).max(1));
+            }
+            for p in (first..(first + 8).min(last + 1)).chain(last.saturating_sub(3).max(first)..=last) {
+                let _ = handle.set_piece_priority(p, level);
+            }
         }
-        let first = (f.offset / piece) as i32;
-        let last = ((f.offset + f.size - 1) / piece) as i32;
-        let base = 2_000 * n as i32;
-        for (k, p) in (first..(first + 8).min(last + 1)).chain(last.saturating_sub(3).max(first)..=last).enumerate() {
-            handle.set_piece_deadline(p, base + 300 * k as i32, false)?;
-        }
-    }
+    };
+    ends_first(&priorities);
 
     let total: i64 = picked.iter().map(|(i, _)| files[*i as usize].1).sum();
     let mut last = Instant::now() - Duration::from_secs(10);
@@ -1083,6 +1096,7 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
                 priorities[j] = priorities[j].max(1);
             }
             handle.prioritize_files(&priorities)?;
+            ends_first(&priorities);
         }
         // an episode done: the highest level to the next one (and the middle one on)
         if let Ok(have) = handle.file_progress(true) {
@@ -1094,6 +1108,7 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
             if now != priorities {
                 priorities = now;
                 handle.prioritize_files(&priorities)?;
+            ends_first(&priorities);
             }
         }
         if last.elapsed() >= Duration::from_millis(1000) {
