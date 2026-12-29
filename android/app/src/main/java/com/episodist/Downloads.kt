@@ -14,6 +14,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -72,13 +73,23 @@ private fun GroupCard(pc: Pc, g: Group) {
         statuses.all { it is Status.Cancelled } -> stringResource(R.string.cancelled)
         else -> statuses.filterIsInstance<Status.Retrying>().firstOrNull()?.let { stringResource(R.string.retrying, it.inSecs.toInt(), it.why) } ?: stringResource(R.string.waiting)
     }
-    val colors = if (failed != null) CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer) else CardDefaults.cardColors()
-    Card(colors = colors, modifier = Modifier.fillMaxWidth().animateContentSize().clickable { open = !open }) {
+    // (a tile as the other lists have; failed: in the error colour)
+    val tile = if (failed != null) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.surfaceContainerHigh
+    Surface(
+        shape = androidx.compose.foundation.shape.RoundedCornerShape(24.dp),
+        color = tile,
+        modifier = Modifier.fillMaxWidth().animateContentSize().clip(androidx.compose.foundation.shape.RoundedCornerShape(24.dp)).clickable { open = !open },
+    ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text("${g.show}, ${stringResource(R.string.season_n, g.season).lowercase()}", style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(pluralStringResource(R.plurals.n_episodes, g.keys.size, g.keys.size) + ", " + line, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    // the show as the lists' names are; what goes on under it, grey
+                    Text(g.show, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        stringResource(R.string.season_n, g.season) + ", " + pluralStringResource(R.plurals.n_episodes, g.keys.size, g.keys.size) + ", " + line,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
                 if (running) {
                     IconButton({ scope.launch { runCatching { Api.pause(pc, g.keys, !paused) } } }) {
@@ -105,7 +116,7 @@ private fun GroupCard(pc: Pc, g: Group) {
                         val file = s?.files?.firstOrNull { it.first.startsWith(target) && target.isNotEmpty() }
                         val playable = s?.playable?.any { it.startsWith(target) && target.isNotEmpty() } == true
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(name, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(name, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             if (playable) Icon(Icons.Outlined.PlayCircle, stringResource(R.string.playable), tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
                             if (file != null && file.third > 0) Text("${file.second * 100 / file.third} %", style = MaterialTheme.typography.bodySmall)
                             else if (j.status is Status.Done) Text("100 %", style = MaterialTheme.typography.bodySmall)
