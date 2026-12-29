@@ -298,7 +298,8 @@ private fun PagesButton(pages: List<Pair<String, String>>) {
     var menu by remember { mutableStateOf(false) }
     val go = { url: String -> runCatching { context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))) } }
     Box {
-        IconButton({ if (pages.size == 1) go(pages[0].second) else menu = true }) {
+        // (moved right by half its touch area: the icon under the checkboxes above)
+        IconButton({ if (pages.size == 1) go(pages[0].second) else menu = true }, Modifier.offset(x = 12.dp)) {
             Icon(Icons.AutoMirrored.Filled.OpenInNew, stringResource(R.string.release_page))
         }
         DropdownMenu(menu, { menu = false }) {

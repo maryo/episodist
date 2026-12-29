@@ -211,6 +211,26 @@ impl Client {
         Ok(results.into_iter().map(|r| r.show).collect())
     }
 
+    /// Shows by a name being typed: TVmaze matches whole words, so the last one still being
+    /// typed ("Tulsa K") finds nothing; the words before it are searched too, keeping the names
+    /// that go on as typed, and those first.
+    pub fn search_typed(&self, typed: &str) -> Result<Vec<Show>> {
+        let typed = typed.trim();
+        let mut found = self.search(typed)?;
+        if let Some((before, _)) = typed.rsplit_once(char::is_whitespace)
+            && !before.trim().is_empty()
+        {
+            let want = crate::naming::norm(typed);
+            for s in self.search(before.trim()).unwrap_or_default() {
+                if crate::naming::norm(&s.name).contains(&want) && !found.iter().any(|f| f.id == s.id) {
+                    found.push(s);
+                }
+            }
+            found.sort_by_key(|s| !crate::naming::norm(&s.name).contains(&want));
+        }
+        Ok(found)
+    }
+
     pub fn show(&self, id: u64) -> Result<Show> {
         self.get(&format!("/shows/{id}"))
     }

@@ -82,7 +82,7 @@ pub fn answer(method: &str, path: &str, body: &[u8], queued: &[(u64, u32, u32)])
             if q.trim().chars().count() < 2 {
                 return Some(Ok(serde_json::json!([])));
             }
-            client().search(q.trim()).map(|found| serde_json::Value::Array(found.iter().map(show_json).collect())).map_err(|e| format!("{e:#}"))
+            client().search_typed(q.trim()).map(|found| serde_json::Value::Array(found.iter().map(show_json).collect())).map_err(|e| format!("{e:#}"))
         }
         // a show's seasons: their episodes (aired or not), those had, those missing
         ("GET", "/api/show") => (|| {
