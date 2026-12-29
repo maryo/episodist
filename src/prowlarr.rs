@@ -100,28 +100,21 @@ pub fn find(url: Option<&str>, key: Option<&str>) -> Option<Prowlarr> {
 }
 
 /// The queries for Prowlarr's search API: the name, then an ID and the numbers as Prowlarr reads
-/// them out of it ("Supacell{ImdbId:tt…}{Season:01}{Episode:03}"), one query for each ID known
-/// (IMDb first; the name alone when none is): an indexer that does not know one of the IDs asked
-/// finds nothing at all, even by another it knows (an IMDb one with a TVDB one: none).
+/// them out of it ("Supacell{ImdbId:tt…}{Season:01}{Episode:03}"): by the IMDb ID when there is
+/// one, else by TVDB's, else TVmaze's (one ID a query: an indexer that does not know one of the
+/// IDs asked finds nothing at all, even by another it knows); the name alone when none is known.
 pub fn queries(w: &Wanted) -> Vec<String> {
     let mut numbers = format!("{{Season:{:02}}}", w.season);
     if let Some(e) = w.episode {
         numbers.push_str(&format!("{{Episode:{e:02}}}"));
     }
-    let mut ids = Vec::new();
-    if let Some(i) = w.imdb.filter(|i| i.starts_with("tt")) {
-        ids.push(format!("{{ImdbId:{i}}}"));
-    }
-    if let Some(t) = w.tvdb {
-        ids.push(format!("{{TvdbId:{t}}}"));
-    }
-    if let Some(t) = w.tvmaze {
-        ids.push(format!("{{TvMazeId:{t}}}"));
-    }
-    if ids.is_empty() {
-        ids.push(String::new());
-    }
-    ids.into_iter().map(|id| format!("{}{id}{numbers}", w.show)).collect()
+    let id = match (w.imdb.filter(|i| i.starts_with("tt")), w.tvdb, w.tvmaze) {
+        (Some(i), _, _) => format!("{{ImdbId:{i}}}"),
+        (None, Some(t), _) => format!("{{TvdbId:{t}}}"),
+        (None, None, Some(t)) => format!("{{TvMazeId:{t}}}"),
+        _ => String::new(),
+    };
+    vec![format!("{}{id}{numbers}", w.show)]
 }
 
 impl Prowlarr {
@@ -297,10 +290,9 @@ mod tests {
     #[test]
     fn query_with_ids() {
         let w = Wanted { show: "Supacell", imdb: Some("tt14966898"), tvdb: Some(372151), tvmaze: Some(60521), season: 1, episode: Some(3), qualities: &[] };
-        assert_eq!(
-            queries(&w),
-            ["Supacell{ImdbId:tt14966898}{Season:01}{Episode:03}", "Supacell{TvdbId:372151}{Season:01}{Episode:03}", "Supacell{TvMazeId:60521}{Season:01}{Episode:03}"]
-        );
+        assert_eq!(queries(&w), ["Supacell{ImdbId:tt14966898}{Season:01}{Episode:03}"]);
+        let no_imdb = Wanted { imdb: None, ..w };
+        assert_eq!(queries(&no_imdb), ["Supacell{TvdbId:372151}{Season:01}{Episode:03}"]);
         let season = Wanted { show: "Supacell", imdb: None, tvdb: None, tvmaze: None, season: 2, episode: None, qualities: &[] };
         assert_eq!(queries(&season), ["Supacell{Season:02}"]);
     }
