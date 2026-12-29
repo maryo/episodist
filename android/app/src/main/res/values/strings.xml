@@ -46,7 +46,7 @@
     <string name="looking_library">Looking through the library…</string>
     <string name="nothing_missing">Every show in the library has its aired episodes.</string>
     <string name="refresh">Look again</string>
-    <string name="per_episode">~%1$s/episode</string>
+    <string name="per_episode">%1$s/episode</string>
     <string name="watching">Watching the downloads</string>
     <string name="channel_downloads">Downloads</string>
     <string name="channel_watching">Watching</string>
@@ -81,4 +81,6 @@
     <string name="picture_excellent">picture: excellent</string>
     <string name="picture_needlessly_big">needlessly big file</string>
     <string name="filter_hint">Search the missing</string>
+    <string name="release_for">Release for season %1$d</string>
+    <string name="no_group">No group</string>
 </resources>

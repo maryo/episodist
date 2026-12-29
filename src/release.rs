@@ -247,7 +247,8 @@ pub fn read_titled(name: &str, titles: &[String]) -> Info {
     } else {
         None
     };
-    static GROUP: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"-([A-Za-z0-9]+)\s*(?:\[[^\]]*\]|\([^)]*\))?\s*(?:\.(?:mkv|mp4|avi))?\s*$").unwrap());
+    // (a group of two words, the second short and in capitals: "MeM GP")
+    static GROUP: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"-([A-Za-z0-9]+(?: [A-Z]{1,3})?)\s*(?:\[[^\]]*\]|\([^)]*\))?\s*(?:\.(?:mkv|mp4|avi))?\s*$").unwrap());
     // (a name cut off inside a bracket at its end: "x264-DEPTH [Season 4 Four Complete")
     static CUT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\s*[\[(][^\])]*$").unwrap());
     let whole = CUT.replace(name.trim(), "");
@@ -256,6 +257,18 @@ pub fn read_titled(name: &str, titles: &[String]) -> Info {
         regex::Regex::new(r"(?i)(-(RP|1|NZBGeek|Obfuscated|Scrambled|sample|Pre|postbot|xpost|Rakuv[a-z0-9]*|WhiteRev|BUYMORE|AsRequested|AlternativeToRequested|GEROV|Z0iDS3N|Chamele0n|4P|4Planet|AlteZachen|RePACKPOST))+(\s*(\[[^\]]*\]|\([^)]*\)))?(\.(mkv|mp4|avi))?\s*$").unwrap()
     });
     let whole = JUNK.replace(whole.trim(), "");
+    // (a name whose dots became spaces: "H.264-MeM GP mkv", "h264-DiRT EZTV": the extension and
+    // the site's tag after the group left out)
+    let mut whole = whole.trim().to_string();
+    loop {
+        let Some((rest, last)) = whole.rsplit_once(' ') else { break };
+        let l = last.to_lowercase();
+        if ["mkv", "mp4", "avi"].contains(&l.as_str()) || SITES.contains(&l.as_str()) {
+            whole = rest.trim_end().to_string();
+        } else {
+            break;
+        }
+    }
     // (what follows a dash yet is no group: "WEB-DL", "DTS-HD", "DTS-X", "AAC-EN", "10-bit")
     const NOT_AFTER_DASH: &[&str] = &["dl", "hd", "ma", "x", "es", "en", "cat", "ger", "fra", "fre", "ita", "bit", "rip", "dts", "aac", "ac3", "mkv"];
     let group = GROUP
@@ -819,6 +832,13 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn group_when_dots_became_spaces() {
+        assert_eq!(read("Tulsa King S04E10 Colloquio di fine rapporto ITA ENG 1080p AMZN WEB-DL DDP5 1 H 264-MeM GP mkv").group.as_deref(), Some("MeM GP"));
+        assert_eq!(read("Tulsa King S04E10 720p WEB h264-DiRT EZTV").group.as_deref(), Some("DiRT"));
+        assert_eq!(read("Show.S01E01.1080p.WEB.H264-NTb").group.as_deref(), Some("NTb"));
     }
 
     #[test]

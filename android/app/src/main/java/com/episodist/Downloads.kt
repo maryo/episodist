@@ -67,7 +67,7 @@ private fun GroupCard(pc: Pc, g: Group) {
         failed != null -> stringResource(R.string.failed, failed.why)
         paused -> stringResource(R.string.paused)
         going.isNotEmpty() && going.all { it.metadata } -> stringResource(R.string.reading)
-        going.isNotEmpty() -> "${size(done)} / ${size(total)} · ${rate(rateNow)}"
+        going.isNotEmpty() -> "${size(done)} / ${size(total)}, ${rate(rateNow)}"
         statuses.all { it is Status.Done } -> stringResource(R.string.done)
         statuses.all { it is Status.Cancelled } -> stringResource(R.string.cancelled)
         else -> statuses.filterIsInstance<Status.Retrying>().firstOrNull()?.let { stringResource(R.string.retrying, it.inSecs.toInt(), it.why) } ?: stringResource(R.string.waiting)
@@ -77,8 +77,8 @@ private fun GroupCard(pc: Pc, g: Group) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text("${g.show} · ${stringResource(R.string.season_n, g.season)}", style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(pluralStringResource(R.plurals.n_episodes, g.keys.size, g.keys.size) + " · " + line, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("${g.show}, ${stringResource(R.string.season_n, g.season).lowercase()}", style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(pluralStringResource(R.plurals.n_episodes, g.keys.size, g.keys.size) + ", " + line, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 if (running) {
                     IconButton({ scope.launch { runCatching { Api.pause(pc, g.keys, !paused) } } }) {

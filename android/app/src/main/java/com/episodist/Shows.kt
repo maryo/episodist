@@ -27,6 +27,7 @@ import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -165,7 +166,7 @@ fun ShowScreen(pc: Pc, show: Show, checkedAtFirst: Set<Int>, snackbar: SnackbarH
                             aired == 0 -> stringResource(R.string.not_aired)
                             missing == 0 -> stringResource(R.string.all_had)
                             missing == aired -> pluralStringResource(R.plurals.whole_missing, missing, missing)
-                            else -> pluralStringResource(R.plurals.missing_n, missing, missing) + " · " + stringResource(R.string.had_of, aired - missing, aired)
+                            else -> pluralStringResource(R.plurals.missing_n, missing, missing) + ", " + stringResource(R.string.had_of, aired - missing, aired)
                         }
                         val on = checked[s.number] == true
                         // (greyed when there is nothing to download, as a setting that changes nothing)
@@ -257,7 +258,7 @@ private fun Release(season: Int, o: Options?, picked: Option?, pick: (Option) ->
             supportingContent = {
                 picked?.let { p ->
                     Column {
-                        Text(optionTitle(p), color = MaterialTheme.colorScheme.onSurface)
+                        OptionTitle(p)
                         Text(optionDetail(p, o.missing.size))
                     }
                 }
@@ -269,7 +270,7 @@ private fun Release(season: Int, o: Options?, picked: Option?, pick: (Option) ->
     if (open && o != null) {
         AlertDialog(
             onDismissRequest = { open = false },
-            title = { Text(stringResource(R.string.release) + " · " + stringResource(R.string.season_n, season)) },
+            title = { Text(stringResource(R.string.release_for, season)) },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     for (x in o.options) {
@@ -280,8 +281,10 @@ private fun Release(season: Int, o: Options?, picked: Option?, pick: (Option) ->
                         ) {
                             RadioButton(selected, null)
                             Column(Modifier.padding(start = 16.dp)) {
-                                Text(optionTitle(x), style = MaterialTheme.typography.bodyLarge)
+                                OptionTitle(x)
                                 Text(optionDetail(x, o.missing.size), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                // (no group in its name: the name itself, to tell it apart)
+                                if (x.group.startsWith("=")) Text(x.group.removePrefix("="), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
@@ -293,13 +296,26 @@ private fun Release(season: Int, o: Options?, picked: Option?, pick: (Option) ->
     }
 }
 
-/** "DEPTH · 1080p BluRay H.264" */
-private fun optionTitle(o: Option): String {
-    val group = o.group.removePrefix("=")
-    return if (o.desc.isEmpty()) group else "$group · ${o.desc}"
+/** "DEPTH  1080p BluRay H.264": the group, what it is beside it smaller and grey. */
+@Composable
+private fun OptionTitle(o: Option) {
+    val group = if (o.group.startsWith("=")) stringResource(R.string.no_group) else o.group
+    val grey = MaterialTheme.colorScheme.onSurfaceVariant
+    val small = MaterialTheme.typography.bodyMedium.fontSize
+    Text(
+        androidx.compose.ui.text.buildAnnotatedString {
+            append(group)
+            if (o.desc.isNotEmpty()) {
+                append("  ")
+                withStyle(androidx.compose.ui.text.SpanStyle(color = grey, fontSize = small)) { append(o.desc) }
+            }
+        },
+        style = MaterialTheme.typography.bodyLarge,
+        color = MaterialTheme.colorScheme.onSurface,
+    )
 }
 
-/** "has all the missing ones · 17 seeders · ~3.5 GB an episode" */
+/** "17 seeders, 3.5 GB/episode, picture: good" */
 @Composable
 private fun optionDetail(o: Option, of: Int): String {
     // (what it has said only when it lacks some)
@@ -318,7 +334,7 @@ private fun optionDetail(o: Option, of: Int): String {
         "needlessly_big" -> R.string.picture_needlessly_big
         else -> null
     }?.let { parts += stringResource(it) }
-    return parts.joinToString(" · ")
+    return parts.joinToString(", ")
 }
 
 @Composable
@@ -358,16 +374,15 @@ fun MissingScreen(pc: Pc, open: (Show, Set<Int>) -> Unit) {
     }
     val res = androidx.compose.ui.platform.LocalResources.current
     var filter by rememberSaveable { mutableStateOf("") }
+    val list = shows
+    Column(Modifier.fillMaxSize()) {
+    // (a big library: its shows filtered by name; the field stays as the list scrolls)
+    if (!list.isNullOrEmpty() && list.size > 5) SearchField(filter, { filter = it }, stringResource(R.string.filter_hint))
     PullToRefreshBox(isRefreshing = looking, onRefresh = { looking = true; refresh++ }, modifier = Modifier.fillMaxSize()) {
-        val list = shows
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp)) {
             error?.let { item { Note(it, error = true) } }
             if (looking && list.isNullOrEmpty()) item { Note(stringResource(R.string.looking_library)) }
             if (list != null && list.isEmpty() && !looking) item { Note(stringResource(R.string.nothing_missing)) }
-            // (a big library: its shows filtered by name)
-            if (!list.isNullOrEmpty() && list.size > 5) item {
-                SearchField(filter, { filter = it }, stringResource(R.string.filter_hint))
-            }
             val shown = list?.filter { filter.isBlank() || fold(it.show.name).contains(fold(filter.trim())) }
             if (!shown.isNullOrEmpty()) item {
                 Group(null) {
@@ -375,9 +390,9 @@ fun MissingScreen(pc: Pc, open: (Show, Set<Int>) -> Unit) {
                         ListItem(
                             headlineContent = { Text(m.show.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                             supportingContent = {
-                                // "Season 7 · episode 6 missing", "Season 2 · all missing (13 episodes)"
+                                // "Season 7: episode 6 missing", "Season 2: all missing (13 episodes)"
                                 Text(m.seasons.joinToString("\n") { (s, eps, whole) ->
-                                    res.getString(R.string.season_n, s) + " · " + when {
+                                    res.getString(R.string.season_n, s) + ": " + when {
                                         whole -> res.getQuantityString(R.plurals.whole_missing, eps.size, eps.size)
                                         eps.size == 1 -> res.getString(R.string.missing_episode, eps[0].toString())
                                         else -> res.getString(R.string.missing_episodes, episodes(eps))
@@ -391,5 +406,6 @@ fun MissingScreen(pc: Pc, open: (Show, Set<Int>) -> Unit) {
                 }
             }
         }
+    }
     }
 }
