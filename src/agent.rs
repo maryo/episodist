@@ -182,6 +182,8 @@ pub(crate) fn run() -> anyhow::Result<()> {
     }
     // asked by the phones paired (from the local network, when that is on)
     remote_listen(&shared);
+    // the downloads' port asked of the router at once (whether peers reach us known early)
+    std::thread::spawn(episodist::download::start_listening);
     // downloading, one job after another
     {
         let shared = shared.clone();
@@ -808,6 +810,15 @@ fn serve_request(stream: std::net::TcpStream, shared: &Arc<Mutex<Shared>>, metho
     // listened to: the states as they change, for as long as the window stays
     if method == "GET" && path == "/events" {
         return events(stream, shared);
+    }
+    // whether peers can reach the downloads (the router's port), and where to forward it
+    if method == "GET" && path == "/network" {
+        let (reachable, port) = episodist::download::reachable();
+        let address = episodist::remote::local_addresses().first().map(|a| a.to_string()).unwrap_or_default();
+        let text = serde_json::json!({ "reachable": reachable, "port": port, "address": address }).to_string();
+        let mut out = stream;
+        write!(out, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len())?;
+        return out.flush();
     }
     // what the phones ask (the windows may too): shows, seasons, releases, downloading them
     if path.starts_with("/api/") {

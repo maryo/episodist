@@ -1821,6 +1821,8 @@ enum Msg {
     AgentState(Slot<Option<Vec<episodist::queue::JobState>>>),
     /// Sending to the downloading process failed (why)
     AgentFailed(String),
+    Network(Option<bool>, u16, String),
+    NetworkClosed,
     /// A .torrent dropped, a magnet link dropped or pasted: downloaded into the library
     TorrentGiven(Given),
     /// A given torrent's files (by its id), or why they cannot be read
@@ -1974,6 +1976,12 @@ struct RenameWindow {
     menu: Option<bool>,
     /// Adding or taking out the context menu entry
     menu_busy: bool,
+    /// Whether peers can reach the downloads (see queue::network): asked when the window hears
+    /// from the downloader, a while apart
+    network: Option<(Option<bool>, u16, String)>,
+    network_asked: Option<std::time::Instant>,
+    /// The warning that peers cannot reach the downloads closed (till the window opens again)
+    network_closed: bool,
     /// The settings dialog is open
     settings: bool,
     /// Bytes in the cache folder (counted when Settings open)
@@ -5521,6 +5529,9 @@ impl Component for RenameWindow {
             custom_before: String::new(),
             menu: None,
             menu_busy: false,
+            network: None,
+            network_asked: None,
+            network_closed: false,
             settings: false,
             cache_size: 0,
             settings_tab: 0,
@@ -6328,6 +6339,12 @@ impl Component for RenameWindow {
                     }
                 });
             }
+            Msg::Network(r, port, address) => {
+                self.network = Some((r, port, address));
+            }
+            Msg::NetworkClosed => {
+                self.network_closed = true;
+            }
             Msg::AgentFailed(why) => self.error = Some(note_text(&why)),
             Msg::TorrentGiven(given) => {
                 let (id, release) = match given_release(&given) {
@@ -6404,6 +6421,23 @@ impl Component for RenameWindow {
             }
             Msg::AgentState(slot) => {
                 let Some(state) = take(&slot) else { return };
+                // whether peers reach the downloads: asked a while apart (not known yet: asked
+                // again a little later)
+                if self.torrents_on() && self.network_asked.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+                    self.network_asked = Some(std::time::Instant::now());
+                    let report = context.completion();
+                    std::thread::spawn(move || {
+                        for _ in 0..6 {
+                            if let Ok((r, port, address)) = episodist::queue::network() {
+                                if r.is_some() {
+                                    let _ = report.complete(Msg::Network(r, port, address));
+                                    return;
+                                }
+                            }
+                            std::thread::sleep(Duration::from_secs(20));
+                        }
+                    });
+                }
                 let jobs = state.unwrap_or_default();
                 // the episodes' downloads as the process tells them (the latest job of each)
                 let before = std::mem::take(&mut self.downloads);
@@ -8976,7 +9010,28 @@ impl Component for RenameWindow {
             .message(self.notice.clone().unwrap_or_default())
             .is_open(self.notice.is_some() && self.error.is_none())
             .is_closable(false);
-        let error = StackPanel::new().grid_row(3).children((error, info, notice));
+        // peers cannot reach the downloads (the router did not open the port): what it means and
+        // what to do
+        let (unreachable, port, address) = match &self.network {
+            Some((Some(false), port, address)) => (true, *port, address.clone()),
+            _ => (false, 6881, String::new()),
+        };
+        let network = InfoBar::new()
+            .severity(InfoBarSeverity::Warning)
+            .title(tr("Stahování může být pomalé", "Downloads may be slow"))
+            .message(if czech() {
+                format!(
+                    "Router neotevřel port {port} pro torrenty, takže se Episodist spojí jen s částí lidí, kteří díl sdílejí: stahuje se pomaleji a díly jdou přehrát později. Pokud jste port nepřesměrovali ručně, zapněte na routeru UPnP (Episodist si port otevře sám), nebo na něm přesměrujte port {port}, TCP i UDP, na tento počítač ({address})."
+                )
+            } else {
+                format!(
+                    "The router did not open port {port} for torrents, so Episodist reaches only part of those sharing an episode: downloads are slower and episodes can be played later. Unless you forwarded the port by hand, turn UPnP on in the router (Episodist then opens the port itself), or forward port {port}, TCP and UDP, to this computer ({address})."
+                )
+            })
+            .is_open(unreachable && !self.network_closed && self.torrents_on())
+            .is_closable(true)
+            .on_closed(context.callback(|()| Msg::NetworkClosed));
+        let error = StackPanel::new().grid_row(3).children((error, info, notice, network));
         // The first time (no menu entry yet): offer to add it. "No" is remembered; Settings can
         // add it later.
         let offer: View = if self.menu == Some(false) && !self.config.menu_offer_dismissed {

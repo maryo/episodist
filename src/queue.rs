@@ -150,6 +150,14 @@ pub fn pairing_code() -> Result<String> {
     v["code"].as_str().map(str::to_string).context("no code")
 }
 
+/// Whether peers can reach the downloads: (Some(true) yes, Some(false) the router did not open
+/// the port and nobody came in yet, None not known yet; the port; this computer's address).
+pub fn network() -> Result<(Option<bool>, u16, String)> {
+    let url = format!("{}/network", base().context("the downloading process does not run")?);
+    let v: serde_json::Value = agent().get(&url).call().context("the downloading process does not answer")?.into_json()?;
+    Ok((v["reachable"].as_bool(), v["port"].as_u64().unwrap_or(6881) as u16, v["address"].as_str().unwrap_or_default().to_string()))
+}
+
 /// The settings for the phones changed: the downloading process listens as they say now.
 pub fn remote_changed() -> Result<()> {
     post("/local/remote", serde_json::json!({}))

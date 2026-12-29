@@ -351,7 +351,7 @@ fn session() -> Result<&'static SessionManager> {
             pack.set_int(settings::ints::ACTIVE_DOWNLOADS, 5)?;
             pack.set_bool(settings::bools::DONT_COUNT_SLOW_TORRENTS, true)?;
             // (what the router says of the port, the port listened on: in the log)
-            pack.set_int(settings::ints::ALERT_MASK, (rlibtorrent::AlertCategory::ERROR | rlibtorrent::AlertCategory::PORT_MAPPING | rlibtorrent::AlertCategory::STATUS).bits() as i64)?;
+            pack.set_int(settings::ints::ALERT_MASK, (rlibtorrent::AlertCategory::ERROR | rlibtorrent::AlertCategory::PORT_MAPPING | rlibtorrent::AlertCategory::STATUS | rlibtorrent::AlertCategory::PEER).bits() as i64)?;
             let m = SessionManager::start(&pack)?;
             m.add_listener(std::sync::Arc::new(PortLog));
             Ok(m)
@@ -366,14 +366,73 @@ fn session() -> Result<&'static SessionManager> {
 /// few of a swarm).
 struct PortLog;
 
+/// Whether peers can reach the downloads (see `reachable`).
+struct Net {
+    started: Option<Instant>,
+    port: u16,
+    /// The router opened the port (UPnP, NAT-PMP): Some(true); said it would not: Some(false)
+    mapped: Option<bool>,
+    /// A peer connected to us: the port is open (by hand, or the router's own way)
+    incoming: bool,
+}
+
+static NET: std::sync::Mutex<Net> = std::sync::Mutex::new(Net { started: None, port: 0, mapped: None, incoming: false });
+
 impl rlibtorrent::AlertListener for PortLog {
     fn alert(&self, a: &rlibtorrent::Alert) {
         use rlibtorrent::AlertKind;
+        // (libtorrent's alert type ids: 50 portmap_error, 51 portmap, 66 incoming_connection)
+        match a.type_id {
+            51 => NET.lock().unwrap().mapped = Some(true),
+            50 => {
+                let mut n = NET.lock().unwrap();
+                if n.mapped != Some(true) {
+                    n.mapped = Some(false);
+                }
+            }
+            66 => {
+                let mut n = NET.lock().unwrap();
+                if !n.incoming {
+                    n.incoming = true;
+                    crate::log(&format!("torrents: {}", a.message));
+                }
+                return;
+            }
+            _ => {}
+        }
+        if let AlertKind::ListenSucceeded { port, .. } = &a.kind {
+            NET.lock().unwrap().port = *port;
+        }
         let port = a.category.contains(rlibtorrent::AlertCategory::PORT_MAPPING);
         if port || matches!(a.kind, AlertKind::ListenSucceeded { .. } | AlertKind::ListenFailed { .. } | AlertKind::ExternalIp { .. }) {
             crate::log(&format!("torrents: {}", a.message));
         }
     }
+}
+
+/// Starts the downloads' session (listening, asking the router to open its port) before any
+/// download: whether peers can reach it is known early.
+pub fn start_listening() {
+    if session().is_ok() {
+        let mut n = NET.lock().unwrap();
+        n.started.get_or_insert_with(Instant::now);
+    }
+}
+
+/// Whether peers can reach the downloads, and the port they listen on: Some(true) the router
+/// opened the port, or a peer connected; Some(false) a minute on, neither (the router did not
+/// open it: unless it is forwarded by hand, only part of a swarm can be reached); None: not
+/// known yet.
+pub fn reachable() -> (Option<bool>, u16) {
+    let n = NET.lock().unwrap();
+    let state = if n.mapped == Some(true) || n.incoming {
+        Some(true)
+    } else if n.started.is_some_and(|t| t.elapsed() >= Duration::from_secs(60)) {
+        Some(false)
+    } else {
+        None
+    };
+    (state, if n.port == 0 { 6881 } else { n.port })
 }
 
 /// The one session the window reads torrents' files through (several at once: one port, one
