@@ -604,7 +604,12 @@ pub fn quick_tracks(video: &Path) -> Vec<Track> {
 /// header says no length.
 pub fn video_minutes(video: &Path) -> Option<f64> {
     use matroska_demuxer::MatroskaFile;
-    let ext = video.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    // (one still downloading: "….mkv.part")
+    let named = match video.extension().is_some_and(|e| e.eq_ignore_ascii_case("part")) {
+        true => video.with_extension(""),
+        false => video.to_path_buf(),
+    };
+    let ext = named.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     if !matches!(ext.as_str(), "mkv" | "mka" | "webm") {
         return None;
     }
