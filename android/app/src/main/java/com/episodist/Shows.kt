@@ -14,6 +14,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.outlined.StarOutline
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.material.icons.outlined.Tv
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -258,8 +262,7 @@ private fun Release(season: Int, o: Options?, picked: Option?, pick: (Option) ->
             supportingContent = {
                 picked?.let { p ->
                     Column {
-                        OptionTitle(p)
-                        Text(optionDetail(p, o.missing.size))
+                        OptionLines(p, o.missing.size)
                     }
                 }
             },
@@ -281,8 +284,7 @@ private fun Release(season: Int, o: Options?, picked: Option?, pick: (Option) ->
                         ) {
                             RadioButton(selected, null)
                             Column(Modifier.padding(start = 16.dp)) {
-                                OptionTitle(x)
-                                Text(optionDetail(x, o.missing.size), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                OptionLines(x, o.missing.size)
                             }
                         }
                     }
@@ -294,56 +296,68 @@ private fun Release(season: Int, o: Options?, picked: Option?, pick: (Option) ->
     }
 }
 
-/** "DEPTH  1080p BluRay H.264": the group, what it is beside it smaller and grey. */
+/** A release, a line each: its group (none: left out), what it is ("1080p WEB-DL H.264";
+ * without a group, what else its name says beside), its seeders and size, its picture in stars. */
 @Composable
-private fun OptionTitle(o: Option) {
-    // (no group: what it is first, then what else its name says, to tell it apart)
-    val noGroup = o.group.startsWith("=")
-    val main = when {
-        !noGroup -> o.group
-        o.desc.isNotEmpty() -> o.desc
-        else -> o.rest ?: o.group.removePrefix("=")
-    }
-    val beside = when {
-        !noGroup -> o.desc
-        o.desc.isNotEmpty() -> o.rest ?: ""
-        else -> ""
-    }
+private fun OptionLines(o: Option, of: Int) {
     val grey = MaterialTheme.colorScheme.onSurfaceVariant
-    val small = MaterialTheme.typography.bodyMedium.fontSize
-    Text(
-        androidx.compose.ui.text.buildAnnotatedString {
-            append(main)
-            if (beside.isNotEmpty()) {
-                append("  ")
-                withStyle(androidx.compose.ui.text.SpanStyle(color = grey, fontSize = small)) { append(beside) }
-            }
-        },
-        style = MaterialTheme.typography.bodyLarge,
-        color = MaterialTheme.colorScheme.onSurface,
-    )
+    val small = MaterialTheme.typography.bodyMedium
+    val noGroup = o.group.startsWith("=")
+    Column {
+        if (!noGroup) Text(o.group, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
+        val what = listOfNotNull(o.desc.ifEmpty { null }, if (noGroup) o.rest else null).joinToString(" – ")
+            .ifEmpty { if (noGroup) o.group.removePrefix("=") else "" }
+        if (what.isNotEmpty()) Text(what, style = small, color = grey)
+        Text(optionFacts(o, of), style = small, color = grey)
+        PictureStars(o.picture)
+    }
 }
 
-/** "17 seeders, 3.5 GB/episode, picture: good" */
+/** "same as your episodes, 3 of the 4 missing, 49 seeders, ~2.8 GB an episode" */
 @Composable
-private fun optionDetail(o: Option, of: Int): String {
-    // (what it has said only when it lacks some)
+private fun optionFacts(o: Option, of: Int): String {
     val parts = mutableListOf<String>()
-    if (o.count < of) parts += stringResource(R.string.has_missing_of, o.count, of)
     // (the group the season's episodes came from)
-    if (o.same) parts.add(0, stringResource(R.string.same_as_yours))
+    if (o.same) parts += stringResource(R.string.same_as_yours)
+    // (what it has said only when it lacks some)
+    if (o.count < of) parts += stringResource(R.string.has_missing_of, o.count, of)
     o.seeders?.let { n -> parts += pluralStringResource(if (o.several) R.plurals.min_seeders_n else R.plurals.seeders_n, n.toInt(), n.toInt()) }
     o.perEpisode?.let { parts += stringResource(R.string.per_episode, size(it)) }
-    // how good its picture likely is (by its bit rate, the codec counted in)
-    when (o.picture) {
-        "poor" -> R.string.picture_poor
-        "good" -> R.string.picture_good
-        "very_good" -> R.string.picture_very_good
-        "excellent" -> R.string.picture_excellent
-        "needlessly_big" -> R.string.picture_needlessly_big
-        else -> null
-    }?.let { parts += stringResource(it) }
     return parts.joinToString(", ")
+}
+
+/** How good its picture likely is (by its bit rate, the codec counted in): "Picture ★★★☆";
+ * over twice the ideal also "needlessly big file". Not known: nothing. */
+@Composable
+private fun PictureStars(picture: String?) {
+    val (stars, said) = when (picture) {
+        "poor" -> 1 to R.string.picture_poor
+        "good" -> 2 to R.string.picture_good
+        "very_good" -> 3 to R.string.picture_very_good
+        "excellent" -> 4 to R.string.picture_excellent
+        "needlessly_big" -> 4 to R.string.picture_needlessly_big
+        else -> return
+    }
+    val description = stringResource(said)
+    Row(
+        Modifier.padding(top = 2.dp).semantics(mergeDescendants = true) { contentDescription = description },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(stringResource(R.string.picture), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.width(6.dp))
+        repeat(4) { i ->
+            Icon(
+                if (i < stars) Icons.Filled.Star else Icons.Outlined.StarOutline,
+                null,
+                Modifier.size(16.dp),
+                tint = if (i < stars) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+            )
+        }
+        if (picture == "needlessly_big") {
+            Spacer(Modifier.width(6.dp))
+            Text(stringResource(R.string.needlessly_big), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
 }
 
 @Composable
