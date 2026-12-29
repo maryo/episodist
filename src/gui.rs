@@ -2032,6 +2032,9 @@ struct RenameWindow {
     /// What each episode being downloaded is: the release taken, where it goes (without the
     /// extension)
     download_info: HashMap<(u64, u32, u32), (String, PathBuf)>,
+    /// The file in its torrent each episode sent to download is (shown on its row, rather than
+    /// the release's name)
+    download_names: HashMap<(u64, u32, u32), String>,
     /// Episodes being downloaded seen in this window (their end reads the folders again)
     downloading_here: HashSet<(u64, u32, u32)>,
     fetch_stop: Arc<std::sync::atomic::AtomicBool>,
@@ -5088,6 +5091,17 @@ impl RenameWindow {
         if jobs.is_empty() {
             return;
         }
+        // each episode's file in its torrent, for its row
+        for plan in &self.plans {
+            let Some(show) = &plan.show else { continue };
+            for i in plan.items.iter().filter(|i| i.checked && is_video(&i.src) && episodist::plan::is_virtual(&i.src)) {
+                if let Some(e) = &i.episode
+                    && let Some(&episode) = e.episodes.first()
+                {
+                    self.download_names.insert((show.id, e.season, episode), file_name(&i.src));
+                }
+            }
+        }
         let mut sent = Vec::new();
         for (root, job, show) in jobs {
             self.job_shows.insert(show.id, show.name.clone());
@@ -5600,6 +5614,7 @@ impl Component for RenameWindow {
             job_shows: HashMap::new(),
             download_paused: HashSet::new(),
             download_info: HashMap::new(),
+            download_names: HashMap::new(),
             download_dirs: HashMap::new(),
             downloading_here: HashSet::new(),
             fetch_stop: Arc::default(),
@@ -6440,6 +6455,22 @@ impl Component for RenameWindow {
                             }
                         }
                         let names: Vec<String> = files.into_iter().map(|(p, _)| p).collect();
+                        // a magnet link without a name: the release called as the torrent is (its
+                        // folder, or its one file), not by its hash
+                        if let Some(t) = self.torrents.get_mut(&root)
+                            && t.release.title.len() == 40
+                            && t.release.title.chars().all(|c| c.is_ascii_hexdigit())
+                        {
+                            let top: Vec<&str> = names.iter().map(|n| n.split(['/', '\\']).next().unwrap_or("")).collect();
+                            let name = if names.len() > 1 && top.iter().all(|x| *x == top[0]) && names.iter().any(|n| n.contains(['/', '\\'])) {
+                                top[0].to_string()
+                            } else {
+                                names.first().map(|n| n.rsplit(['/', '\\']).next().unwrap_or(n).to_string()).unwrap_or_default()
+                            };
+                            if !name.is_empty() {
+                                t.release.title = name;
+                            }
+                        }
                         episodist::plan::set_virtual(&root, &names);
                         if !self.paths.contains(&root) {
                             self.paths.push(root);
@@ -8216,6 +8247,8 @@ impl Component for RenameWindow {
                     others.sort_by_key(|(k, _)| *k);
                     for (k, state) in others {
                         let Some((release, goes)) = self.download_info.get(&k).cloned() else { continue };
+                        // (its file in the torrent, when known: the release's name may be its hash)
+                        let release = self.download_names.get(&k).cloned().unwrap_or(release);
                         row += 1;
                         cells.push(line(row));
                         let left = TextBlock::new().text(release).text_trimming(TextTrimming::CharacterEllipsis).vertical_alignment(VerticalAlignment::Center);
