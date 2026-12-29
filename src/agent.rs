@@ -29,11 +29,14 @@ pub(crate) struct Shared {
     pub(crate) finished: Vec<String>,
     /// Failed since the tray last looked: what and why
     pub(crate) failed: Vec<String>,
+    /// Downloads asked for whose torrents are still read (their files to plan): shown at once,
+    /// as their torrent's content being found out, till they are queued
+    preparing: Vec<JobState>,
 }
 
 impl Shared {
     pub(crate) fn states(&self) -> Vec<JobState> {
-        self.entries.iter().map(|e| e.state.clone()).collect()
+        self.entries.iter().map(|e| e.state.clone()).chain(self.preparing.iter().cloned()).collect()
     }
 
     fn add(&mut self, job: Job) {
@@ -815,11 +818,28 @@ fn serve_request(stream: std::net::TcpStream, shared: &Arc<Mutex<Shared>>, metho
             // the queue)
             Some(Ok(v)) if path.starts_with("/api/download") => {
                 let jobs: Vec<Job> = serde_json::from_value(v["jobs"].clone()).unwrap_or_default();
+                // (shown at once: their torrents' content being found out)
+                {
+                    let mut s = shared.lock().unwrap();
+                    for j in &jobs {
+                        s.preparing.push(JobState {
+                            keys: j.keys.clone(),
+                            show: j.show.clone(),
+                            release: j.release.title.clone(),
+                            status: Status::Going(episodist::download::Progress { metadata: true, ..Default::default() }),
+                            paused: false,
+                            targets: j.targets.iter().map(|t| t.stem.clone()).collect(),
+                        });
+                    }
+                }
+                changed();
                 for j in jobs {
                     let shared = shared.clone();
                     std::thread::spawn(move || {
+                        let keys = j.keys.clone();
                         let j = crate::phone::plan_from_files(j);
                         let mut s = shared.lock().unwrap();
+                        s.preparing.retain(|p| p.keys != keys);
                         s.add(j);
                         s.save();
                         drop(s);
