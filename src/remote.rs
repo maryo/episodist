@@ -210,7 +210,7 @@ fn default_gateway() -> Option<std::net::Ipv4Addr> {
     let mut row = MIB_IPFORWARDROW::default();
     // (the route to an address out on the internet)
     let to = u32::from_ne_bytes([1, 1, 1, 1]);
-    let r = unsafe { GetBestRoute(to, 0, &mut row) };
+    let r = unsafe { GetBestRoute(to, None, &mut row) };
     if r != 0 {
         return None;
     }

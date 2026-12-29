@@ -4461,7 +4461,6 @@ impl RenameWindow {
                                     // (only when its page answers)
                                     match self.router_page.clone() {
                                         Some(url) => HyperlinkButton::new()
-                                            .padding(Thickness::new(0.0, 2.0, 0.0, 2.0))
                                             .content(format!("{} ({})", tr("Otevřít nastavení routeru", "Open the router's settings"), url.trim_start_matches("http://").trim_start_matches("https://").trim_end_matches('/')))
                                             .on_click(context.callback(move |()| Msg::OpenUrl(url.clone())))
                                             .into(),
