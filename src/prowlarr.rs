@@ -226,25 +226,48 @@ impl Prowlarr {
                 for name in [&short, &long] {
                     let text = self.search(name, "search")?;
                     // as many as a source gives at most: what is left out is asked for more
-                    // closely, by quality ("Show S04 1080p")
+                    // closely, by quality ("Show S04 1080p"), and by the name as releases write
+                    // it ("12.12.12 S01": a name of common words or numbers finds all else first)
                     let full = text.len() >= 50;
                     add(text, &mut found);
                     if full {
                         for q in w.qualities.iter().filter(|q| q.as_str() != "?") {
                             add(self.search(&format!("{name} {q}"), "search")?, &mut found);
                         }
+                        if let Some(dotted) = dotted(name, w.show) {
+                            add(self.search(&dotted, "search")?, &mut found);
+                        }
                     }
                 }
             }
             Some(episode) => {
-                add(self.search(&format!("{} S{:02}E{episode:02}", w.show, w.season), "search")?, &mut found);
-                let season = self.search(&format!("{} S{:02}", w.show, w.season), "search")?;
+                let name = format!("{} S{:02}E{episode:02}", w.show, w.season);
+                let text = self.search(&name, "search")?;
+                let full = text.len() >= 50;
+                add(text, &mut found);
+                let short = format!("{} S{:02}", w.show, w.season);
+                let season = self.search(&short, "search")?;
+                let season_full = season.len() >= 50;
                 add(of_episode(season, w.show, w.season, episode), &mut found);
+                // (too many found: the name as releases write it too, see above)
+                if full && let Some(d) = dotted(&name, w.show) {
+                    add(self.search(&d, "search")?, &mut found);
+                }
+                if season_full && let Some(d) = dotted(&short, w.show) {
+                    add(of_episode(self.search(&d, "search")?, w.show, w.season, episode), &mut found);
+                }
             }
         }
         found.sort_by_key(|x| std::cmp::Reverse(x.seeders.unwrap_or(-1)));
         Ok(found)
     }
+}
+
+/// `query` with the show's name written as releases write it, dots between its words
+/// ("12 12 12 S01" → "12.12.12 S01"); None for a name of one word.
+fn dotted(query: &str, show: &str) -> Option<String> {
+    let words: Vec<&str> = show.split_whitespace().collect();
+    (words.len() > 1).then(|| query.replacen(show, &words.join("."), 1))
 }
 
 /// The releases of `list` that are the episode, as Episodist reads their names.
@@ -285,6 +308,12 @@ mod tests {
         ];
         let got: Vec<String> = of_episode(list, "The Beverly Hillbillies", 1, 2).into_iter().map(|r| r.title).collect();
         assert_eq!(got, vec!["The Beverly Hillbillies - Getting Settled S01 E02", "The Beverly Hillbillies 1x02 Getting Settled"]);
+    }
+
+    #[test]
+    fn dotted_names() {
+        assert_eq!(dotted("12 12 12 S01", "12 12 12").as_deref(), Some("12.12.12 S01"));
+        assert_eq!(dotted("Supacell S01", "Supacell"), None);
     }
 
     #[test]
