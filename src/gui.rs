@@ -720,6 +720,33 @@ fn size_text(bytes: i64) -> String {
 }
 
 /// "17 seedů", "min. 4 seedy" (the fewest of several releases).
+/// A release's seeders, size an episode and picture: "60 seedů, 1,7 GB na díl, obraz: dobrý".
+fn release_facts(c: &episodist::release::Candidate, runtime: Option<u32>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(n) = c.release.seeders {
+        parts.push(seeders_text(n, false));
+    }
+    if c.per_episode > 0 {
+        parts.push(format!("{} {}", size_text(c.per_episode), tr("na díl", "an episode")));
+    }
+    if let Some(m) = c.video_mbps(runtime) {
+        parts.push(picture_text(episodist::release::Picture::of(m / c.ideal_mbps())).to_string());
+    }
+    parts.join(", ")
+}
+
+/// How good a picture likely is, as said beside a release.
+fn picture_text(p: episodist::release::Picture) -> &'static str {
+    use episodist::release::Picture;
+    match p {
+        Picture::Poor => tr("obraz: slabý", "picture: poor"),
+        Picture::Good => tr("obraz: dobrý", "picture: good"),
+        Picture::VeryGood => tr("obraz: velmi dobrý", "picture: very good"),
+        Picture::Excellent => tr("obraz: výborný", "picture: excellent"),
+        Picture::NeedlesslyBig => tr("zbytečně velký soubor", "needlessly big file"),
+    }
+}
+
 fn seeders_text(n: i64, several: bool) -> String {
     let word = match (czech(), n) {
         (true, 1) => "seed",
@@ -1269,6 +1296,8 @@ struct NewShow {
     looking: bool,
     /// What the releases chosen bring (their files read from the torrent), by release name
     brought: HashMap<String, Brought>,
+    /// The release group a season's episodes in the library came from (their first names)
+    groups: HashMap<u32, String>,
 }
 
 /// The subtitles a chosen release's torrent brings: its files being read, read (language, in
@@ -4572,6 +4601,16 @@ impl RenameWindow {
         }
         // what is had already (the window, the library's season folders): not again
         let present: HashMap<u32, Vec<u32>> = n.have.clone();
+        // the group the seasons' episodes came from: taken for the others too, when it has them
+        if let Some(root) = self.config.library.root.clone() {
+            let library = episodist::plan::Library { root, structure: self.config.library.structure.clone(), move_files: true };
+            for &season in &seasons {
+                if let Some(g) = episodist::missing::library_group(&library, &show, season, &engine.rules, self.config.naming.windows_compatible) {
+                    n.groups.insert(season, g);
+                }
+            }
+        }
+        let groups = n.groups.clone();
         let prowlarr = episodist::prowlarr::find(self.config.torrents.prowlarr_url.as_deref(), self.config.torrents.prowlarr_key.as_deref());
         let prefs = self.config.torrents.prefs.clone();
         // the seasons' subtitles too (whether there are any, in each language): searched, nothing
@@ -4596,7 +4635,7 @@ impl RenameWindow {
             let tell = |season: u32, h: SeasonSearch| {
                 let _ = report.clone().complete(Msg::NewShowHunted(show_id, Arc::new(Mutex::new(Some((season, h))))));
             };
-            search_seasons(&engine.client, &show, &seasons, &present, &HashMap::new(), prowlarr.as_ref(), &prefs, &tell);
+            search_seasons(&engine.client, &show, &seasons, &present, &groups, prowlarr.as_ref(), &prefs, &tell);
         });
     }
 
@@ -5029,10 +5068,12 @@ impl RenameWindow {
                 (false, n) => format!("{n} episodes"),
             };
             let had = n.have.get(&season).map_or(0, |h| list.iter().filter(|(e, _)| h.contains(e)).count());
+            // "Řada 4: máte 4 z 8 dílů", "chybí celá (8 dílů)", "všechny díly máte" (as the phone)
+            let name = seasons_label(&[season], true, self.season_folders());
             let label = match had {
-                0 => format!("{} ({count})", seasons_label(&[season], true, self.season_folders())),
-                h if h == list.len() => format!("{} ({count}, {})", seasons_label(&[season], true, self.season_folders()), tr("všechny v knihovně", "all in the library")),
-                h => format!("{} ({count}, {h} {})", seasons_label(&[season], true, self.season_folders()), tr("v knihovně", "in the library")),
+                0 => format!("{name}: {} ({count})", tr("chybí celá", "all missing")),
+                h if h == list.len() => format!("{name}: {}", tr("všechny díly máte", "all episodes had")),
+                h => if czech() { format!("{name}: máte {h} z {} dílů", list.len()) } else { format!("{name}: {h} of {} episodes had", list.len()) },
             };
             parts.push(
                 CheckBox::new()
@@ -5083,6 +5124,10 @@ impl RenameWindow {
                                     }
                                     None => format!("{} {}", o.group, o.desc).trim().to_string(),
                                 });
+                                // (the group the season's episodes came from)
+                                if n.groups.get(&season).is_some_and(|g| o.group.eq_ignore_ascii_case(g)) {
+                                    parts.push(tr("stejné jako vaše díly", "same as your episodes").to_string());
+                                }
                                 // (what it has said only when it lacks some)
                                 if o.count < missing.len() {
                                     parts.push(if czech() { format!("obsahuje {} z {} chybějících", o.count, missing.len()) } else { format!("has {} of the {} missing", o.count, missing.len()) });
@@ -5095,14 +5140,7 @@ impl RenameWindow {
                                 }
                                 // (how good its picture likely is: by its bit rate)
                                 if let Some(p) = o.picture {
-                                    use episodist::release::Picture;
-                                    parts.push(match p {
-                                        Picture::Poor => tr("obraz: slabý", "picture: poor"),
-                                        Picture::Good => tr("obraz: dobrý", "picture: good"),
-                                        Picture::VeryGood => tr("obraz: velmi dobrý", "picture: very good"),
-                                        Picture::Excellent => tr("obraz: výborný", "picture: excellent"),
-                                        Picture::NeedlesslyBig => tr("zbytečně velký soubor", "needlessly big file"),
-                                    }.to_string());
+                                    parts.push(picture_text(p).to_string());
                                 }
                                 parts.join(", ")
                             };
@@ -8062,7 +8100,9 @@ impl Component for RenameWindow {
                         SeasonSearch::Done { missing, found, show: show_name, language, .. } => {
                             let numbers: Vec<u32> = missing.iter().map(|m| m.episode).collect();
                             // the releases to choose from, best first (with what speaks against each)
-                            let ranked = episodist::release::ranked(found, show_name, language.as_deref(), season, &numbers, &search_prefs(&self.config.torrents.prefs, hunt));
+                            let hunt_prefs = search_prefs(&self.config.torrents.prefs, hunt);
+                            let runtime = hunt_prefs.runtime;
+                            let ranked = episodist::release::ranked(found, show_name, language.as_deref(), season, &numbers, &hunt_prefs);
                             for m in missing {
                                 let k = (show, season, m.episode);
                                 row += 1;
@@ -8082,7 +8122,13 @@ impl Component for RenameWindow {
                                             .iter()
                                             .map(|c| {
                                                 let notes: Vec<String> = episodist::release::doubts_of(c, &self.config.torrents.prefs, language.as_deref()).iter().map(doubt_text).collect();
-                                                if notes.is_empty() { c.release.title.clone() } else { format!("{}  ({})", c.release.title, notes.join(", ")) }
+                                                // its seeders, size and picture (as the release choices elsewhere)
+                                                let facts = release_facts(c, runtime);
+                                                let mut l = c.release.title.clone();
+                                                if !notes.is_empty() {
+                                                    l = format!("{l}  ({})", notes.join(", "));
+                                                }
+                                                if facts.is_empty() { l } else { format!("{l}  –  {facts}") }
                                             })
                                             .collect();
                                         let titles: Vec<String> = of_episode.iter().map(|c| c.release.title.clone()).collect();
