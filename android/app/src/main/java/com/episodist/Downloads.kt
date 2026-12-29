@@ -94,16 +94,14 @@ private fun GroupCard(pc: Pc, g: Group) {
                             Text(stringResource(R.string.paused), Modifier.padding(horizontal = 6.dp, vertical = 1.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
-                    // which episodes, then how it goes: a line each (none broken in the middle)
+                    // which episodes and how it goes, one line ("paused" by the name: it fits)
                     Text(
                         stringResource(R.string.season_n, g.season) + ", " +
-                            (if (g.keys.size == 1) stringResource(R.string.episode_n, g.keys[0].episode).lowercase() else pluralStringResource(R.plurals.n_episodes, g.keys.size, g.keys.size)),
+                            (if (g.keys.size == 1) stringResource(R.string.episode_n, g.keys[0].episode).lowercase() else pluralStringResource(R.plurals.n_episodes, g.keys.size, g.keys.size)) +
+                            ", " + line,
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
                     )
-                    Text(line, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 if (running) {
                     IconButton({ scope.launch { runCatching { Api.pause(pc, g.keys, !paused) } } }) {
