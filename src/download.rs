@@ -391,6 +391,11 @@ impl rlibtorrent::AlertListener for PortLog {
                 }
             }
             66 => {
+                // (over TCP only: one over uTP may come in through the hole a message of ours
+                // left, the port shut)
+                if a.message.contains("(uTP)") {
+                    return;
+                }
                 let mut n = NET.lock().unwrap();
                 if !n.incoming {
                     n.incoming = true;
@@ -805,7 +810,9 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
     let mut priorities = levels(&vec![false; files.len()]);
     handle.prioritize_files(&priorities)?;
     // (in order: the current episode from its start)
-    let _ = handle.set_flags(TorrentFlags::SEQUENTIAL_DOWNLOAD);
+    if let Err(e) = handle.set_flags(TorrentFlags::SEQUENTIAL_DOWNLOAD) {
+        crate::log(&format!("download: in order not set: {e:#}"));
+    }
     // each video's start and end first
     let piece = info.piece_length() as i64;
     let entries = info.files();
@@ -915,8 +922,13 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
                 }
                 let ahead = ((at as i64) * piece - f.offset).clamp(0, f.size);
                 let st = handle.status().ok();
+                // (in order, from the start: set again when it is not)
+                let in_order = st.as_ref().is_some_and(|s| s.flags.contains(TorrentFlags::SEQUENTIAL_DOWNLOAD));
+                if !in_order && let Err(e) = handle.set_flags(TorrentFlags::SEQUENTIAL_DOWNLOAD) {
+                    crate::log(&format!("download: in order not set: {e:#}"));
+                }
                 crate::log(&format!(
-                    "download: {}: {} MB whole from its start, {} of {} MB come; {} seeds, {} peers, {:.1} MB/s, pieces {} kB; sent to others {} MB, {:.1} MB/s",
+                    "download: {}: {} MB whole from its start, {} of {} MB come; {} seeds, {} peers, {:.1} MB/s, pieces {} kB; sent to others {} MB, {:.1} MB/s; in order: {}",
                     to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
                     ahead >> 20,
                     have.get(*i as usize).copied().unwrap_or(0) >> 20,
@@ -927,6 +939,7 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
                     piece >> 10,
                     st.as_ref().map_or(0, |s| s.all_time_upload) >> 20,
                     st.as_ref().map_or(0, |s| s.upload_payload_rate) as f64 / 1e6,
+                    if in_order { "yes" } else { "no (set again)" },
                 ));
             }
         }
