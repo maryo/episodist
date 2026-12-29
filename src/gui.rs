@@ -9020,18 +9020,14 @@ impl Component for RenameWindow {
             .severity(InfoBarSeverity::Warning)
             .title(tr("Stahování může být pomalé", "Downloads may be slow"))
             .message(if czech() {
-                format!(
-                    "Router neotevřel port {port} pro torrenty, takže se Episodist spojí jen s částí lidí, kteří díl sdílejí: stahuje se pomaleji a díly jdou přehrát později. Pokud jste port nepřesměrovali ručně, zapněte na routeru UPnP (Episodist si port otevře sám), nebo na něm přesměrujte port {port}, TCP i UDP, na tento počítač ({address})."
-                )
+                format!("Router nepustí spojení na port {port}, takže se Episodist spojí jen s částí lidí, kteří díl sdílejí. Zapněte na routeru UPnP, nebo na něm přesměrujte port {port} (TCP i UDP) na {address}.")
             } else {
-                format!(
-                    "The router did not open port {port} for torrents, so Episodist reaches only part of those sharing an episode: downloads are slower and episodes can be played later. Unless you forwarded the port by hand, turn UPnP on in the router (Episodist then opens the port itself), or forward port {port}, TCP and UDP, to this computer ({address})."
-                )
+                format!("The router lets no connections in to port {port}, so Episodist reaches only part of those sharing an episode. Turn UPnP on in the router, or forward port {port} (TCP and UDP) on it to {address}.")
             })
             .is_open(unreachable && !self.network_closed && self.torrents_on())
             .is_closable(true)
             .on_closed(context.callback(|()| Msg::NetworkClosed));
-        let error = StackPanel::new().grid_row(3).children((error, info, notice, network));
+        let error = StackPanel::new().grid_row(3).children((error, info, notice));
         // The first time (no menu entry yet): offer to add it. "No" is remembered; Settings can
         // add it later.
         let offer: View = if self.menu == Some(false) && !self.config.menu_offer_dismissed {
@@ -9068,7 +9064,9 @@ impl Component for RenameWindow {
         } else {
             Border::new().grid_row(0).into()
         };
-        let parts: Vec<View> = vec![offer, format.into(), body, error.into(), footer.into()];
+        // (the bars about the program itself at the top: the menu entry offered, the router's port)
+        let top = StackPanel::new().grid_row(0).spacing(8.0).children((offer, network));
+        let parts: Vec<View> = vec![top.into(), format.into(), body, error.into(), footer.into()];
         let root = Grid::new()
             .rows([GridLength::Auto, GridLength::Auto, GridLength::STAR, GridLength::Auto, GridLength::Auto])
             .row_spacing(8.0)
