@@ -12,6 +12,10 @@
         <item quantity="one">all missing (%1$d episode)</item>
         <item quantity="other">all missing (%1$d episodes)</item>
     </plurals>
+    <plurals name="peers_n">
+        <item quantity="one">%1$d peer</item>
+        <item quantity="other">%1$d peers</item>
+    </plurals>
     <plurals name="seeders_n">
         <item quantity="one">%1$d seeder</item>
         <item quantity="other">%1$d seeders</item>

@@ -18,6 +18,12 @@
         <item quantity="many">chybí celá (%1$d dílu)</item>
         <item quantity="other">chybí celá (%1$d dílů)</item>
     </plurals>
+    <plurals name="peers_n">
+        <item quantity="one">%1$d peer</item>
+        <item quantity="few">%1$d peery</item>
+        <item quantity="many">%1$d peeru</item>
+        <item quantity="other">%1$d peerů</item>
+    </plurals>
     <plurals name="seeders_n">
         <item quantity="one">%1$d seed</item>
         <item quantity="few">%1$d seedy</item>

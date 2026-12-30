@@ -22,6 +22,11 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 
 /** A season's downloads (as the PC's bars have them): its jobs. */
+/// A torrent's seeds and peers now: "3 seedy · 5 peerů".
+@Composable
+private fun swarm(s: Status.Going): String =
+    pluralStringResource(R.plurals.seeders_n, s.seeds, s.seeds) + " · " + pluralStringResource(R.plurals.peers_n, s.peers, s.peers)
+
 private data class Group(val show: String, val showId: Long, val season: Int, val jobs: List<Job>) {
     val keys get() = jobs.flatMap { it.keys.filter { k -> k.season == season } }
 }
@@ -71,7 +76,7 @@ private fun GroupCard(pc: Pc, g: Group) {
         paused && going.isNotEmpty() && total > 0 -> "${size(done)}/${size(total)}"
         paused -> stringResource(R.string.paused)
         going.isNotEmpty() && going.all { it.metadata } -> stringResource(R.string.reading)
-        going.isNotEmpty() -> "${size(done)}/${size(total)}, ${rate(rateNow)}"
+        going.isNotEmpty() -> "${size(done)}/${size(total)}, ${rate(rateNow)}" + (if (g.jobs.size == 1) ", " + swarm(going[0]) else "")
         statuses.all { it is Status.Done } -> stringResource(R.string.done)
         statuses.all { it is Status.Cancelled } -> stringResource(R.string.cancelled)
         else -> statuses.filterIsInstance<Status.Retrying>().firstOrNull()?.let { stringResource(R.string.retrying, it.inSecs.toInt(), it.why) } ?: stringResource(R.string.waiting)
@@ -132,7 +137,16 @@ private fun GroupCard(pc: Pc, g: Group) {
                         val file = s?.files?.firstOrNull { it.first.startsWith(target) && target.isNotEmpty() }
                         val playable = s?.playable?.any { it.startsWith(target) && target.isNotEmpty() } == true
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(name, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Column(Modifier.weight(1f)) {
+                                Text(name, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                // several torrents: each one's seeds and peers under its first episode
+                                // (one torrent: said once, above)
+                                if (g.jobs.size > 1 && s != null && !s.metadata && i == 0 && !j.paused) Text(
+                                    swarm(s),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                             if (playable) Icon(Icons.Outlined.PlayCircle, stringResource(R.string.playable), tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
                             if (file != null && file.third > 0) Text("${file.second * 100 / file.third} %", style = MaterialTheme.typography.bodySmall)
                             else if (j.status is Status.Done) Text("100 %", style = MaterialTheme.typography.bodySmall)
