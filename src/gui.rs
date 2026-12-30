@@ -784,6 +784,27 @@ fn phase_text(phase: Option<&str>, otherwise: &str) -> String {
     }
 }
 
+/// Runs `search`, the window redrawn whenever a season's search goes on to another step (what it
+/// does said: see `phase_text`).
+fn redraw_on_phases(show: u64, seasons: &[u32], redraw: &(dyn Fn() + Sync), search: &dyn Fn()) {
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut last: Vec<Option<&str>> = Vec::new();
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let now: Vec<Option<&str>> = seasons.iter().map(|&s| episodist::missing::phase(show, s)).collect();
+                if now != last {
+                    last = now;
+                    redraw();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+        });
+        search();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
 /// While releases found are asked who shares them: `redraw` at each answer (the window shows
 /// what is learned), and once when done.
 fn redraw_while_asked(found: &[episodist::prowlarr::Release], redraw: &dyn Fn()) {
@@ -3103,7 +3124,9 @@ impl RenameWindow {
                 }
                 let _ = report.clone().complete(Msg::Hunted(Arc::new(Mutex::new(Some(((show.id, season), h))))));
             };
-            search_seasons(&engine.client, &show, &seasons, &present, &groups, prowlarr.as_ref(), &prefs, &tell);
+            redraw_on_phases(show.id, &seasons, &|| {
+                let _ = report.clone().complete(Msg::Nothing);
+            }, &|| search_seasons(&engine.client, &show, &seasons, &present, &groups, prowlarr.as_ref(), &prefs, &tell));
             redraw_while_asked(&found.into_inner().unwrap(), &|| {
                 let _ = report.clone().complete(Msg::Nothing);
             });
@@ -4775,7 +4798,9 @@ impl RenameWindow {
                 }
                 let _ = report.clone().complete(Msg::NewShowHunted(show_id, Arc::new(Mutex::new(Some((season, h))))));
             };
-            search_seasons(&engine.client, &show, &seasons, &present, &groups, prowlarr.as_ref(), &prefs, &tell);
+            redraw_on_phases(show.id, &seasons, &|| {
+                let _ = report.clone().complete(Msg::Nothing);
+            }, &|| search_seasons(&engine.client, &show, &seasons, &present, &groups, prowlarr.as_ref(), &prefs, &tell));
             redraw_while_asked(&found.into_inner().unwrap(), &|| {
                 let _ = report.clone().complete(Msg::Nothing);
             });
