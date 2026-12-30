@@ -960,10 +960,11 @@ pub fn why_not(r: &Release, show: &str, original: Option<&str>, season: u32, wan
 }
 
 /// How good a candidate is within its quality (higher is better): one that comes (enough
-/// seeders) first; then the group wanted (the library's), how good its picture is by its bit
-/// rate (see `Candidate::picture`), codec (with its bit depth, as listed), source, preferred
-/// groups, original sound, seeders.
-type Score = (bool, bool, i64, i64, i64, i64, i64, bool, i64);
+/// seeders) first; then the group wanted (the library's); a very good picture or better (four
+/// stars) before a worse one, among those the codec preferred (with its bit depth, as listed)
+/// before the better picture, among worse ones the better picture first (see
+/// `Candidate::picture`); then source, preferred groups, original sound, seeders.
+type Score = (bool, bool, bool, i64, i64, i64, i64, i64, i64, bool, i64);
 
 /// Where a release's source is in `sources` (higher is better); an entry may name several sharing
 /// one place ("WEB-DL / BluRay": the codec then decides between them).
@@ -979,12 +980,19 @@ fn score(c: &Candidate, prefs: &Prefs, group: Option<&str>) -> Score {
     };
     let g = c.info.group.as_deref();
     let seeders = c.release.seeders.unwrap_or(0);
+    let picture = c.picture(prefs.runtime);
+    let codec = codec_rank(&prefs.codecs, &c.info);
+    // a very good picture (four stars, 0.8 of the ideal) or better: the codec preferred first,
+    // then the better picture; under it the better picture first
+    let very_good = picture >= 8;
     (
         // (seeders unknown: taken as coming)
         c.release.seeders.is_none() || seeders >= prefs.min_seeders,
         group.is_some_and(|want| g.is_some_and(|g| g.eq_ignore_ascii_case(want))),
-        c.picture(prefs.runtime),
-        codec_rank(&prefs.codecs, &c.info),
+        very_good,
+        if very_good { codec } else { 0 },
+        picture,
+        codec,
         range_rank(&prefs.ranges, &c.info),
         source_rank(&prefs.sources, c.info.source),
         rank(&prefs.groups, g),
@@ -1557,6 +1565,21 @@ mod cut_names {
         // several episodes listed
         let m = read_for("Monk 8x12 8x13 HDTV DVB Spanish", Some("Monk"), &[]);
         assert_eq!((m.season, m.episodes.as_slice()), (Some(8), &[12, 13][..]));
+    }
+
+    #[test]
+    fn codec_preferred_over_a_better_picture_from_four_stars() {
+        let prefs = Prefs { codecs: vec!["H.264".into(), "H.265 8bit".into(), "H.265 10bit".into()], runtime: Some(45), ..Prefs::default() };
+        let order = |a: (&str, i64), b: (&str, i64)| -> String {
+            let found = [rel(a.0, a.1, 50), rel(b.0, b.1, 50)];
+            ranked(&found, "Show", None, 1, &[1], &prefs)[0].release.title.clone()
+        };
+        // H.264 of four stars (7 Mb/s) before H.265 10-bit of five
+        assert_eq!(order(("Show.S01E01.1080p.WEBRip.x264-A", 2362), ("Show.S01E01.1080p.WEBRip.x265.10bit-B", 1900)), "Show.S01E01.1080p.WEBRip.x264-A");
+        // of three stars (5.5 Mb/s): the five stars first
+        assert_eq!(order(("Show.S01E01.1080p.WEBRip.x264-A", 1856), ("Show.S01E01.1080p.WEBRip.x265.10bit-B", 1900)), "Show.S01E01.1080p.WEBRip.x265.10bit-B");
+        // one codec: the better picture
+        assert_eq!(order(("Show.S01E01.1080p.WEBRip.x264-A", 2362), ("Show.S01E01.1080p.WEBRip.x264-B", 2900)), "Show.S01E01.1080p.WEBRip.x264-B");
     }
 
     #[test]
