@@ -156,9 +156,12 @@ private fun GroupCard(pc: Pc, g: Group) {
                                 Text(name, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 // several torrents: each one's seeds and peers under its first episode
                                 // (one torrent: said once, above)
-                                if (g.jobs.size > 1 && s != null && i == 0 && !j.paused) Text(
-                                    // (its group only when the torrents' groups differ: one group said above)
-                                    (if (g.jobs.map { groupOf(it.release) }.distinct().size > 1) groupOf(j.release) + ", " else "") + swarm(s),
+                                // several torrents, under each one's first episode: its group when the
+                                // groups differ (one group: said above), its seeds and peers while it goes
+                                val group = if (g.jobs.map { groupOf(it.release) }.distinct().size > 1) groupOf(j.release) else null
+                                val people = if (s != null && !j.paused) swarm(s) else null
+                                if (g.jobs.size > 1 && i == 0 && (group != null || people != null)) Text(
+                                    listOfNotNull(group, people).joinToString(", "),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
