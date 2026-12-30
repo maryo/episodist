@@ -752,8 +752,8 @@ fn release_facts(c: &episodist::release::Candidate, runtime: Option<u32>) -> Str
     if c.per_episode > 0 {
         parts.push(format!("~{} {}", size_text(c.per_episode), tr("na díl", "an episode")));
     }
-    if let Some(m) = c.video_mbps(runtime) {
-        parts.push(picture_text(episodist::release::Picture::of(m / c.ideal_mbps())));
+    if let Some(r) = c.picture_ratio(runtime) {
+        parts.push(picture_text(episodist::release::Picture::of(r)));
     }
     parts.join(", ")
 }

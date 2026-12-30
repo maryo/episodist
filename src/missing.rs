@@ -92,7 +92,7 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
         let per_episode = (sizes_known && count > 0 && taken.iter().all(|t| t.per_episode > 0)).then(|| taken.iter().map(|t| t.per_episode).sum::<i64>() / taken.len() as i64);
         let seeders = taken.iter().filter_map(|t| t.release.seeders).min();
         // how good its picture is: its releases' bit rates against the ideal one, on average
-        let rates: Vec<f64> = taken.iter().filter_map(|t| Some(t.video_mbps(prefs.runtime)? / t.ideal_mbps())).collect();
+        let rates: Vec<f64> = taken.iter().filter_map(|t| t.picture_ratio(prefs.runtime)).collect();
         let picture = (!rates.is_empty() && rates.len() == taken.len()).then(|| crate::release::Picture::of(rates.iter().sum::<f64>() / rates.len() as f64));
         out.push(SeasonOption { group: g, quality: kind, desc, count, per_episode, picture, seeders, several: taken.len() > 1 });
     }

@@ -768,12 +768,21 @@ impl Candidate {
         }
     }
 
+    /// Its picture's bit rate over the ideal one (None: its size not known). A WEB-DL, the
+    /// service's own stream, as sent in full (a 1080p one from 5 Mb/s, 0.625 of the ideal): at
+    /// least very good (0.8), as good as the service gives; better only by its own bit rate (a
+    /// BluRay with more bits still beats it).
+    pub fn picture_ratio(&self, runtime: Option<u32>) -> Option<f64> {
+        let r = self.video_mbps(runtime)? / self.ideal_mbps();
+        Some(if self.info.source == Some("WEB-DL") { r.max(0.8 * (r / 0.625).min(1.0)) } else { r })
+    }
+
     /// How good its picture is likely to be (higher is better), in tenths of the ideal bit
     /// rate: more is better up to the ideal; over it alike (a smaller one then as good), over
     /// twice it (a remux, 30 GB an episode) worse the bigger. Not known: as 0.6 of the ideal.
     /// (Steps of a tenth: ones about as big are alike, their seeders decide.)
     pub fn picture(&self, runtime: Option<u32>) -> i64 {
-        let r = self.video_mbps(runtime).map_or(0.6, |m| m / self.ideal_mbps());
+        let r = self.picture_ratio(runtime).unwrap_or(0.6);
         let s = if r <= 1.0 {
             r
         } else if r <= 2.0 {
@@ -1059,7 +1068,7 @@ pub fn doubts_of(c: &Candidate, prefs: &Prefs, original: Option<&str>) -> Vec<Do
     if c.info.sound_rank(&prefs.sounds, original).is_none_or(|r| r > 0) {
         out.push(Doubt::Sound { release: title() });
     }
-    if c.video_mbps(prefs.runtime).is_some_and(|m| m / c.ideal_mbps() < GOOD_PICTURE) {
+    if c.picture_ratio(prefs.runtime).is_some_and(|r| r < GOOD_PICTURE) {
         out.push(Doubt::PoorPicture { release: title() });
     }
     if let Some(q) = c.info.quality
@@ -1119,7 +1128,7 @@ const GOOD_PICTURE: f64 = 0.6;
 /// 1 a resolution above every allowed one, with a good picture, in a dynamic range listed (a 4K
 /// one scaled down beats a poor 1080p); 2 a poor picture, or above and in no range listed.
 fn picture_tier(c: &Candidate, prefs: &Prefs) -> u8 {
-    if c.video_mbps(prefs.runtime).is_some_and(|m| m / c.ideal_mbps() < GOOD_PICTURE) {
+    if c.picture_ratio(prefs.runtime).is_some_and(|r| r < GOOD_PICTURE) {
         return 2;
     }
     let allowed = if prefs.allowed.is_empty() { &prefs.qualities } else { &prefs.allowed };
@@ -1565,6 +1574,19 @@ mod cut_names {
         // several episodes listed
         let m = read_for("Monk 8x12 8x13 HDTV DVB Spanish", Some("Monk"), &[]);
         assert_eq!((m.season, m.episodes.as_slice()), (Some(8), &[12, 13][..]));
+    }
+
+    #[test]
+    fn a_web_dl_in_full_is_very_good() {
+        let c = |t: &str, mb: i64| candidates(&[rel(t, mb, 50)], "Show", None, 1, &[1], &Prefs { runtime: Some(45), ..Prefs::default() }).remove(0);
+        // Netflix's 1080p, 1.7 GB for 45 minutes (5 Mb/s): very good, as a WEBRip of it would not be
+        let web = c("Show.S01E01.1080p.NF.WEB-DL.DD5.1.H.264-playWEB", 1717);
+        assert_eq!(Picture::of(web.picture_ratio(Some(45)).unwrap()), Picture::VeryGood);
+        let rip = c("Show.S01E01.1080p.WEBRip.x264-A", 1717);
+        assert_eq!(Picture::of(rip.picture_ratio(Some(45)).unwrap()), Picture::Good);
+        // a BluRay of more bits (7 Mb/s) beats it
+        let bluray = c("Show.S01E01.1080p.BluRay.x264-B", 2362);
+        assert!(bluray.picture_ratio(Some(45)).unwrap() > web.picture_ratio(Some(45)).unwrap());
     }
 
     #[test]
