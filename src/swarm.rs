@@ -47,8 +47,8 @@ const KEPT: Duration = Duration::from_secs(30 * 60);
 /// How long a torrent is asked at most (its trackers answer within seconds; DHT's peers take
 /// longer to meet).
 const SLOW: Duration = Duration::from_secs(30);
-/// How many torrents asked at once at most (the rest wait).
-const AT_ONCE: usize = 12;
+/// How many of an option's torrents asked at once (after its first).
+const PER_OPTION: usize = 4;
 
 static KNOWN: LazyLock<Mutex<HashMap<String, (Instant, Swarm)>>> = LazyLock::new(Default::default);
 /// Each time something is learned (counted), and a wake-up for those waiting for it.
@@ -125,7 +125,7 @@ fn age_days(r: &Release) -> Option<i64> {
 /// many (an old torrent its few seeders likely left), or none.
 fn believed(r: &Release) -> bool {
     // (none said: believed too, the torrent not worth asking; one that has some since is rare)
-    r.seeders.is_some_and(|s| s >= MANY || s <= 0) || age_days(r).is_some_and(|a| a <= FRESH_DAYS)
+    r.said.or(r.seeders).is_some_and(|s| s >= MANY || s <= 0) || age_days(r).is_some_and(|a| a <= FRESH_DAYS)
 }
 
 /// The releases as their torrents are now: their seeders what was learned of them; not asked
@@ -163,72 +163,97 @@ pub fn said_by(r: &Release) -> &'static str {
     }
 }
 
-/// Asks the torrents of `releases` who shares them (those asked lately not again), `AT_ONCE`
-/// at a time, in the background; waits `wait` at most for the first answers.
-pub fn ask(releases: Vec<Release>, wait: Duration) {
-    let todo: Vec<Release> = {
-        let mut known = KNOWN.lock().unwrap();
-        let mut todo = Vec::new();
-        for r in releases {
-            if r.protocol == "http" {
-                continue;
-            }
-            let k = key(&r);
-            if known.get(&k).is_some_and(|(t, s)| t.elapsed() < KEPT && *s != Swarm::Failed) || todo.iter().any(|x: &Release| key(x) == k) {
-                continue;
-            }
-            known.insert(k, (Instant::now(), Swarm::Asking));
-            todo.push(r);
-        }
-        todo
-    };
-    if todo.is_empty() {
-        return;
+/// Marks a release as being asked: false when it was asked lately (or is being asked now).
+fn claim(r: &Release) -> bool {
+    let mut known = KNOWN.lock().unwrap();
+    let k = key(r);
+    if known.get(&k).is_some_and(|(t, s)| t.elapsed() < KEPT && *s != Swarm::Failed) {
+        return false;
     }
-    let keys: Vec<String> = todo.iter().map(key).collect();
-    let queue = std::sync::Arc::new(Mutex::new(std::collections::VecDeque::from(todo)));
-    let mut threads = Vec::new();
-    let n = queue.lock().unwrap().len().min(AT_ONCE);
-    for _ in 0..n {
-        let queue = queue.clone();
-        threads.push(std::thread::spawn(move || {
-            loop {
-                // (in their order: the best first)
-                let Some(r) = queue.lock().unwrap().pop_front() else { break };
-                let k = key(&r);
-                let set = |s: Swarm| {
-                    let changed = KNOWN.lock().unwrap().insert(k.clone(), (Instant::now(), s)).map(|(_, old)| old) != Some(s);
-                    if changed {
-                        learned();
-                    }
-                };
-                let Some(source) = crate::download::Source::of(&r) else {
-                    set(Swarm::Failed);
-                    continue;
-                };
-                let asked = crate::download::swarm_now(&source, SLOW, &|seeds, peers, tracker, done| {
-                    set(if tracker { Swarm::Tracker { seeds, peers } } else { Swarm::Met { seeds, peers, done } });
-                });
-                match asked {
-                    Ok(()) => crate::log(&format!("swarm: {}: {:?}", r.title, known(&r))),
-                    Err(e) => {
-                        crate::log(&format!("swarm: {}: {e:#}", r.title));
-                        set(Swarm::Failed);
-                    }
+    known.insert(k, (Instant::now(), Swarm::Asking));
+    true
+}
+
+/// Asks one release's torrent who shares it (claimed), what is learned kept as it comes.
+fn ask_one(r: &Release) {
+    let k = key(r);
+    let set = |s: Swarm| {
+        let changed = KNOWN.lock().unwrap().insert(k.clone(), (Instant::now(), s)).map(|(_, old)| old) != Some(s);
+        if changed {
+            learned();
+        }
+    };
+    let Some(source) = crate::download::Source::of(r) else {
+        set(Swarm::Failed);
+        return;
+    };
+    let asked = crate::download::swarm_now(&source, SLOW, &|seeds, peers, tracker, done| {
+        set(if tracker { Swarm::Tracker { seeds, peers } } else { Swarm::Met { seeds, peers, done } });
+    });
+    match asked {
+        Ok(()) => crate::log(&format!("swarm: {}: {:?}", r.title, known(r))),
+        Err(e) => {
+            crate::log(&format!("swarm: {}: {e:#}", r.title));
+            set(Swarm::Failed);
+        }
+    }
+}
+
+/// Whether a release's asking has ended (an answer known, or it failed).
+fn answered(r: &Release) -> bool {
+    !matches!(known(r), Some(Swarm::Asking) | Some(Swarm::Met { done: false, .. }) | None)
+}
+
+/// Asks who shares the options' releases (each option its releases in the episodes' order), in
+/// the background, the options side by side: of each only those whose source's number may not
+/// be believed (old, few); its first one alone, and the rest only when that one has seeders (none:
+/// the option cannot be had whole, nothing more asked of it). Waits `wait` at most for the
+/// first ones' answers (trackers answer in seconds).
+pub fn ask_options(options: Vec<Vec<Release>>, wait: Duration) {
+    let mut firsts: Vec<Release> = Vec::new();
+    for releases in options {
+        let mut todo: Vec<Release> = Vec::new();
+        for r in releases {
+            if r.protocol != "http" && !believed(&r) && !todo.iter().any(|x| key(x) == key(&r)) {
+                todo.push(r);
+            }
+        }
+        let Some(first) = todo.first().cloned() else { continue };
+        firsts.push(first.clone());
+        std::thread::spawn(move || {
+            if claim(&first) {
+                ask_one(&first);
+            } else {
+                // (asked by another option or search now: its answer waited for)
+                let start = Instant::now();
+                while !answered(&first) && start.elapsed() < SLOW + Duration::from_secs(5) {
+                    std::thread::sleep(Duration::from_millis(500));
                 }
             }
-        }));
+            if !known(&first).and_then(|s| s.seeds()).is_some_and(|n| n > 0) {
+                return;
+            }
+            // the rest, a few at a time
+            let rest = std::sync::Arc::new(Mutex::new(std::collections::VecDeque::from(todo[1..].to_vec())));
+            let workers: Vec<_> = (0..PER_OPTION)
+                .map(|_| {
+                    let rest = rest.clone();
+                    std::thread::spawn(move || {
+                        while let Some(r) = rest.lock().unwrap().pop_front() {
+                            if claim(&r) {
+                                ask_one(&r);
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for w in workers {
+                let _ = w.join();
+            }
+        });
     }
-    // the first answers waited for (trackers answer in seconds), the rest come in the background
     let start = Instant::now();
-    while start.elapsed() < wait && threads.iter().any(|t| !t.is_finished()) {
-        let all_answered = {
-            let known = KNOWN.lock().unwrap();
-            keys.iter().all(|k| !matches!(known.get(k), Some((_, Swarm::Asking))))
-        };
-        if all_answered {
-            break;
-        }
+    while start.elapsed() < wait && !firsts.iter().all(answered) {
         std::thread::sleep(Duration::from_millis(250));
     }
 }

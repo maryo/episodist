@@ -297,13 +297,7 @@ pub fn search_seasons(
                     }
                     // the best of them asked who shares them now (their trackers: seconds; the
                     // rest, DHT's peers, in the background)
-                    // (the best options whole, each of their releases; then the best releases besides)
-                    let mut ask: Vec<crate::prowlarr::Release> = Vec::new();
-                    let add = |r: &crate::prowlarr::Release, ask: &mut Vec<crate::prowlarr::Release>| {
-                        if !ask.iter().any(|x| x.title == r.title && x.size == r.size) {
-                            ask.push(r.clone());
-                        }
-                    };
+                    // (the best options, each of their releases in the episodes' order)
                     let looked = SeasonSearch::Done {
                         missing: missing.clone(),
                         found: found.clone(),
@@ -316,16 +310,8 @@ pub fn search_seasons(
                         aired: aired.clone(),
                     };
                     let (options, ranked) = season_options(&looked, season, prefs);
-                    for o in options.iter().take(6) {
-                        for (_, c) in option_releases(&looked, &ranked, o) {
-                            add(&c.release, &mut ask);
-                        }
-                    }
-                    for c in ranked.iter().take(15) {
-                        add(&c.release, &mut ask);
-                    }
-                    ask.truncate(60);
-                    crate::swarm::ask(ask, std::time::Duration::from_secs(4));
+                    let ask: Vec<Vec<crate::prowlarr::Release>> = options.iter().take(6).map(|o| option_releases(&looked, &ranked, o).into_iter().map(|(_, c)| c.release).collect()).collect();
+                    crate::swarm::ask_options(ask, std::time::Duration::from_secs(4));
                     let found_now = crate::swarm::apply(&found);
                     let mut choice = crate::release::choose(&found_now, &show.name, show.language.as_deref(), season, &numbers, prefs, groups.get(&season).map(String::as_str));
                     // nothing whole in an allowed quality: the best there is (said as a doubt)
