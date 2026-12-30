@@ -143,6 +143,8 @@ fn events(mut out: std::net::TcpStream, shared: &Arc<Mutex<Shared>>) -> std::io:
     let mut learned = episodist::swarm::learned_count();
     // (the seasons being asked when last told: told once more when done)
     let mut asking: Vec<(u64, u32)> = Vec::new();
+    // (what the seasons' searches did when last told)
+    let mut phases: Vec<((u64, u32), &'static str)> = Vec::new();
     loop {
         let now = *CHANGES.lock().unwrap();
         if now != seen {
@@ -152,6 +154,21 @@ fn events(mut out: std::net::TcpStream, shared: &Arc<Mutex<Shared>>) -> std::io:
                 write!(out, "data: {state}\n\n")?;
                 out.flush()?;
                 last = state;
+            }
+            // a season's search gone on to another step (or done): "event: phase"
+            let mut now_phases = episodist::missing::phases();
+            now_phases.sort();
+            if now_phases != phases {
+                for (k, p) in &now_phases {
+                    if !phases.contains(&(*k, p)) {
+                        write!(out, "event: phase\ndata: {}\n\n", serde_json::json!({ "id": k.0, "season": k.1, "phase": p }))?;
+                    }
+                }
+                for (k, _) in phases.iter().filter(|(k, _)| !now_phases.iter().any(|(n, _)| n == k)) {
+                    write!(out, "event: phase\ndata: {}\n\n", serde_json::json!({ "id": k.0, "season": k.1, "phase": null }))?;
+                }
+                out.flush()?;
+                phases = now_phases;
             }
             let count = episodist::swarm::learned_count();
             if count != learned {
@@ -216,6 +233,8 @@ pub(crate) fn run() -> anyhow::Result<()> {
     std::thread::spawn(episodist::download::start_listening);
     // who shares releases, as learned: told to those listening as a change
     episodist::swarm::on_learned(changed);
+    // what a season's search does: told to those listening as a change
+    episodist::missing::on_phase(changed);
     // downloading, one job after another
     {
         let shared = shared.clone();

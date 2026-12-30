@@ -27,6 +27,8 @@ object Watcher {
     private val state = MutableStateFlow<List<Job>>(emptyList())
     /** A season's options told anew (its releases' seeders learned on the PC). */
     val seasonOptions = kotlinx.coroutines.flow.MutableSharedFlow<Event.SeasonOptions>(extraBufferCapacity = 16)
+    /** What the seasons' searches do now (show id, season → "searching", "checking"). */
+    val phases = MutableStateFlow<Map<Pair<Long, Int>, String>>(emptyMap())
     /** Whether the PC answers (false: it did not, the last time). */
     val reachable = MutableStateFlow(true)
     private var watching: Pc? = null
@@ -55,6 +57,7 @@ object Watcher {
                                     tell(app, e.jobs)
                                 }
                                 is Event.SeasonOptions -> seasonOptions.tryEmit(e)
+                                is Event.Phase -> phases.value = if (e.phase == null) phases.value - (e.id to e.season) else phases.value + ((e.id to e.season) to e.phase)
                             }
                         }
                     } catch (e: Exception) {

@@ -775,6 +775,15 @@ fn picture_text(p: episodist::release::Picture) -> String {
     t
 }
 
+/// What a season's search does now, in words (`otherwise`: before it began).
+fn phase_text(phase: Option<&str>, otherwise: &str) -> String {
+    match phase {
+        Some("searching") => tr("Hledám vydání…", "Looking for releases…").to_string(),
+        Some("checking") => tr("Ověřuji dostupnost vydání…", "Checking who shares the releases…").to_string(),
+        _ => otherwise.to_string(),
+    }
+}
+
 /// While releases found are asked who shares them: `redraw` at each answer (the window shows
 /// what is learned), and once when done.
 fn redraw_while_asked(found: &[episodist::prowlarr::Release], redraw: &dyn Fn()) {
@@ -5242,7 +5251,7 @@ impl RenameWindow {
                             .margin(Thickness::new(28.0, -4.0, 0.0, 4.0))
                             .children(vec![
                                 ProgressRing::new().is_active(true).width(14.0).height(14.0).vertical_alignment(VerticalAlignment::Center).into(),
-                                TextBlock::new().text(tr("Hledání…", "Looking…")).opacity(0.8).vertical_alignment(VerticalAlignment::Center).into(),
+                                TextBlock::new().text(phase_text(n.show.as_ref().and_then(|sh| episodist::missing::phase(sh.id, season)), tr("Hledání…", "Looking…"))).opacity(0.8).vertical_alignment(VerticalAlignment::Center).into(),
                             ] as Vec<View>)
                             .into(),
                     );
@@ -8348,7 +8357,7 @@ impl Component for RenameWindow {
                         cells.push(details(*row, &[], None, None, icon));
                     };
                     match hunt {
-                        SeasonSearch::Searching => note_row(tr("Hledání chybějících dílů…", "Looking for missing episodes…").into(), true, false, &mut cells, &mut row),
+                        SeasonSearch::Searching => note_row(phase_text(episodist::missing::phase(show, season), tr("Hledání chybějících dílů…", "Looking for missing episodes…")).into(), true, false, &mut cells, &mut row),
                         SeasonSearch::Complete => note_row(tr("Žádný odvysílaný díl nechybí.", "No aired episode is missing.").into(), false, false, &mut cells, &mut row),
                         SeasonSearch::Failed(why) => note_row(note_text(why), false, true, &mut cells, &mut row),
                         SeasonSearch::Done { missing, found, show: show_name, language, .. } => {

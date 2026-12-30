@@ -58,6 +58,8 @@ data class Option(val group: String, val quality: String, val desc: String, val 
 sealed class Event {
     data class Jobs(val jobs: List<Job>) : Event()
     data class SeasonOptions(val id: Long, val season: Int, val options: Options) : Event()
+    /** What a season's search does now ("searching", "checking"; null: done). */
+    data class Phase(val id: Long, val season: Int, val phase: String?) : Event()
 }
 
 data class Options(val state: String, val why: String?, val missing: List<Int>, val options: List<Option>)
@@ -187,8 +189,11 @@ object Api {
                         line.startsWith("event: ") -> name = line.removePrefix("event: ")
                         line.startsWith("data: ") -> {
                             val data = line.removePrefix("data: ")
-                            if (name == "options") JSONObject(data).let { trySend(Event.SeasonOptions(it.getLong("id"), it.getInt("season"), optionsOf(it))) }
-                            else trySend(Event.Jobs(jobs(JSONArray(data))))
+                            when (name) {
+                                "options" -> JSONObject(data).let { trySend(Event.SeasonOptions(it.getLong("id"), it.getInt("season"), optionsOf(it))) }
+                                "phase" -> JSONObject(data).let { trySend(Event.Phase(it.getLong("id"), it.getInt("season"), if (it.isNull("phase")) null else it.getString("phase"))) }
+                                else -> trySend(Event.Jobs(jobs(JSONArray(data))))
+                            }
                         }
                         line.isEmpty() -> name = ""
                     }

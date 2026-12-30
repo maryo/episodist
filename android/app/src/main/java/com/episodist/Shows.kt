@@ -198,7 +198,7 @@ fun ShowScreen(pc: Pc, show: Show, checkedAtFirst: Set<Int>, snackbar: SnackbarH
                             colors = rowColors(),
                             modifier = Modifier.toggleable(on, enabled = enabled, role = Role.Checkbox) { toggle(s.number) },
                         )
-                        if (on) Release(s.number, options[s.number], picked[s.number], { picked[s.number] = it; byHand[s.number] = true }, { look(s.number) })
+                        if (on) Release(show.id, s.number, options[s.number], picked[s.number], { picked[s.number] = it; byHand[s.number] = true }, { look(s.number) })
                     }
                 }
             }
@@ -249,14 +249,18 @@ fun ShowScreen(pc: Pc, show: Show, checkedAtFirst: Set<Int>, snackbar: SnackbarH
 /** A checked season's release, under it: being looked for; none (why); the one chosen, others
  * picked in a dialog (as a setting's choice). */
 @Composable
-private fun Release(season: Int, o: Options?, picked: Option?, pick: (Option) -> Unit, again: () -> Unit) {
+private fun Release(showId: Long, season: Int, o: Options?, picked: Option?, pick: (Option) -> Unit, again: () -> Unit) {
     var open by remember { mutableStateOf(false) }
     // ("Release" small above it: the group's name stands out)
     val label: @Composable () -> Unit = { Text(stringResource(R.string.release)) }
     when {
         o == null -> ListItem(
             overlineContent = label,
-            headlineContent = { Text(stringResource(R.string.searching), style = MaterialTheme.typography.bodyMedium) },
+            headlineContent = {
+                // what the PC does for it now
+                val phase = Watcher.phases.collectAsState().value[showId to season]
+                Text(stringResource(when (phase) { "checking" -> R.string.checking_releases; else -> R.string.searching }), style = MaterialTheme.typography.bodyMedium)
+            },
             trailingContent = { CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp) },
             colors = rowColors(),
         )

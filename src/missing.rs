@@ -269,7 +269,10 @@ pub fn search_seasons(
                 episode: (numbers.len() == 1).then(|| numbers[0]),
             };
             let names = names_asked.get_or_insert_with(|| client.akas(show.id)).clone();
-            match p.find_episode(&w) {
+            set_phase((show.id, season), Some("searching"));
+            let searched = p.find_episode(&w);
+            set_phase((show.id, season), None);
+            match searched {
                 Ok(found) => {
                     // (the season's episode titles: cut out of names before a known group is looked for)
                     let mut titled = prefs.clone();
@@ -305,7 +308,9 @@ pub fn search_seasons(
                     };
                     let (options, ranked) = season_options(&looked, season, prefs);
                     let ask: Vec<Vec<crate::prowlarr::Release>> = options.iter().take(12).map(|o| option_releases(&looked, &ranked, o).into_iter().map(|(_, c)| c.release).collect()).collect();
+                    set_phase((show.id, season), Some("checking"));
                     crate::swarm::ask_options(ask, std::time::Duration::from_secs(10));
+                    set_phase((show.id, season), None);
                     let found_now = crate::swarm::apply(&found);
                     let mut choice = crate::release::choose(&found_now, &show.name, show.language.as_deref(), season, &numbers, prefs, groups.get(&season).map(String::as_str));
                     // nothing whole in an allowed quality: the best there is (said as a doubt)
@@ -320,6 +325,40 @@ pub fn search_seasons(
                 Err(e) => tell(season, SeasonSearch::Failed(format!("{e:#}"))),
             }
         }
+}
+
+/// What a season's search does now (show's TVmaze id, season): "searching" (the sources asked),
+/// "checking" (who shares its releases); none: done.
+static PHASES: std::sync::Mutex<Option<HashMap<(u64, u32), &'static str>>> = std::sync::Mutex::new(None);
+static PHASE_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Told each time a season's search goes on to another step.
+pub fn on_phase(hook: fn()) {
+    let _ = PHASE_HOOK.set(hook);
+}
+
+fn set_phase(key: (u64, u32), phase: Option<&'static str>) {
+    {
+        let mut p = PHASES.lock().unwrap();
+        let m = p.get_or_insert_with(HashMap::new);
+        match phase {
+            Some(ph) => m.insert(key, ph),
+            None => m.remove(&key),
+        };
+    }
+    if let Some(h) = PHASE_HOOK.get() {
+        h();
+    }
+}
+
+/// What a season's search does now (None: nothing, or done).
+pub fn phase(show: u64, season: u32) -> Option<&'static str> {
+    PHASES.lock().unwrap().as_ref()?.get(&(show, season)).copied()
+}
+
+/// Every season being searched, and what its search does now.
+pub fn phases() -> Vec<((u64, u32), &'static str)> {
+    PHASES.lock().unwrap().as_ref().map(|m| m.iter().map(|(k, v)| (*k, *v)).collect()).unwrap_or_default()
 }
 
 /// An episode the library lacks (aired, by TVmaze): its number and title.
