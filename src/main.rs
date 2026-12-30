@@ -47,8 +47,7 @@ enum SubLangArg {
 enum TorrentsAction {
     /// Which Prowlarr is used (found on this computer, or set in config.json)
     Prowlarr,
-    /// A season's options as the phone gets them (searched, their seeders asked), told at once
-    /// and again when the asking is done
+    /// A season's options as the phone gets them (searched, their seeders asked)
     Options {
         /// The show's name
         #[arg(required = true)]
@@ -501,11 +500,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                         Some(Err(e)) => anyhow::bail!(e),
                         None => anyhow::bail!("no answer"),
                     }
-                    std::thread::sleep(std::time::Duration::from_secs(35));
-                    if let Some(Ok(v)) = ask(true) {
-                        println!("half a minute later (asking done):");
-                        print(&v);
-                    }
+
                 }
                 TorrentsAction::Swarm { link } => {
                     let source = if link.starts_with("magnet:") { episodist::download::Source::Magnet(link) } else { episodist::download::Source::Url(link) };

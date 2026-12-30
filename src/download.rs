@@ -320,7 +320,12 @@ fn fetch_torrent(url: &str) -> Result<Source> {
         return Ok(Source::Magnet(m.clone()));
     }
     let first = url.to_string();
-    let found = fetch_torrent_now(url)?;
+    // (when asked and answered, in the log: whether they go at once or one after another)
+    let asked = std::time::SystemTime::now();
+    let ms = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() % 100_000);
+    let found = fetch_torrent_now(url);
+    crate::log(&format!("magnet: asked at {} ms, answered at {} ms ({} ms){}", ms(asked), ms(std::time::SystemTime::now()), asked.elapsed().map_or(0, |d| d.as_millis()), if found.is_err() { ", failed" } else { "" }));
+    let found = found?;
     if let Source::Magnet(m) = &found {
         MAGNETS.lock().unwrap().insert(first, (Instant::now(), m.clone()));
     }
