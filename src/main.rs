@@ -495,7 +495,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     let ask = |again: bool| crate::phone::answer("GET", &format!("/api/options?id={}&season={season}{}", s.id, if again { "&again=1" } else { "" }), &[], &[]);
                     match ask(false) {
                         Some(Ok(v)) => {
-                            println!("as shown (after ten seconds at most):");
+                            println!("as shown (after ten seconds at most): {} {}", v["state"], v["why"]);
                             print(&v);
                         }
                         Some(Err(e)) => anyhow::bail!(e),
