@@ -47,11 +47,12 @@ pub struct SeasonOption {
 /// looked for in them).
 pub fn search_prefs(prefs: &crate::release::Prefs, hunt: &SeasonSearch) -> crate::release::Prefs {
     let mut p = prefs.clone();
-    if let SeasonSearch::Done { missing, names, year, .. } = hunt {
+    if let SeasonSearch::Done { missing, names, year, last_year, .. } = hunt {
         p.titles = missing.iter().map(|m| m.title.clone()).filter(|t| !t.trim().is_empty()).collect();
         p.runtime = usual_runtime(missing);
         p.names = names.clone();
         p.year = *year;
+        p.last_year = *last_year;
     }
     p
 }
@@ -203,6 +204,8 @@ pub fn search_seasons(
         let mut names_asked: Option<Vec<String>> = None;
         for &season in seasons {
             let have = present.get(&season).cloned().unwrap_or_default();
+            // (the year the season ended: a release that says a later one is another show)
+            let last_year: Option<i32> = episodes.iter().filter(|e| e.season == season).filter_map(|e| e.airdate.as_deref()?.get(..4)?.parse().ok()).max();
             let missing: Vec<MissingEpisode> = episodes
                 .iter()
                 .filter(|e| e.season == season && e.airdate.as_deref().is_some_and(|d| d <= today.as_str()))
@@ -254,6 +257,7 @@ pub fn search_seasons(
                     titled.runtime = usual_runtime(&missing);
                     titled.names = names.clone();
                     titled.year = show.year();
+                    titled.last_year = last_year;
                     let prefs = &titled;
                     // in the log: what the sources gave, and why each is left out (any quality)
                     let loose = crate::release::any_quality(prefs);
@@ -270,7 +274,7 @@ pub fn search_seasons(
                             choice = any;
                         }
                     }
-                    tell(season, SeasonSearch::Done { missing, found, choice, show: show.name.clone(), language: show.language.clone(), names: names.clone(), year: show.year() });
+                    tell(season, SeasonSearch::Done { missing, found, choice, show: show.name.clone(), language: show.language.clone(), names: names.clone(), year: show.year(), last_year });
                 }
                 Err(e) => tell(season, SeasonSearch::Failed(format!("{e:#}"))),
             }
@@ -311,6 +315,7 @@ pub enum SeasonSearch {
         /// The show's other names (TVmaze's) and the year it began: to know its releases by
         names: Vec<String>,
         year: Option<i32>,
+        last_year: Option<i32>,
     },
     /// Nothing missing
     Complete,

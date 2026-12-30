@@ -632,6 +632,10 @@ pub struct Prefs {
     /// ("Doctor Who (1963)" for the one of 2005). Not kept.
     #[serde(skip)]
     pub year: Option<i32>,
+    /// The year the season searched ended: a release that says a later one is another show of
+    /// its name ("Doctor Who 2005" for the one of 1963). Not kept.
+    #[serde(skip)]
+    pub last_year: Option<i32>,
     /// How long the season's episodes are (minutes; TVmaze): with a release's size, its bit rate
     /// (how good its picture is). Not kept.
     #[serde(skip)]
@@ -661,6 +665,7 @@ impl Default for Prefs {
             titles: Vec::new(),
             names: Vec::new(),
             year: None,
+            last_year: None,
             runtime: None,
             allowed: Vec::new(),
         }
@@ -793,10 +798,11 @@ fn read_release(r: &Release, show: &str, season: u32, prefs: &Prefs) -> Info {
             info.show = Some(show.to_string());
         }
     } else if info.show.as_deref() == Some(show)
-        && let (Some(began), Some(said)) = (prefs.year, year_in_brackets(&r.title))
-        && said + 1 < began
+        && let Some(said) = year_in(&r.title)
+        && (prefs.year.is_some_and(|began| said + 1 < began) || prefs.last_year.is_some_and(|ended| said > ended + 1))
     {
-        // a year before the show began: another show of its name ("Doctor Who (1963)")
+        // a year before the show began, or after the season ended: another show of its name
+        // ("Doctor Who (1963)" for the one of 2005, "Doctor Who 2005" for the one of 1963)
         info.show = None;
     }
     if info.show.as_deref() == Some(show) && info.season.is_none() {
@@ -805,10 +811,20 @@ fn read_release(r: &Release, show: &str, season: u32, prefs: &Prefs) -> Info {
     info
 }
 
-/// The first year in brackets in a name ("Show (2005) S01", "Show [2017-2020]": 2005, 2017).
-fn year_in_brackets(name: &str) -> Option<i32> {
-    static YEAR: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"[(\[]\s*((?:19|20)\d{2})\s*(?:[)\]]|[-–,/ ])").unwrap());
-    YEAR.captures(name)?[1].parse().ok()
+/// Whether a torrent has fewer files than the episodes wanted (said by the source): no whole
+/// season then. (More files say nothing: subtitles, samples, pictures go with the episodes.)
+fn too_few_files(r: &Release, wanted: &[u32]) -> bool {
+    r.files.is_some_and(|f| f > 0 && (f as usize) < wanted.len().max(2))
+}
+
+/// The year a name says of its show: in brackets ("Show (2005) S01", "Show [2017-2020]") or right
+/// after its name ("Doctor.Who.2005.S01"); 2005, 2017.
+fn year_in(name: &str) -> Option<i32> {
+    static YEAR: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)[(\[*]\s*((?:19|20)\d{2})\s*(?:[)\]*]|[-–,/ ])|[ .]((?:19|20)\d{2})[ .]+(?:s\d{1,2}|season|complete)").unwrap()
+    });
+    let c = YEAR.captures(name)?;
+    c.get(1).or(c.get(2))?.as_str().parse().ok()
 }
 
 /// The releases that are this show's season (one of `wanted`, or the whole season), in an
@@ -834,7 +850,7 @@ pub fn candidates(found: &[Release], show: &str, original: Option<&str>, season:
                 let s = norm(s);
                 s == show_n || s.trim_start_matches("the ") == show_n.trim_start_matches("the ")
             });
-            let episodes_ok = info.is_season_pack() || info.episodes.iter().any(|e| wanted.contains(e));
+            let episodes_ok = (info.is_season_pack() && !too_few_files(r, wanted)) || info.episodes.iter().any(|e| wanted.contains(e));
             let avoided = info.group.as_deref().is_some_and(|g| prefs.avoided_groups.iter().any(|a| a.eq_ignore_ascii_case(g)));
             let count = if info.is_season_pack() { wanted.len().max(1) as i64 * info.season_count().unwrap_or(1) as i64 } else { info.episodes.len().max(1) as i64 };
             let real_size = r.size <= 0 || r.size / 1_000_000 >= least_mb(quality) * count;
@@ -866,6 +882,9 @@ pub fn why_not(r: &Release, show: &str, original: Option<&str>, season: u32, wan
     }
     if !info.has_season(season) {
         return Some(format!("season read as {:?} {:?}", info.season, info.seasons));
+    }
+    if info.is_season_pack() && too_few_files(r, wanted) {
+        return Some(format!("{} files: no whole season", r.files.unwrap_or(0)));
     }
     if !(info.is_season_pack() || info.episodes.iter().any(|e| wanted.contains(e))) {
         return Some(format!("episodes {:?} not wanted", info.episodes));
@@ -1478,8 +1497,12 @@ mod cut_names {
         let who = Prefs { year: Some(2005), ..Prefs::default() };
         assert_eq!(read_release(&trusted_not("Doctor Who (1963) Season 1 Complete 1080p"), "Doctor Who", 1, &who).show, None);
         assert_eq!(read_release(&trusted_not("Doctor Who (2005) S01 1080p BluRay x265"), "Doctor Who", 1, &who).show.as_deref(), Some("Doctor Who"));
+        // after the season searched ended: another show
+        let classic = Prefs { year: Some(1963), last_year: Some(1964), ..Prefs::default() };
+        assert_eq!(read_release(&trusted_not("Doctor.Who.2005.S01.1080p.BluRay.x265"), "Doctor Who", 1, &classic).show, None);
+        assert_eq!(read_release(&trusted_not("Doctor Who (1963) Season 1 Complete"), "Doctor Who", 1, &classic).show.as_deref(), Some("Doctor Who"));
         // a later season's year is no other show
-        let sev = Prefs { year: Some(2022), ..Prefs::default() };
+        let sev = Prefs { year: Some(2022), last_year: Some(2025), ..Prefs::default() };
         assert_eq!(read_release(&trusted_not("Rozdzielenie / Severance (2025) [S02E10] [1080p]"), "Severance", 2, &sev).show.as_deref(), Some("Severance"));
         // several episodes listed
         let m = read_for("Monk 8x12 8x13 HDTV DVB Spanish", Some("Monk"), &[]);
@@ -1509,6 +1532,13 @@ mod cut_names {
         let c = candidates(std::slice::from_ref(&r), "12 12 12", None, 1, &[1, 2], &prefs);
         assert_eq!(c.len(), 1);
         assert!(c[0].info.is_season_pack());
+        // of fewer files than the episodes wanted: no whole season; more: may be
+        r.files = Some(1);
+        assert!(candidates(std::slice::from_ref(&r), "12 12 12", None, 1, &[1, 2], &prefs).is_empty());
+        r.files = Some(7);
+        assert!(candidates(std::slice::from_ref(&r), "12 12 12", None, 1, &[1, 2, 3, 4, 5, 6, 7, 8], &prefs).is_empty());
+        r.files = Some(20);
+        assert_eq!(candidates(std::slice::from_ref(&r), "12 12 12", None, 1, &[1, 2, 3, 4, 5, 6, 7, 8], &prefs).len(), 1);
     }
 
     #[test]

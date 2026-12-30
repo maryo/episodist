@@ -50,6 +50,9 @@ pub struct Release {
     pub tvdb_id: Option<i64>,
     #[serde(default)]
     pub tv_maze_id: Option<i64>,
+    /// How many files the torrent has (0 or none: not said)
+    #[serde(default)]
+    pub files: Option<i64>,
     /// The source said it is the wanted show (by its ID): it is, whatever its name
     #[serde(default)]
     pub of_show: bool,
