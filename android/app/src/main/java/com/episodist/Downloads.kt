@@ -152,7 +152,8 @@ private fun GroupCard(pc: Pc, g: Group) {
                         val target = j.targets.getOrNull(i) ?: ""
                         val name = target.substringAfterLast('\\').substringAfterLast('/').ifEmpty { stringResource(R.string.episode_n, k.episode) }
                         val file = s?.files?.firstOrNull { it.first.startsWith(target) && target.isNotEmpty() }
-                        val playable = s?.playable?.any { it.startsWith(target) && target.isNotEmpty() } == true
+                        // (done: plays, whole)
+                        val playable = j.status is Status.Done || s?.playable?.any { it.startsWith(target) && target.isNotEmpty() } == true
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Column(Modifier.weight(1f)) {
                                 Text(name, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
