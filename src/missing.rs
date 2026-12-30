@@ -124,7 +124,7 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
     // the ones before: one known not to be had whole (a release nobody shares) last; the
     // library's release (its group and resolution) first, the season not a mixture; more
     // episodes; enough seeders known, then not known, then too few; the resolutions wanted, in
-    // their order; from four stars the codec preferred, then the better picture (under four:
+    // their order (a weak one after a higher one with a very good picture); from four stars the codec preferred, then the better picture (under four:
     // the picture first); then as ranked (range, source, sound, groups, seeders)
     let library = if let SeasonSearch::Done { group, .. } = hunt { group.clone() } else { None };
     let place = |o: &SeasonOption| ranked.iter().position(|c| c.info.group.clone().unwrap_or_else(|| format!("={}", c.release.title)).eq_ignore_ascii_case(&o.group) && kind_of(c) == o.quality);
@@ -138,8 +138,20 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
             Some(_) => 2,
         };
         let quality = o.quality.split('|').next().unwrap_or("");
-        let resolution = prefs.qualities.iter().position(|q| q == quality).unwrap_or(usize::MAX);
         let stars = o.picture.map_or(0, |p| p.stars()) as i64;
+        // (the resolutions wanted first; a weak one of them, two stars or fewer, after a higher
+        // one not wanted with four stars or more: scaled down it looks better)
+        let wanted_list = if prefs.allowed.is_empty() { &prefs.qualities } else { &prefs.allowed };
+        let wanted = wanted_list.iter().position(|q| q == quality);
+        let rank = |q: &str| crate::release::QUALITIES.iter().position(|x| *x == q).unwrap_or(crate::release::QUALITIES.len());
+        let best_wanted = wanted_list.iter().map(|q| rank(q)).min().unwrap_or(crate::release::QUALITIES.len());
+        let higher = rank(quality) < best_wanted;
+        let resolution = match (wanted, higher) {
+            (Some(p), _) if stars >= 3 || o.picture.is_none() => (0, p),
+            (None, true) if stars >= 4 => (1, rank(quality)),
+            (Some(p), _) => (2, p),
+            _ => (3, rank(quality)),
+        };
         let codec = first.map_or(i64::MIN, |c| crate::release::codec_rank(&prefs.codecs, &c.info));
         let picture = if stars >= 4 { (0, -codec, -stars) } else { (1, -stars, -codec) };
         (dead, !ours, std::cmp::Reverse(o.count), enough, resolution, picture, place(o).unwrap_or(usize::MAX))
