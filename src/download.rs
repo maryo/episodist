@@ -309,8 +309,25 @@ fn pick_files(files: &[(String, i64)], show: &str, wanted: &[Wanted], languages:
     out
 }
 
-/// The .torrent of a link (Prowlarr's links may send to a magnet link instead).
+/// The magnet links Prowlarr's links led to lately (link → magnet, when): asked once (each costs
+/// the source a request), whether to see who shares a torrent or to download it.
+static MAGNETS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (Instant, String)>>> = std::sync::LazyLock::new(Default::default);
+
+/// The .torrent of a link (Prowlarr's links may send to a magnet link instead; one it sent to
+/// lately not asked again).
 fn fetch_torrent(url: &str) -> Result<Source> {
+    if let Some((_, m)) = MAGNETS.lock().unwrap().get(url).filter(|(t, _)| t.elapsed() < Duration::from_secs(3600)) {
+        return Ok(Source::Magnet(m.clone()));
+    }
+    let first = url.to_string();
+    let found = fetch_torrent_now(url)?;
+    if let Source::Magnet(m) = &found {
+        MAGNETS.lock().unwrap().insert(first, (Instant::now(), m.clone()));
+    }
+    Ok(found)
+}
+
+fn fetch_torrent_now(url: &str) -> Result<Source> {
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(60)).redirects(0).build();
     let mut url = url.to_string();
     for _ in 0..8 {
