@@ -63,6 +63,7 @@ impl Shared {
             // (paused before the downloader started again: still)
             paused: job.paused,
             targets: job.targets.iter().map(|t| t.stem.clone()).collect(),
+            size: 0,
         };
         let control = Arc::new(Control::default());
         Control::set(&control.pause, job.paused);
@@ -234,6 +235,7 @@ pub(crate) fn run() -> anyhow::Result<()> {
             // (done before the restart: shown done, not downloaded again)
             if done && let Some(e) = s.entries.last_mut() {
                 e.state.status = Status::Done;
+                e.state.size = e.job.size;
                 e.ended = Some(Instant::now());
             }
         }
@@ -595,6 +597,13 @@ fn run_job(shared: &Arc<Mutex<Shared>>, job: Job, control: Arc<Control>) {
             if !status.is_running() {
                 e.ended = Some(Instant::now());
             }
+            // (done: how big it was kept, for its season's progress with the others)
+            if matches!(status, Status::Done)
+                && let Status::Going(g) = &e.state.status
+            {
+                e.state.size = g.total;
+                e.job.size = g.total;
+            }
             e.state.status = status;
         }
         drop(s);
@@ -936,6 +945,7 @@ fn serve_request(stream: std::net::TcpStream, shared: &Arc<Mutex<Shared>>, metho
                             status: Status::Going(episodist::download::Progress { metadata: true, ..Default::default() }),
                             paused: false,
                             targets: j.targets.iter().map(|t| t.stem.clone()).collect(),
+                            size: 0,
                         });
                     }
                 }

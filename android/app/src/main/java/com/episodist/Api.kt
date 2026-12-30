@@ -38,7 +38,7 @@ sealed class Status {
 }
 
 /** A download (one release: its episodes). */
-data class Job(val keys: List<Key>, val show: String, val release: String, val status: Status, val paused: Boolean, val targets: List<String>)
+data class Job(val keys: List<Key>, val show: String, val release: String, val status: Status, val paused: Boolean, val targets: List<String>, val size: Long = 0)
 
 /** A show found on TVmaze. */
 data class Show(val id: Long, val name: String, val label: String)
@@ -299,7 +299,7 @@ object Api {
         val k = o.getJSONArray("keys")
         val keys = (0 until k.length()).map { j -> k.getJSONArray(j).let { Key(it.getLong(0), it.getInt(1), it.getInt(2)) } }
         val t = o.optJSONArray("targets") ?: JSONArray()
-        Job(keys, o.optString("show"), o.optString("release"), status(o.get("status")), o.optBoolean("paused"), (0 until t.length()).map { t.getString(it) })
+        Job(keys, o.optString("show"), o.optString("release"), status(o.get("status")), o.optBoolean("paused"), (0 until t.length()).map { t.getString(it) }, o.optLong("size"))
     }
 
     private fun status(s: Any): Status = when (s) {

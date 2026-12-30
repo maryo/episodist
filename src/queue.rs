@@ -33,9 +33,12 @@ pub struct Job {
     /// Paused by hand (kept: it stays paused when the downloader starts again)
     #[serde(default)]
     pub paused: bool,
-    /// Downloaded already (kept while others of its season go: shown done with them)
+    /// Downloaded already (kept while others of its season go: shown done with them), and how
+    /// big it was
     #[serde(default)]
     pub done: bool,
+    #[serde(default)]
+    pub size: i64,
 }
 
 /// How a job goes.
@@ -68,6 +71,9 @@ pub struct JobState {
     /// Where each episode goes (its path without the extension), as `keys`
     #[serde(default)]
     pub targets: Vec<PathBuf>,
+    /// How big its files were (done: what came, for a season's progress with the others)
+    #[serde(default)]
+    pub size: i64,
 }
 
 /// The process's folder (its queue, port, lock): beside the downloads' work folder.

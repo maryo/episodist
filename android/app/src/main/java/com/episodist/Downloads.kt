@@ -69,8 +69,10 @@ private fun GroupCard(pc: Pc, g: Group) {
     val failed = statuses.filterIsInstance<Status.Failed>().firstOrNull()
     val paused = g.jobs.filter { it.status.running }.let { r -> r.isNotEmpty() && r.all { it.paused } }
     val running = statuses.any { it.running }
-    val done = going.sumOf { it.done }
-    val total = going.sumOf { it.total }
+    // (the ones done count too: the season's progress, not only of what goes)
+    val doneSize = g.jobs.filter { it.status is Status.Done }.sumOf { it.size }
+    val done = going.sumOf { it.done } + doneSize
+    val total = going.sumOf { it.total } + doneSize
     val rateNow = going.sumOf { it.rate }
     val line = when {
         failed != null -> stringResource(R.string.failed, failed.why)
@@ -79,7 +81,7 @@ private fun GroupCard(pc: Pc, g: Group) {
         paused && going.isNotEmpty() && total > 0 -> "${size(done)}/${size(total)}"
         paused -> stringResource(R.string.paused)
         going.isNotEmpty() && going.all { it.metadata } -> stringResource(R.string.reading)
-        going.isNotEmpty() -> "${size(done)}/${size(total)}, ${rate(rateNow)}" + (if (g.jobs.size == 1) ", " + swarm(going[0]) else "")
+        going.isNotEmpty() -> (if (total > 0) "${done * 100 / total} %, " else "") + "${size(done)}/${size(total)}, ${rate(rateNow)}" + (if (g.jobs.size == 1) ", " + swarm(going[0]) else "")
         statuses.all { it is Status.Done } -> stringResource(R.string.done)
         statuses.all { it is Status.Cancelled } -> stringResource(R.string.cancelled)
         else -> statuses.filterIsInstance<Status.Retrying>().firstOrNull()?.let { stringResource(R.string.retrying, it.inSecs.toInt(), it.why) } ?: stringResource(R.string.waiting)

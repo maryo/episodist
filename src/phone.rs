@@ -258,6 +258,7 @@ fn download(c: &Config, body: &[u8]) -> Result<serde_json::Value, String> {
                     subtitles,
                     paused: false,
                     done: false,
+                    size: 0,
                 }),
             }
         }

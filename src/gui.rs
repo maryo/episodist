@@ -5129,6 +5129,7 @@ impl RenameWindow {
                             subtitles: Vec::new(),
                             paused: false,
                             done: false,
+                            size: 0,
                         };
                         out.push((root.clone(), job, show.clone()));
                     }
