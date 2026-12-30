@@ -120,9 +120,12 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
         let picture = (!rates.is_empty() && rates.len() == taken.len()).then(|| crate::release::Picture::of(rates.iter().sum::<f64>() / rates.len() as f64));
         out.push(SeasonOption { group: g, quality: kind, desc, count, per_episode, picture, seeders, several: taken.len() > 1, seeders_by, known_of, said });
     }
-    // more episodes first, then as ranked (an allowed quality, the preferences)
+    // more episodes first, then as ranked (an allowed quality, the preferences); the first one
+    // is the one chosen
     // (one known not to be had whole, a release of it nobody shares: last, shown still)
-    out.sort_by_key(|o| (o.seeders == Some(0), std::cmp::Reverse(o.count)));
+    // (then the library's group: the season's other episodes as they are)
+    let library = if let SeasonSearch::Done { group, .. } = hunt { group.clone() } else { None };
+    out.sort_by_key(|o| (o.seeders == Some(0), std::cmp::Reverse(o.count), !library.as_deref().is_some_and(|g| o.group.eq_ignore_ascii_case(g))));
     (out, ranked)
 }
 
@@ -171,25 +174,13 @@ pub fn option_has(c: &crate::release::Candidate, episode: u32) -> bool {
 
 /// The option taken for a season: chosen by hand, else what the choice took (its group and
 /// quality), else the first.
-pub fn season_option(hunt: &SeasonSearch, options: &[SeasonOption], picked: Option<&(String, String)>) -> Option<SeasonOption> {
-    use crate::release::Choice;
+pub fn season_option(_hunt: &SeasonSearch, options: &[SeasonOption], picked: Option<&(String, String)>) -> Option<SeasonOption> {
     if let Some((g, q)) = picked
         && let Some(o) = options.iter().find(|o| o.group == *g && o.quality == *q)
     {
         return Some(o.clone());
     }
-    // (what the choice took, unless its picture is poor: then the first offered, a good one
-    // when there is one)
-    if let SeasonSearch::Done { choice: Choice::Picked { pack, episodes, doubts, .. }, .. } = hunt
-        && !doubts.iter().any(|d| matches!(d, crate::release::Doubt::PoorPicture { .. }))
-    {
-        let c = pack.as_ref().or(episodes.first().map(|(_, c)| c));
-        if let Some(c) = c
-            && let Some(o) = options.iter().find(|o| same_option(c, &o.group, &o.quality))
-        {
-            return Some(o.clone());
-        }
-    }
+    // (the first offered: the options' order is the choice)
     options.first().cloned()
 }
 
@@ -310,10 +301,11 @@ pub fn search_seasons(
                         year: show.year(),
                         last_year,
                         aired: aired.clone(),
+                        group: groups.get(&season).cloned(),
                     };
                     let (options, ranked) = season_options(&looked, season, prefs);
                     let ask: Vec<Vec<crate::prowlarr::Release>> = options.iter().take(12).map(|o| option_releases(&looked, &ranked, o).into_iter().map(|(_, c)| c.release).collect()).collect();
-                    crate::swarm::ask_options(ask, std::time::Duration::from_secs(4));
+                    crate::swarm::ask_options(ask, std::time::Duration::from_secs(10));
                     let found_now = crate::swarm::apply(&found);
                     let mut choice = crate::release::choose(&found_now, &show.name, show.language.as_deref(), season, &numbers, prefs, groups.get(&season).map(String::as_str));
                     // nothing whole in an allowed quality: the best there is (said as a doubt)
@@ -323,7 +315,7 @@ pub fn search_seasons(
                             choice = any;
                         }
                     }
-                    tell(season, SeasonSearch::Done { missing, found, choice, show: show.name.clone(), language: show.language.clone(), names: names.clone(), year: show.year(), last_year, aired: aired.clone() });
+                    tell(season, SeasonSearch::Done { missing, found, choice, show: show.name.clone(), language: show.language.clone(), names: names.clone(), year: show.year(), last_year, aired: aired.clone(), group: groups.get(&season).cloned() });
                 }
                 Err(e) => tell(season, SeasonSearch::Failed(format!("{e:#}"))),
             }
@@ -378,6 +370,8 @@ pub enum SeasonSearch {
         last_year: Option<i32>,
         /// The show's episodes aired: (season, airdate)
         aired: Vec<(u32, String)>,
+        /// The group the season's episodes in the library came from (its options first)
+        group: Option<String>,
     },
     /// Nothing missing
     Complete,

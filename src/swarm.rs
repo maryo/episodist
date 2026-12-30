@@ -227,6 +227,7 @@ pub fn ask_options(options: Vec<Vec<Release>>, wait: Duration) {
         })
         .collect();
     let firsts: Vec<Release> = options.iter().take(SIDE_BY_SIDE).filter_map(|o| o.first().cloned()).collect();
+    let all: Vec<Release> = options.iter().flatten().cloned().collect();
     // (how many options known to be had: nothing to ask, or the first with seeders)
     let alive = std::sync::Arc::new(AtomicUsize::new(0));
     let running = std::sync::Arc::new(AtomicUsize::new(0));
@@ -284,8 +285,19 @@ pub fn ask_options(options: Vec<Vec<Release>>, wait: Duration) {
             });
         }
     });
+    // most of them waited for (`wait` at most: the ones no tracker answers go on in the
+    // background): each option's first, and the rest begun after them
     let start = Instant::now();
-    while start.elapsed() < wait && !firsts.iter().all(answered) {
+    let mut quiet_since: Option<Instant> = None;
+    while start.elapsed() < wait {
+        let busy = !firsts.iter().all(answered) || all.iter().any(|r| matches!(known(r), Some(Swarm::Asking) | Some(Swarm::Met { done: false, .. })));
+        // (none asked for a moment: the next ones begin then, or all is done)
+        match (busy, quiet_since) {
+            (true, _) => quiet_since = None,
+            (false, None) => quiet_since = Some(Instant::now()),
+            (false, Some(t)) if t.elapsed() >= Duration::from_millis(700) => break,
+            _ => {}
+        }
         std::thread::sleep(Duration::from_millis(250));
     }
 }

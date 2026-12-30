@@ -114,12 +114,15 @@ fun ShowScreen(pc: Pc, show: Show, checkedAtFirst: Set<Int>, snackbar: SnackbarH
     val checked = remember { mutableStateMapOf<Int, Boolean>() }
     val options = remember { mutableStateMapOf<Int, Options?>() }
     val picked = remember { mutableStateMapOf<Int, Option>() }
+    // (the seasons whose option was picked by hand: kept; the others follow the PC's first)
+    val byHand = remember { mutableStateMapOf<Int, Boolean>() }
     val subtitles = remember { mutableStateMapOf<String, Boolean>() }
     var sending by remember { mutableStateOf(false) }
     val unreachable = stringResource(R.string.unreachable)
     val res = androidx.compose.ui.platform.LocalResources.current
     fun look(season: Int) {
         options[season] = null
+        byHand.remove(season)
         scope.launch {
             val o = runCatching { Api.options(pc, show.id, season) }.getOrElse { Options("failed", it.message ?: unreachable, emptyList(), emptyList()) }
             options[season] = o
@@ -134,7 +137,8 @@ fun ShowScreen(pc: Pc, show: Show, checkedAtFirst: Set<Int>, snackbar: SnackbarH
         Watcher.seasonOptions.collect { e ->
             if (e.id != show.id || options[e.season] == null) return@collect
             options[e.season] = e.options
-            picked[e.season]?.let { p -> e.options.options.firstOrNull { it.group == p.group && it.quality == p.quality }?.let { picked[e.season] = it } }
+            if (byHand[e.season] == true) picked[e.season]?.let { p -> e.options.options.firstOrNull { it.group == p.group && it.quality == p.quality }?.let { picked[e.season] = it } }
+            else e.options.options.firstOrNull { it.chosen }?.let { picked[e.season] = it }
         }
     }
     fun toggle(season: Int) {
@@ -194,7 +198,7 @@ fun ShowScreen(pc: Pc, show: Show, checkedAtFirst: Set<Int>, snackbar: SnackbarH
                             colors = rowColors(),
                             modifier = Modifier.toggleable(on, enabled = enabled, role = Role.Checkbox) { toggle(s.number) },
                         )
-                        if (on) Release(s.number, options[s.number], picked[s.number], { picked[s.number] = it }, { look(s.number) })
+                        if (on) Release(s.number, options[s.number], picked[s.number], { picked[s.number] = it; byHand[s.number] = true }, { look(s.number) })
                     }
                 }
             }
