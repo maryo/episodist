@@ -35,8 +35,18 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
+    /// The jobs as told: a show's in the episodes' order (whenever each was sent), the shows in
+    /// the order first queued.
     pub(crate) fn states(&self) -> Vec<JobState> {
-        self.entries.iter().map(|e| e.state.clone()).chain(self.preparing.iter().cloned()).collect()
+        let mut all: Vec<JobState> = self.entries.iter().map(|e| e.state.clone()).chain(self.preparing.iter().cloned()).collect();
+        let shows: Vec<String> = all.iter().map(|j| j.show.clone()).fold(Vec::new(), |mut v, s| {
+            if !v.contains(&s) {
+                v.push(s);
+            }
+            v
+        });
+        all.sort_by_key(|j| (shows.iter().position(|s| *s == j.show), j.keys.iter().map(|k| (k.1, k.2)).min()));
+        all
     }
 
     fn add(&mut self, job: Job) {
