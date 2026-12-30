@@ -57,6 +57,9 @@ pub struct Release {
     /// then what was learned, not the source's number.
     #[serde(default)]
     pub checked: Option<crate::swarm::Swarm>,
+    /// The seeders the source said (kept when `seeders` is what was learned, or not known)
+    #[serde(default)]
+    pub said: Option<i64>,
     /// The source said it is the wanted show (by its ID): it is, whatever its name
     #[serde(default)]
     pub of_show: bool,

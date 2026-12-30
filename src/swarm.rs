@@ -141,6 +141,7 @@ pub fn apply(found: &[Release]) -> Vec<Release> {
             }
             let s = known(&r);
             r.checked = s;
+            r.said = r.said.or(r.seeders);
             r.seeders = match s.and_then(|s| s.seeds()) {
                 Some(n) => Some(n),
                 None if believed(&r) => r.seeders,

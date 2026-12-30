@@ -722,10 +722,10 @@ impl Picture {
     /// From the bit rate over the ideal one.
     pub fn of(ratio: f64) -> Picture {
         match ratio {
-            r if r < 0.4 => Picture::Poor,
-            r if r < 0.6 => Picture::Fair,
-            r if r < 0.8 => Picture::Good,
-            r if r < 0.95 => Picture::VeryGood,
+            r if r < 0.35 => Picture::Poor,
+            r if r < 0.5 => Picture::Fair,
+            r if r < 0.7 => Picture::Good,
+            r if r < 0.9 => Picture::VeryGood,
             r if r <= 2.0 => Picture::Excellent,
             _ => Picture::NeedlesslyBig,
         }
@@ -770,14 +770,14 @@ impl Candidate {
 
     /// Its picture's bit rate over the ideal one (None: its size not known). A WEB-DL, the
     /// service's own stream, as sent in full (a 1080p one from 5 Mb/s, 0.625 of the ideal): at
-    /// least very good (0.8), as good as the service gives; better only by its own bit rate (a
+    /// least very good (0.7), as good as the service gives; better only by its own bit rate (a
     /// BluRay with more bits still beats it). A WEBRip, a stream encoded again: very good at most.
     pub fn picture_ratio(&self, runtime: Option<u32>) -> Option<f64> {
         let r = self.video_mbps(runtime)? / self.ideal_mbps();
         Some(match self.info.source {
-            Some("WEB-DL") => r.max(0.8 * (r / 0.625).min(1.0)),
+            Some("WEB-DL") => r.max(0.7 * (r / 0.625).min(1.0)),
             // (a stream encoded again: never better than what it was made of, very good at most)
-            Some("WEBRip") => r.min(0.94),
+            Some("WEBRip") => r.min(0.89),
             _ => r,
         })
     }
@@ -996,9 +996,9 @@ fn score(c: &Candidate, prefs: &Prefs, group: Option<&str>) -> Score {
     let seeders = c.release.seeders.unwrap_or(0);
     let picture = c.picture(prefs.runtime);
     let codec = codec_rank(&prefs.codecs, &c.info);
-    // a very good picture (four stars, 0.8 of the ideal) or better: the codec preferred first,
+    // a very good picture (four stars, 0.7 of the ideal) or better: the codec preferred first,
     // then the better picture; under it the better picture first
-    let very_good = picture >= 8;
+    let very_good = c.picture_ratio(prefs.runtime).is_some_and(|r| r >= 0.7);
     (
         // enough seeders known first, then not known (may come), then too few known
         match c.release.seeders {
@@ -1131,7 +1131,7 @@ pub fn ranked(found: &[Release], show: &str, original: Option<&str>, season: u32
 }
 
 /// Under this share of the ideal bit rate a picture is poor (two stars or fewer).
-const GOOD_PICTURE: f64 = 0.6;
+const GOOD_PICTURE: f64 = 0.5;
 
 /// Where a release stands before its resolution is looked at: 0 a good picture (or not known);
 /// 1 a resolution above every allowed one, with a good picture, in a dynamic range listed (a 4K

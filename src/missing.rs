@@ -45,6 +45,8 @@ pub struct SeasonOption {
     pub seeders_by: &'static str,
     /// Of its releases, how many have their seeders known ("partly": the rest not yet)
     pub known_of: (usize, usize),
+    /// The fewest seeders its source said (told when not known now: an old torrent's)
+    pub said: Option<i64>,
 }
 
 
@@ -111,10 +113,12 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
             None => by_of(&taken.iter().map(|t| crate::swarm::said_by(&t.release)).collect::<Vec<_>>()),
         };
         let known_of = (known.len(), taken.len());
+        // (not known: what the source said, old, told as such)
+        let said = if taken.iter().all(|t| t.release.said.is_some()) { taken.iter().filter_map(|t| t.release.said).min() } else { None };
         // how good its picture is: its releases' bit rates against the ideal one, on average
         let rates: Vec<f64> = taken.iter().filter_map(|t| t.picture_ratio(prefs.runtime)).collect();
         let picture = (!rates.is_empty() && rates.len() == taken.len()).then(|| crate::release::Picture::of(rates.iter().sum::<f64>() / rates.len() as f64));
-        out.push(SeasonOption { group: g, quality: kind, desc, count, per_episode, picture, seeders, several: taken.len() > 1, seeders_by, known_of });
+        out.push(SeasonOption { group: g, quality: kind, desc, count, per_episode, picture, seeders, several: taken.len() > 1, seeders_by, known_of, said });
     }
     // more episodes first, then as ranked (an allowed quality, the preferences)
     out.sort_by_key(|o| std::cmp::Reverse(o.count));

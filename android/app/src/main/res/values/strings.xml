@@ -90,4 +90,5 @@
     <string name="asking_seeders">asking for seeders…</string>
     <string name="seeders_unknown">seeders not known</string>
     <string name="checked_of">(%1$d of %2$d checked)</string>
+    <string name="said_old">as the source says, not checked (an old torrent)</string>
 </resources>
