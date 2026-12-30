@@ -151,7 +151,9 @@ fun ShowScreen(pc: Pc, show: Show, checkedAtFirst: Set<Int>, snackbar: SnackbarH
             settings = Api.settings(pc)
             settings?.languages?.forEach { subtitles[it] = true }
             seasons = Api.seasons(pc, show.id).second
-            for (s in checkedAtFirst) {
+            // (one season missing: checked, searched at once; several: none, each searched only
+            // when checked, so many seasons do not search all at once)
+            if (checkedAtFirst.size == 1) for (s in checkedAtFirst) {
                 checked[s] = true
                 look(s)
             }
