@@ -257,6 +257,7 @@ fn download(c: &Config, body: &[u8]) -> Result<serde_json::Value, String> {
                     imdb: show.externals.imdb.clone().unwrap_or_default(),
                     subtitles,
                     paused: false,
+                    done: false,
                 }),
             }
         }

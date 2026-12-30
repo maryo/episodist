@@ -33,6 +33,9 @@ pub struct Job {
     /// Paused by hand (kept: it stays paused when the downloader starts again)
     #[serde(default)]
     pub paused: bool,
+    /// Downloaded already (kept while others of its season go: shown done with them)
+    #[serde(default)]
+    pub done: bool,
 }
 
 /// How a job goes.

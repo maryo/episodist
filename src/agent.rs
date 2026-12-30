@@ -71,7 +71,24 @@ impl Shared {
 
     /// The queue kept: those running and those failed (tried again when the process starts).
     fn save(&self) {
-        queue::save(&self.entries.iter().filter(|e| e.state.status.is_running() || matches!(e.state.status, Status::Failed(_))).map(|e| e.job.clone()).collect::<Vec<_>>());
+        // (the done ones too while others of their season go: shown with them after a restart)
+        queue::save(
+            &self
+                .entries
+                .iter()
+                .filter(|e| e.state.status.is_running() || matches!(e.state.status, Status::Failed(_)) || (matches!(e.state.status, Status::Done) && self.season_going(&e.job)))
+                .map(|e| {
+                    let mut j = e.job.clone();
+                    j.done = matches!(e.state.status, Status::Done);
+                    j
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+
+    /// Whether others of a job's season (its show's) still go.
+    fn season_going(&self, job: &Job) -> bool {
+        self.entries.iter().any(|e| e.state.status.is_running() && e.job.show == job.show && e.job.keys.iter().any(|k| job.keys.iter().any(|j| j.0 == k.0 && j.1 == k.1)))
     }
 
     /// Failed jobs of these episodes tried again.
@@ -212,7 +229,13 @@ pub(crate) fn run() -> anyhow::Result<()> {
     {
         let mut s = shared.lock().unwrap();
         for job in queue::load() {
+            let done = job.done;
             s.add(job);
+            // (done before the restart: shown done, not downloaded again)
+            if done && let Some(e) = s.entries.last_mut() {
+                e.state.status = Status::Done;
+                e.ended = Some(Instant::now());
+            }
         }
     }
     // asked by the windows
@@ -525,7 +548,14 @@ fn next_ready(shared: &Arc<Mutex<Shared>>) -> Option<(Job, Arc<Control>)> {
         // (failed ones stay: tried again or cancelled by hand)
         let before = s.entries.len();
         // (cancelled ones: gone at once, as asked)
-        s.entries.retain(|e| matches!(e.state.status, Status::Failed(_)) || (!matches!(e.state.status, Status::Cancelled) && e.ended.is_none_or(|t| t.elapsed() < Duration::from_secs(600))));
+        // (done ones stay while others of their season go: the season shown whole)
+        let keep: Vec<bool> = s.entries.iter().map(|e| matches!(e.state.status, Status::Done) && s.season_going(&e.job)).collect();
+        let mut i = 0;
+        s.entries.retain(|e| {
+            let k = keep[i];
+            i += 1;
+            k || matches!(e.state.status, Status::Failed(_)) || (!matches!(e.state.status, Status::Cancelled) && e.ended.is_none_or(|t| t.elapsed() < Duration::from_secs(600)))
+        });
         if s.entries.len() != before {
             changed();
         }

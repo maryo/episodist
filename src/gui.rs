@@ -5128,6 +5128,7 @@ impl RenameWindow {
                             imdb,
                             subtitles: Vec::new(),
                             paused: false,
+                            done: false,
                         };
                         out.push((root.clone(), job, show.clone()));
                     }
