@@ -613,9 +613,9 @@ pub fn swarm_now(source: &Source, slow: Duration, seen: &dyn Fn(i64, i64, bool, 
             }
         }
         // (a tracker that knows seeds: enough; one that knows none: the DHT's peers asked too)
-        // (a tracker that knows none: DHT's peers five seconds more, no longer: in practice they
+        // (a tracker that knows none: DHT's peers fifteen seconds more, no longer: in practice they
         // have never had a seed when the trackers knew none; no tracker answering: all of `slow`)
-        let known_none = answered.is_some_and(|t| t.elapsed() >= Duration::from_secs(5)) && tracker.0 <= 0 && met.0 == 0;
+        let known_none = answered.is_some_and(|t| t.elapsed() >= Duration::from_secs(15)) && tracker.0 <= 0 && met.0 == 0;
         if answered.is_some_and(|t| t.elapsed() >= Duration::from_millis(1500)) && tracker.0 > 0 || known_none || start.elapsed() >= slow {
             break;
         }
