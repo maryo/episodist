@@ -326,10 +326,17 @@ pub fn read_titled(name: &str, titles: &[String]) -> Info {
 
     let rules = crate::parse::default_rules();
     let stem = name.trim_end_matches(".torrent");
-    let (show, season, episodes) = if let Some(e) = rules.parse_episode(stem, None, None) {
+    // (an episode without a season read in a season's name is a number of the show's name:
+    // "12.12.12.S01.1080p" is the season, not episode 12)
+    let episode = rules.parse_episode(stem, None, None);
+    let dir = rules.release_dir(stem);
+    let (show, season, episodes) = if let Some(e) = episode.filter(|e| e.season.is_some() || dir.is_none()) {
         (rules.show_from_filename(stem).map(|h| h.name), e.season, e.episodes)
-    } else if let Some((hint, s)) = rules.release_dir(stem) {
-        (Some(hint.name), Some(s), Vec::new())
+    } else if let Some((hint, s)) = dir {
+        // ("Show (2026) Season 1 S01": the season and year are no part of the name)
+        static TAIL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)(\s*(\(\d{4}\)|season\s*\d+|s\d{1,2}))+\s*$").unwrap());
+        let name = TAIL.replace(&hint.name, "").trim().to_string();
+        (Some(if name.is_empty() { hint.name } else { name }), Some(s), Vec::new())
     } else if let Some(c) = SEASON_WORDS.captures(stem) {
         // "The Show - Season 1 (Complete)"
         let show = c.name("show").map(|m| m.as_str().trim_matches(|ch: char| !ch.is_alphanumeric()).to_string()).filter(|s| !s.is_empty());
@@ -1109,6 +1116,16 @@ mod probe_season_word {
 mod cut_names {
     use super::*;
     use super::tests::rel;
+
+    #[test]
+    fn season_of_a_show_named_by_numbers() {
+        for n in ["12.12.12.S01.MULTi.VFF.AD.1080p.WEB.EAC3.5.1.Atmos.H264-FRQC", "12.12.12.S01.Complete.1080p.WEBRip.10Bit.DDP5.1.x265-NeoNoir", "12 12 12 (2026) Season 1 S01 (2160p ATVP WEB-DL x265 HEVC 10bit DDP 5.1 Vyndros)"] {
+            let i = read(n);
+            assert_eq!((i.show.as_deref(), i.season, i.is_season_pack()), (Some("12 12 12"), Some(1), true), "{n}");
+        }
+        let e = read("12.12.12.S01E05.1080p.WEBRip.10Bit.DDP5.1.x265-NeoNoir");
+        assert_eq!((e.show.as_deref(), e.season, e.episodes), (Some("12 12 12"), Some(1), vec![5]));
+    }
 
     #[test]
     fn group_before_a_bracket_cut_off() {
