@@ -27,6 +27,9 @@ pub struct Info {
     /// The show's name it starts with
     pub show: Option<String>,
     pub season: Option<u32>,
+    /// Several seasons in one ("S01-S03": 1 to 3; "Complete Series": 1 to `u32::MAX`), `season`
+    /// the first of them
+    pub seasons: Option<(u32, u32)>,
     /// Its episodes (empty: a whole season)
     pub episodes: Vec<u32>,
     /// Recorded in a cinema (CAM, TS…): never taken
@@ -126,6 +129,23 @@ impl Info {
 impl Info {
     pub fn is_season_pack(&self) -> bool {
         self.season.is_some() && self.episodes.is_empty()
+    }
+
+    /// Whether it is (or has) this season.
+    pub fn has_season(&self, season: u32) -> bool {
+        match self.seasons {
+            Some((a, b)) => (a..=b).contains(&season),
+            None => self.season == Some(season),
+        }
+    }
+
+    /// How many seasons it has (none known: 1; a complete series: not known, None).
+    pub fn season_count(&self) -> Option<u32> {
+        match self.seasons {
+            Some((_, u32::MAX)) => None,
+            Some((a, b)) => Some(b - a + 1),
+            None => Some(1),
+        }
     }
 }
 
@@ -229,6 +249,13 @@ fn with_groups_spelling(mut info: Info, prefs: &Prefs) -> Info {
 
 /// Reads a release's name, the season's episode titles known (see `Prefs::titles`).
 pub fn read_titled(name: &str, titles: &[String]) -> Info {
+    read_for(name, None, titles)
+}
+
+/// Reads a release's name of a show known (`show`: what is searched): the name that starts with
+/// it is that show, its numbers read only after it ("12.12.12.S01E05": episode 5, not 12;
+/// "Show [HDTV 720p][S01E06]"). A name that does not start with it is read as any.
+pub fn read_for(name: &str, show: Option<&str>, titles: &[String]) -> Info {
     let w = words(name);
     let has = |x: &str| w.iter().any(|y| y == x);
     let pair = |a: &str, b: &str| w.windows(2).any(|p| p[0] == a && p[1] == b);
@@ -326,6 +353,14 @@ pub fn read_titled(name: &str, titles: &[String]) -> Info {
 
     let rules = crate::parse::default_rules();
     let stem = name.trim_end_matches(".torrent");
+    if let Some(rest) = show.and_then(|s| after_show(stem, s, true)) {
+        let (season, seasons, episodes) = numbers(rest, false);
+        let ten_bit = has("10bit") || pair("10", "bit") || has("hi10p") || has("hdr") || has("hdr10") || has("dv");
+        let dolby_vision = has("dv") || has("dovi") || has("dolbyvision") || pair("dolby", "vision");
+        let hdr10 = has("hdr") || w.iter().any(|y| y.starts_with("hdr10"));
+        let show = show.map(str::to_string);
+        return Info { quality, source, codec, group, show, season, seasons, episodes, cam, dubbed, languages, multi, ten_bit, dolby_vision, hdr10 };
+    }
     // (an episode without a season read in a season's name is a number of the show's name:
     // "12.12.12.S01.1080p" is the season, not episode 12)
     let episode = rules.parse_episode(stem, None, None);
@@ -347,7 +382,202 @@ pub fn read_titled(name: &str, titles: &[String]) -> Info {
     let ten_bit = has("10bit") || pair("10", "bit") || has("hi10p") || has("hdr") || has("hdr10") || has("dv");
     let dolby_vision = has("dv") || has("dovi") || has("dolbyvision") || pair("dolby", "vision");
     let hdr10 = has("hdr") || w.iter().any(|y| y.starts_with("hdr10"));
-    Info { quality, source, codec, group, show, season, episodes, cam, dubbed, languages, multi, ten_bit, dolby_vision, hdr10 }
+    let seasons = None;
+    Info { quality, source, codec, group, show, season, seasons, episodes, cam, dubbed, languages, multi, ten_bit, dolby_vision, hdr10 }
+}
+
+/// What follows the show's name at a name's start (a site's or group's tag before it left out:
+/// "[Group] Show", "www.site.org - Show"): letters and digits compared alone, any case or
+/// accent ("Marvels.Agents.of.S.H.I.E.L.D." is "Marvel's Agents of S.H.I.E.L.D.", "Shogun" is
+/// "Shōgun", "and" is "&"); "The" may be left out. None: it does not start with it, or another
+/// show's name goes on after it ("Lost Girl S01" is not "Lost").
+fn after_show<'a>(name: &'a str, show: &str, strict: bool) -> Option<&'a str> {
+    let key = |s: &str| -> Vec<char> { deunicode::deunicode(&s.replace('&', " and ")).to_lowercase().chars().filter(char::is_ascii_alphanumeric).collect() };
+    let full = key(show);
+    let bare = show.trim().strip_prefix("The ").map(key).unwrap_or_default();
+    // where the name may start: its start, after tags in brackets, after "site - "
+    static LEAD: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^\s*(?:(?:\[[^\]]*\]|【[^】]*】)\s*-?\s*|(?:www\.)?[a-z0-9-]+\.(?:com|org|net|to|tv|cc|me|io|xyz|info|club|se|ws|nz|li|lol|mx)\s*-?\s*)+").unwrap()
+    });
+    let lead = LEAD.find(name).map_or(0, |m| m.end());
+    // and after another name of it ("Problem trzech ciał / 3 Body Problem", "Szōgun - Shōgun",
+    // "Yellowstone: 1923"): after " / ", " - ", ": ", " | " before the first number mark
+    static SPLIT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r" / | - | \| |: ").unwrap());
+    let mut starts = vec![0, lead];
+    starts.extend(SPLIT.find_iter(name).map(|m| m.end()).take(3));
+    for start in starts {
+        for want in [&full, &bare] {
+            if want.is_empty() {
+                continue;
+            }
+            let mut matched = 0;
+            let mut end = None;
+            let mut went_on = false;
+            for (i, c) in name[start..].char_indices() {
+                let k = key(&c.to_string());
+                if k.is_empty() {
+                    if matched == want.len() {
+                        end = Some(start + i);
+                        break;
+                    }
+                    continue;
+                }
+                if matched == want.len() {
+                    // ("The 100" in "1000-lb Sisters")
+                    went_on = true;
+                    break;
+                }
+                if !want[matched..].starts_with(&k) {
+                    break;
+                }
+                matched += k.len();
+            }
+            let end = match end {
+                Some(e) => e,
+                None if matched == want.len() && !went_on => name.len(),
+                None => continue,
+            };
+            let rest = &name[end..];
+            if strict && goes_on(rest) {
+                continue;
+            }
+            // after another name, only with its season or episode after it: "[SubsPlease]
+            // Dandadan - 24 (1080p)" is no "24"
+            if start > lead && start > 0 && numbers(rest, false) == (None, None, Vec::new()) {
+                continue;
+            }
+            return Some(rest);
+        }
+    }
+    None
+}
+
+/// Whether what follows a show's name is more of another show's name: a word before its season
+/// or episode that is none of what names say there ("Doctor Who 2005 S01", "The Office US S01",
+/// "Show (2026) [1080p]", "Show Complete Series", "Show Season 1" are not; "Lost Girl S01" is).
+fn goes_on(rest: &str) -> bool {
+    static BRACKETS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\[[^\]]*\]?|\([^)]*\)?|【[^】]*】?|\{[^}]*\}?").unwrap());
+    // (another name of it after a dash or slash: "Severance - Scissione - Stagione 02")
+    let t = rest.trim_start();
+    if t.starts_with("- ") || t.starts_with("/ ") || t.starts_with("| ") {
+        return false;
+    }
+    // only what is before the first bracket ("Severance (S01-S02) AV1", "Show [1080p]")
+    let plain = rest.split(['[', '(', '{', '【']).next().unwrap_or("");
+    let plain = BRACKETS.replace_all(plain, " ").replace("U.S.", "US").replace("U.K.", "UK");
+    const SAID: &[&str] = &[
+        "complete", "the", "series", "serie", "season", "seasons", "saison", "saisons", "staffel", "temporada", "temporadas", "stagione", "sezona", "seria", "collection",
+        "integrale", "full", "all", "box", "set", "boxset", "remastered", "extended", "uncut", "proper", "repack", "multi", "dual", "audio", "web", "webrip", "webdl",
+        "hdtv", "bluray", "dvd", "dvdrip", "bdrip", "ita", "eng", "fra", "ger", "spa", "esp", "cz", "czech", "english", "german", "french", "italian", "spanish",
+        "polish", "russian", "hindi", "korean", "japanese", "us", "uk", "au", "nz", "ca", "ova", "tv", "mini", "miniseries", "episode", "episodes", "ep", "part", "pt",
+        "vol", "volume", "chapter", "book", "sezon", "komplet", "sezony", "nf", "amzn", "atvp", "dsnp", "hmax", "max", "hulu", "pcok", "peacock", "netflix", "amazon", "hbo", "pmtp", "stan", "itvx", "bbc", "iplayer", "now", "skyshowtime", "crav", "it", "ru", "pl", "lektor", "napisy", "dubbing", "subs", "sub", "vostfr", "vf", "vff", "truefrench", "french", "latino", "castellano", "kompletni", "kompletní", "řada", "rada", "série", "díl", "dil", "x264", "x265", "h264", "h265", "hevc", "avc",
+    ];
+    for word in plain.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+        let l = word.to_lowercase();
+        // a season or episode mark, a number, a resolution: the name ended before it
+        if l.chars().next().is_some_and(|c| c.is_ascii_digit())
+            || (l.len() > 1 && (l.starts_with('s') || l.starts_with('e')) && l[1..].chars().next().is_some_and(|c| c.is_ascii_digit()))
+            || l.starts_with("se") && l[2..].chars().next().is_some_and(|c| c.is_ascii_digit())
+        {
+            return false;
+        }
+        if !SAID.contains(&l.as_str()) {
+            return true;
+        }
+        if ["season", "seasons", "series", "complete", "saison", "staffel", "temporada", "řada", "série", "serie", "episode", "ep", "sezon"].contains(&l.as_str()) || l.starts_with("cap") {
+            return false;
+        }
+    }
+    false
+}
+
+/// Season, seasons and episodes of what follows a show's name (" S01E05 1080p…", " (2026)
+/// Season 1 S01 (2160p…)", " S01-S03 Complete", " E01-E08"): (season, several seasons, episodes).
+fn numbers(rest: &str, whole: bool) -> (Option<u32>, Option<(u32, u32)>, Vec<u32>) {
+    let rules = crate::parse::default_rules();
+    // (no checksums: "[E61FB285]" is no episode 61)
+    static CRC: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"[\[(][0-9A-Fa-f]{8}[\])]").unwrap());
+    let n = crate::parse::normalize(&CRC.replace_all(rest, " "));
+    static SEASONS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(?:^|[^a-z0-9])(?:s|seasons?|series|s[ée]rie|[řr]ady?|staffel|saison|temporadas?|sezony?):? ?0*(?P<a>\d{1,2}) ?(?:-|to|až|&|and|a|\+|~) ?(?:s|season|series|s[ée]rie|staffel|saison)? ?0*(?P<b>\d{1,2})(?:[^0-9a-z]|$)").unwrap()
+    });
+    static COMPLETE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(?:^|[^a-z])(?:complete[ .-]*series|the[ .-]*complete[ .-]*collection|all[ .-]*seasons|integrale|kompletn[ií][ .-]*seri[aá]l|complete[ .-]*box[ .-]*set)(?:[^a-z]|$)").unwrap()
+    });
+    static RANGE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(?:^|[^a-z0-9])(?:s(?P<s>\d{1,2}) ?)?e(?P<a>\d{1,3}) ?- ?e?(?P<b>\d{1,3})(?:[^0-9a-z]|$)").unwrap()
+    });
+    static SEASON: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(?:^|[^a-z0-9])(?:s|season|series|s[ée]rie|[řr]ada|staffel|saison|temporada|stagione|sezona|sez[óo]na|sezon):? ?0*(?P<s>\d{1,3})(?:[^0-9a-z]|$)|(?:^|[^a-z0-9])0*(?P<t>\d{1,2})(?:st|nd|rd|th|\.)? (?:season|s[ée]rie|[řr]ada|staffel)(?:[^a-z]|$)").unwrap()
+    });
+    // "Season: 1 / Episodes: 1-8 of 8" (all: the season), "Season: 1-7 of 7", "Episodes: 3 of 8"
+    static OF: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)season: ?(?P<s>\d{1,3})(?: ?- ?(?P<s2>\d{1,3}))?(?: of \d+)?(?: / episodes?: ?(?P<a>\d{1,4})(?: ?- ?(?P<b>\d{1,4}))?(?: ?\((?P<u>\d+)\))?(?: of (?P<t>\d{1,4}))?)?").unwrap()
+    });
+    if let Some(c) = OF.captures(&n) {
+        let num = |k: &str| c.name(k).and_then(|m| m.as_str().parse::<u32>().ok());
+        let s = num("s").unwrap_or(1);
+        if let Some(s2) = num("s2").filter(|&b| b > s) {
+            return (Some(s), Some((s, s2)), Vec::new());
+        }
+        return match (num("a"), num("b"), num("t").or(num("u"))) {
+            (Some(1), Some(b), Some(t)) if b >= t => (Some(s), None, Vec::new()),
+            (Some(a), Some(b), _) if b > a => (Some(s), None, (a..=b).collect()),
+            (Some(a), None, _) => (Some(s), None, vec![a]),
+            _ => (Some(s), None, Vec::new()),
+        };
+    }
+    // "[Cap.102]": season 1, episode 2 (Spanish sites; "Cap.1012": season 10)
+    static CAP: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)cap[ .]?(?P<s>\d{1,2})(?P<e>\d{2})(?:[^0-9]|$)").unwrap());
+    if let Some(c) = CAP.captures(&n) {
+        return (c["s"].parse().ok(), None, vec![c["e"].parse().unwrap_or(0)]);
+    }
+    // several seasons
+    if let Some(c) = SEASONS.captures(&n) {
+        let (a, b): (u32, u32) = (c["a"].parse().unwrap_or(0), c["b"].parse().unwrap_or(0));
+        if b > a {
+            return (Some(a), Some((a, b)), Vec::new());
+        }
+    }
+    // "Season 1 2 3 4 5": seasons listed
+    static LIST: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)(?:^|[^a-z])seasons? ((?:\d{1,2} ){2,}\d{1,2})(?:[^0-9]|$)").unwrap());
+    if let Some(c) = LIST.captures(&n) {
+        let all: Vec<u32> = c[1].split(' ').filter_map(|x| x.parse().ok()).collect();
+        if let (Some(&a), Some(&b)) = (all.iter().min(), all.iter().max()) && b > a {
+            return (Some(a), Some((a, b)), Vec::new());
+        }
+    }
+    // "3x01-08", "3x01-3x08"
+    static XRANGE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)(?:^|[^a-z0-9])(?P<s>\d{1,2})x(?P<a>\d{2,3}) ?- ?(?:\d{1,2}x)?(?P<b>\d{2,3})(?:[^0-9a-z]|$)").unwrap());
+    if let Some(c) = XRANGE.captures(&n) {
+        let (a, b): (u32, u32) = (c["a"].parse().unwrap_or(0), c["b"].parse().unwrap_or(0));
+        if b > a && b - a < 100 {
+            return (c["s"].parse().ok(), None, (a..=b).collect());
+        }
+    }
+    // episodes from–to ("S01E01-08", "E01-E08")
+    if let Some(c) = RANGE.captures(&n) {
+        let (a, b): (u32, u32) = (c["a"].parse().unwrap_or(0), c["b"].parse().unwrap_or(0));
+        if b > a && b - a < 100 {
+            let season = c.name("s").and_then(|s| s.as_str().parse().ok()).or_else(|| SEASON.captures(&n).and_then(|c| c.name("s").or(c.name("t"))).and_then(|s| s.as_str().parse().ok()));
+            return (season, None, (a..=b).collect());
+        }
+    }
+    // (a whole name, its show's not cut off: a number alone may be the show's, "24 Godziny")
+    if let Some(e) = rules.parse_episode(&n, None, None).filter(|e| !whole || e.season.is_some()) {
+        // (an episode alone: its season said elsewhere, "Season 2 Episode 5" read above, "[S2] - 05")
+        let season = e.season.or_else(|| SEASON.captures(&n).and_then(|c| c.name("s").or(c.name("t"))).and_then(|s| s.as_str().parse().ok()));
+        return (season, None, e.episodes);
+    }
+    if let Some(c) = SEASON.captures(&n) {
+        return (c.name("s").or(c.name("t")).and_then(|s| s.as_str().parse().ok()), None, Vec::new());
+    }
+    // "Complete Series", or "COMPLETE" with no season said: every season
+    static ALONE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)(?:^|[^a-z])(?:complete|completa|komplet|kompletn[ií])(?:[^a-z]|$)").unwrap());
+    if COMPLETE.is_match(&n) || ALONE.is_match(&n) {
+        return (Some(1), Some((1, u32::MAX)), Vec::new());
+    }
+    (None, None, Vec::new())
 }
 
 static SEASON_WORDS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)^(?P<show>.*?)\b(?:season|série|serie|řada|staffel|saison)\s*(?P<s>\d{1,2})\b").unwrap());
@@ -515,17 +745,38 @@ impl Candidate {
     }
 }
 
-/// A release's name read; one the source paired with the show by its ID is the show whatever
-/// its name says ("hovno.1080p": of the season searched, the whole season when no episode read).
+/// A release's name read as of the show searched (see `read_for`). One the source paired with
+/// the show by its ID is the show whatever its name says ("hovno.1080p"); one of the show that
+/// says no season ("Show E05", "Show 1080p") is of the season searched (the whole season when no
+/// episode is read).
 fn read_release(r: &Release, show: &str, season: u32, prefs: &Prefs) -> Info {
-    let mut info = with_groups_spelling(read_titled(&r.title, &prefs.titles), prefs);
-    if r.of_show {
-        info.show = Some(show.to_string());
-        if info.season.is_none() {
-            info.season = Some(season);
+    let mut info = with_groups_spelling(read_for(&r.title, Some(show), &prefs.titles), prefs);
+    if info.show.as_deref() != Some(show) && r.of_show {
+        // the source says it is the show: so it is, when its name has the show's name (another
+        // of its names may go on: "24 heures chrono S01", "24 Godziny [Sezon:03]") and says a
+        // season, or says nothing of any show or number ("hovno 1080p"). A source may give the
+        // ID it was asked for to all it found ("Yomi no Tsugai - 24" for "24"): not those.
+        let (s, seasons, episodes) = numbers(&r.title, true);
+        if after_show(&r.title, show, false).is_some() && s.is_some() {
+            (info.season, info.seasons, info.episodes) = (s, seasons, episodes);
+            info.show = Some(show.to_string());
+        } else if info.show.is_none() && info.season.is_none() && info.episodes.is_empty() && s.is_none() && episodes.is_empty() && !bare_number(&r.title) {
+            info.show = Some(show.to_string());
         }
     }
+    if info.show.as_deref() == Some(show) && info.season.is_none() {
+        info.season = Some(season);
+    }
     info
+}
+
+/// Whether a name has a number alone before its brackets (its tags before it left out): an
+/// episode's, in a way not read ("Yomi no Tsugai - 24 (1080p)").
+fn bare_number(name: &str) -> bool {
+    static LEAD: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^\s*(?:\[[^\]]*\]\s*)+").unwrap());
+    let name = LEAD.replace(name, "");
+    let before = name.split(['[', '(', '{']).next().unwrap_or("");
+    before.split(|c: char| !c.is_alphanumeric()).any(|w| !w.is_empty() && w.len() <= 3 && w.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// The releases that are this show's season (one of `wanted`, or the whole season), in an
@@ -553,18 +804,18 @@ pub fn candidates(found: &[Release], show: &str, original: Option<&str>, season:
             });
             let episodes_ok = info.is_season_pack() || info.episodes.iter().any(|e| wanted.contains(e));
             let avoided = info.group.as_deref().is_some_and(|g| prefs.avoided_groups.iter().any(|a| a.eq_ignore_ascii_case(g)));
-            let count = if info.is_season_pack() { wanted.len().max(1) as i64 } else { info.episodes.len().max(1) as i64 };
+            let count = if info.is_season_pack() { wanted.len().max(1) as i64 * info.season_count().unwrap_or(1) as i64 } else { info.episodes.len().max(1) as i64 };
             let real_size = r.size <= 0 || r.size / 1_000_000 >= least_mb(quality) * count;
             (same_show
                 && info.sound_rank(&prefs.sounds, original).is_some()
-                && info.season == Some(season)
+                && info.has_season(season)
                 && episodes_ok
                 && !info.cam
                 && !avoided
                 && r.seeders.is_none_or(|s| s > 0)
                 && real_size
                 && prefs.qualities.iter().any(|q| q == quality))
-            .then_some(Candidate { per_episode: if r.size > 0 { r.size / count } else { 0 }, release: r.clone(), info })
+            .then_some(Candidate { per_episode: if r.size > 0 && info.season_count().is_some() { r.size / count } else { 0 }, release: r.clone(), info })
         })
         .collect()
 }
@@ -581,8 +832,8 @@ pub fn why_not(r: &Release, show: &str, original: Option<&str>, season: u32, wan
     }) {
         return Some(format!("show read as {:?}", info.show));
     }
-    if info.season != Some(season) {
-        return Some(format!("season read as {:?}", info.season));
+    if !info.has_season(season) {
+        return Some(format!("season read as {:?} {:?}", info.season, info.seasons));
     }
     if !(info.is_season_pack() || info.episodes.iter().any(|e| wanted.contains(e))) {
         return Some(format!("episodes {:?} not wanted", info.episodes));
@@ -599,7 +850,7 @@ pub fn why_not(r: &Release, show: &str, original: Option<&str>, season: u32, wan
     if r.seeders.is_some_and(|s| s <= 0) {
         return Some("no seeders".into());
     }
-    let count = if info.is_season_pack() { wanted.len().max(1) as i64 } else { info.episodes.len().max(1) as i64 };
+    let count = if info.is_season_pack() { wanted.len().max(1) as i64 * info.season_count().unwrap_or(1) as i64 } else { info.episodes.len().max(1) as i64 };
     if r.size > 0 && r.size / 1_000_000 < least_mb(quality) * count {
         return Some(format!("too small ({} MB)", r.size / 1_000_000));
     }
@@ -1132,6 +1383,78 @@ mod cut_names {
     use super::tests::rel;
 
     #[test]
+    fn names_of_a_show_known() {
+        // (name, show searched) → (show read is it, season, seasons, episodes)
+        let cases: &[(&str, &str, bool, Option<u32>, Option<(u32, u32)>, &[u32])] = &[
+            ("12.12.12.S01E05.1080p.WEBRip.10Bit.DDP5.1.x265-NeoNoir", "12 12 12", true, Some(1), None, &[5]),
+            ("12.12.12.S01.MULTi.VFF.AD.1080p.WEB.EAC3.5.1.Atmos.H264-FRQC", "12 12 12", true, Some(1), None, &[]),
+            ("12 12 12 (2026) Season 1 S01 (2160p ATVP WEB-DL x265 HEVC 10bit DDP 5.1 Vyndros)", "12 12 12", true, Some(1), None, &[]),
+            ("12 12 12 / (2026)(ENG)[1080p][S01-E3] HEVC", "12 12 12", true, Some(1), None, &[3]),
+            ("12 12 12 [HDTV 720p][S01E06][Cap.106]", "12 12 12", true, Some(1), None, &[6]),
+            ("12 12 12 / Season: 1 / Episodes: 1 of 8 [2026, USA, thriller, WEB-DL 1080p]", "12 12 12", true, Some(1), None, &[1]),
+            ("12.12.12.S01E06-07.1080p.ATVP.WEB-DL.ITA.ENG.DDP5.1.Atmos.H.265-G66", "12 12 12", true, Some(1), None, &[6, 7]),
+            ("12 12 12 S1-E7(2026) (ENG)[1080p][AVC]", "12 12 12", true, Some(1), None, &[7]),
+            ("1923 S01E03 1080p WEB H264-NTb", "1923", true, Some(1), None, &[3]),
+            ("1883 [HDTV 720p][Cap.104]", "1883", true, Some(1), None, &[4]),
+            ("Slow Horses [HDTV 1080p][Cap.602]", "Slow Horses", true, Some(6), None, &[2]),
+            ("1923 / 1923 / Season: 2 / Episodes: 1-7 of 7 [2025, USA, drama, western, WEB-DLRip]", "1923", true, Some(2), None, &[]),
+            ("Yellowstone: 1923 (2022) S01-S02 (1080p BluRay x265 10bit EAC3 5.1 Ghost) [QxR]", "1923", true, Some(1), Some((1, 2)), &[]),
+            ("The 100 S05E01 1080p WEB H264", "The 100", true, Some(5), None, &[1]),
+            ("The 100 Girlfriends Who Really Really Love You S03E07 1080p", "The 100", false, Some(3), None, &[7]),
+            ("1000-lb Sisters S09E04 1080p", "The 100", false, Some(9), None, &[4]),
+            ("Lost Girl S01E01 720p HDTV", "Lost", false, Some(1), None, &[1]),
+            ("Dark Matter 2024 S02E06 1080p WEB H264-CAKES", "Dark", false, Some(2), None, &[6]),
+            ("9-1-1 Lone Star S02E10 WEB x264-PHOENiX", "9-1-1", false, Some(2), None, &[10]),
+            ("Doctor Who 2005 S00E161 WEBRip x264-PHOENiX", "Doctor Who", true, Some(0), None, &[161]),
+            ("The Office US (2005) Season 1-9 S01-S09 (1080p Mixed x265 HEVC 10bit AAC 5 1 LION) REPACK [QxR]", "The Office", true, Some(1), Some((1, 9)), &[]),
+            ("[moon] The Office U.S. - Season 3 1080p WEBRip x264 AC3 MultiSubs", "The Office", true, Some(3), None, &[]),
+            ("The Office US Season 1 2 3 4 5 6 7 8 9 - threesixtyp", "The Office", true, Some(1), Some((1, 9)), &[]),
+            ("Friends.COMPLETE.S01-S10.iNTERNAL.MULTi.1080p.WEB.x264-N3TFL1X", "Friends", true, Some(1), Some((1, 10)), &[]),
+            ("Friends [Complete Series Boxset] UNCUT DVDRip XviD-SAiNTS-SiSO", "Friends", true, Some(1), Some((1, u32::MAX)), &[]),
+            ("Dark.NF.COMPLETE.German.1080p.WEBRip.DS4K.AV1.DDP.5.1-dAV1nci", "Dark", true, Some(1), Some((1, u32::MAX)), &[]),
+            ("Dark *2017-2020* [Sezon 01-03] [1080p WEB-DL H264 AC3 5 1-FT] [Lektor PL]", "Dark", true, Some(1), Some((1, 3)), &[]),
+            ("Dark 3x01-08 WEBRip XviD Ita Eng Deu Ac3 Earine", "Dark", true, Some(3), None, &[1, 2, 3, 4, 5, 6, 7, 8]),
+            ("Dark S02 E01-08 1080p NF WEB-DL Complete English DDP 5 1 H 264-Telly", "Dark", true, Some(2), None, &[1, 2, 3, 4, 5, 6, 7, 8]),
+            ("Monk 2002 Seasons 1 to 8 Complete Mixed x264 [i_c]", "Monk", true, Some(1), Some((1, 8)), &[]),
+            ("Defective Detective / Monk / Season: 1-8 of 8 / Episodes: 1-125 of 125 [2002-2009, USA]", "Monk", true, Some(1), Some((1, 8)), &[]),
+            ("Severance (S01-S02) AV1 O5.1 1080p 7RIP", "Severance", true, Some(1), Some((1, 2)), &[]),
+            ("Severance - Scissione - Stagione 02 (2025 ITA/ENG) [COMPLETA] [Pir8][1080p]", "Severance", true, Some(2), None, &[]),
+            ("Problem trzech ciał / 3 Body Problem (2024) S01E03 [PL.1080p.NF.WEB-DL.x264-SnOoP]", "3 Body Problem", true, Some(1), None, &[3]),
+            ("Szōgun - Shōgun *2024* [S01 E08] [Mini serial] [WEB-DL] [XviD] [Lektor PL]", "Shōgun", true, Some(1), None, &[8]),
+            ("Shogun.S01E04-05.WEB-DL.1080p.E-AC3-AC3.ITA.ENG.SUBS.S-K", "Shōgun", true, Some(1), None, &[4, 5]),
+            ("Marvels.Agents.of.S.H.I.E.L.D.S07E01.1080p.WEB.H264", "Marvel's Agents of S.H.I.E.L.D.", true, Some(7), None, &[1]),
+            ("24 Season 2 Episode 11 Day 2 6 00 p m -7 00 p m H265 1080p WEBRip EzzRips", "24", true, Some(2), None, &[11]),
+            ("[SubsPlease] Dandadan - 24 (1080p) [AD3DEA4E].mkv", "24", false, None, None, &[24]),
+            ("[SubsPlease] Sono Bisque Doll wa Koi wo Suru - 24 (1080p) [E61FB285].mkv", "24", false, None, None, &[24]),
+            ("The Last of Us 2x05 Feel Her Love 1080p.H265 Ita Eng AC3 5.1 Multisub", "The Last of Us", true, Some(2), None, &[5]),
+        ];
+        for &(name, show, is_it, season, seasons, episodes) in cases {
+            let i = read_for(name, Some(show), &[]);
+            assert_eq!(i.show.as_deref() == Some(show), is_it, "{name}: show {:?}", i.show);
+            if is_it {
+                assert_eq!((i.season, i.seasons, i.episodes.as_slice()), (season, seasons, episodes), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn paired_by_id_when_its_name_says_so() {
+        let prefs = Prefs::default();
+        let trusted = |t: &str| Release { title: t.into(), of_show: true, ..Default::default() };
+        // another of its names, its season said
+        let i = read_release(&trusted("24 heures chrono S05 Multi 1080p Web-Rip x265 AC3-Dam"), "24", 1, &prefs);
+        assert_eq!((i.show.as_deref(), i.season), (Some("24"), Some(5)));
+        let i = read_release(&trusted("24 Godziny (2001-2010) [720p] [BRRip] [H264] [Lektor PL] [Sezon:03]"), "24", 1, &prefs);
+        assert_eq!((i.show.as_deref(), i.season, i.episodes.len()), (Some("24"), Some(3), 0));
+        // nothing said: the season searched, whole
+        let i = read_release(&trusted("hovno 1080p WEB H264-NTb"), "24", 2, &prefs);
+        assert_eq!((i.show.as_deref(), i.season, i.is_season_pack()), (Some("24"), Some(2), true));
+        // another show's episode, given the ID it was asked for: not it
+        let i = read_release(&trusted("[SubsPlease] Yomi no Tsugai - 24 (1080p) [A228D407].mkv"), "24", 1, &prefs);
+        assert_ne!(i.show.as_deref(), Some("24"));
+    }
+
+    #[test]
     fn paired_by_id_whatever_its_name() {
         let mut r = rel("hovno 1080p WEB H264-NTb", 4000, 50);
         let prefs = Prefs::default();
@@ -1218,5 +1541,27 @@ mod cut_names {
         let order: Vec<String> = ranked(&found, "Show", Some("English"), 1, &[1, 2], &prefs).into_iter().filter_map(|c| c.info.group).collect();
         // (as good a picture: the codec first, then the source)
         assert_eq!(order, vec!["DEPTH", "BBB", "AAA"]);
+    }
+}
+
+#[cfg(test)]
+mod corpus {
+    /// Reads every name of a corpus (CORPUS: JSON lines of {show, title}) and writes what was
+    /// read (CORPUS_OUT), to look over by hand: `cargo test corpus -- --ignored`.
+    #[test]
+    #[ignore]
+    fn read_corpus() {
+        let (Ok(input), Ok(output)) = (std::env::var("CORPUS"), std::env::var("CORPUS_OUT")) else { return };
+        let mut out = String::new();
+        for line in std::fs::read_to_string(input).unwrap().lines() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            let (show, title) = (v["show"].as_str().unwrap(), v["title"].as_str().unwrap());
+            let r = super::Release { title: title.to_string(), of_show: v["kind"] == "tvsearch", ..Default::default() };
+            let i = super::read_release(&r, show, 1, &super::Prefs::default());
+            let g = super::read(title);
+            out.push_str(&serde_json::json!({"show": show, "title": title, "files": v["files"], "kind": v["kind"], "read_show": i.show, "season": i.season, "seasons": i.seasons, "episodes": i.episodes, "quality": i.quality, "group": i.group, "generic_show": g.show, "generic_season": g.season, "generic_episodes": g.episodes}).to_string());
+            out.push('\n');
+        }
+        std::fs::write(output, out).unwrap();
     }
 }

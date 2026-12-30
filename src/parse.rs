@@ -225,7 +225,10 @@ static TRAILING_YEAR: LazyLock<Regex> = LazyLock::new(|| re(r"^(?P<name>.+?) ?[(
 /// "Nocturne 2026 " → Nocturne (2026); "[Group] Show - " → Show
 fn show_hint_from_prefix(prefix: &str) -> Option<ShowHint> {
     let p = GROUP_TAG.replace(prefix.trim(), "");
-    let p = p.trim().trim_end_matches(['-', '(', '[', ',', ' ']).trim();
+    // tags in brackets after the name, but a year ("Show [HDTV 720p][", "Show / (2026)(ENG)[1080p]")
+    static TAIL_TAG: LazyLock<Regex> = LazyLock::new(|| re(r"(?:\s*(?:\[[^\]]*\]|\((?:[^)0-9][^)]*|\d{0,3}|\d{5,})\)|\[|\(|/|\|))+\s*$"));
+    let p = TAIL_TAG.replace(p.trim(), "");
+    let p = p.trim().trim_end_matches(['-', '(', '[', ',', ' ', '/', '|']).trim();
     if !p.chars().any(char::is_alphanumeric) {
         return None;
     }
