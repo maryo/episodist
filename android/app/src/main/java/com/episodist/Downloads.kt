@@ -157,9 +157,9 @@ private fun GroupCard(pc: Pc, g: Group) {
                                 // several torrents: each one's seeds and peers under its first episode
                                 // (one torrent: said once, above)
                                 // several torrents, under each one's first episode: its group when the
-                                // groups differ (one group: said above), its seeds and peers while it goes
+                                // groups differ (one group: said above), its seeds, peers and speed while it goes
                                 val group = if (g.jobs.map { groupOf(it.release) }.distinct().size > 1) groupOf(j.release) else null
-                                val people = if (s != null && !j.paused) swarm(s) else null
+                                val people = if (s != null && !j.paused) swarm(s) + (if (!s.metadata) ", " + rate(s.rate) else "") else null
                                 if (g.jobs.size > 1 && i == 0 && (group != null || people != null)) Text(
                                     listOfNotNull(group, people).joinToString(", "),
                                     style = MaterialTheme.typography.bodySmall,

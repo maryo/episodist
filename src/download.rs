@@ -890,6 +890,8 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
     // each one at its place ("….mkv.part"; a video playable already before, under its name),
     // the folders made; then only they are downloaded
     let mut playable: Vec<PathBuf> = Vec::new();
+    // of them, those that play now (their rest coming in time, or whole)
+    let mut plays_now: Vec<PathBuf> = Vec::new();
     for (i, to) in &picked {
         if let Some(dir) = to.parent() {
             std::fs::create_dir_all(dir)?;
@@ -1143,7 +1145,7 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
                     start_rate / 1e6,
                     rate / 1e6,
                     (f.size - ahead) >> 20,
-                    if playable.contains(to) { "playable" } else if unchecked.iter().any(|(j, _)| j == i) { "sound not checked yet" } else { "not yet" }
+                    if plays_now.contains(to) { "playable" } else if playable.contains(to) { "named, not playable now" } else if unchecked.iter().any(|(j, _)| j == i) { "sound not checked yet" } else { "not yet" }
                 ));
                 let _ = handle.post_download_queue();
                 let _ = handle.post_piece_availability();
@@ -1169,18 +1171,27 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
         // a video whose start and end are there (and its sound told, when asked), and whose
         // rest comes before playing from its start would get to it: under its name already, so
         // it can be played (a player or DMS reads what is there; what is not there yet would
-        // play as broken, so it must not be got to)
+        // play as broken, so it must not be got to). Whether it plays now told as it goes (its
+        // rest coming slower, it may not any more: told so, its name kept)
         for (i, to) in &picked {
-            if playable.contains(to) || !is_video(to) || to.exists() || unchecked.iter().any(|(j, _)| j == i) {
+            if !is_video(to) || unchecked.iter().any(|(j, _)| j == i) {
                 continue;
             }
             let f = &entries[*i as usize];
             if f.size <= 0 {
                 continue;
             }
+            // (whole: plays)
+            if have.get(*i as usize).is_some_and(|b| *b >= f.size) {
+                if playable.contains(to) && !plays_now.contains(to) {
+                    plays_now.push(to.clone());
+                }
+                continue;
+            }
             let (first, last) = ((f.offset / piece) as i32, ((f.offset + f.size - 1) / piece) as i32);
             let ends = (first..(first + 8).min(last + 1)).chain(last.saturating_sub(3).max(first)..=last);
             if !ends.into_iter().all(|p| handle.have_piece(p).unwrap_or(false)) {
+                plays_now.retain(|p| p != to);
                 continue;
             }
             // what is there from its start on, without a gap
@@ -1189,16 +1200,27 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
                 at += 1;
             }
             let ahead = ((at as i64) * piece - f.offset).clamp(0, f.size);
-            // how long it plays (its header; not told: as a usual episode)
-            if !lengths.contains_key(i) && let Some(m) = crate::sync::video_minutes(&part_of(to)) {
+            // how long it plays (its header, under either name; not told: as a usual episode)
+            if !lengths.contains_key(i) && let Some(m) = crate::sync::video_minutes(&part_of(to)).or_else(|| crate::sync::video_minutes(to)) {
                 lengths.insert(*i, m);
             }
             let seconds = lengths.get(i).copied().unwrap_or(45.0) * 60.0;
             // the rest comes in 80 % of the time it plays (a margin for a slower while), as fast
             // as its whole start has grown of late (not as all comes: in any order, it may leave
-            // the gap just ahead of the player)
-            let in_time = (f.size - ahead) as f64 <= 0.8 * start_rate.min(rate) * seconds;
-            if in_time && handle.rename_file(*i, &to.to_string_lossy()).is_ok() {
+            // the gap just ahead of the player); playing already, it stops only when the rest
+            // would not come even in the whole time (no flickering on a slower minute)
+            let left = (f.size - ahead) as f64;
+            let speed = start_rate.min(rate);
+            let in_time = left <= 0.8 * speed * seconds;
+            let still = plays_now.contains(to) && left <= speed * seconds;
+            if in_time || still {
+                if !plays_now.contains(to) {
+                    plays_now.push(to.clone());
+                }
+            } else {
+                plays_now.retain(|p| p != to);
+            }
+            if in_time && !playable.contains(to) && !to.exists() && handle.rename_file(*i, &to.to_string_lossy()).is_ok() {
                 remember_playable(to);
                 playable.push(to.clone());
             }
@@ -1332,7 +1354,7 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
                 peers: (s.num_peers - s.num_seeds).max(0),
                 metadata: false,
                 paused,
-                playable: playable.clone(),
+                playable: plays_now.iter().chain(playable.iter().filter(|p| !is_video(p))).cloned().collect(),
                 files: {
                     let have = handle.file_progress(true).unwrap_or_default();
                     picked.iter().map(|(i, to)| (to.clone(), have.get(*i as usize).copied().unwrap_or(0), files[*i as usize].1)).collect()
