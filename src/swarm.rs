@@ -47,8 +47,6 @@ const KEPT: Duration = Duration::from_secs(30 * 60);
 /// How long a torrent is asked at most (its trackers answer within seconds; DHT's peers take
 /// longer to meet).
 const SLOW: Duration = Duration::from_secs(30);
-/// How many options asked side by side, and how many to find that can be had.
-const SIDE_BY_SIDE: usize = 6;
 /// How many of an option's torrents asked at once (after its first).
 const PER_OPTION: usize = 4;
 
@@ -207,13 +205,12 @@ fn answered(r: &Release) -> bool {
 }
 
 /// Asks who shares the options' releases (each option its releases in the episodes' order), in
-/// the background, six options side by side: of each only those whose source's number may not be
-/// believed (old, few), one after another from its first, a few at once after the first; one
-/// with none ends the option (it cannot be had whole: nothing more asked of it). An option found
-/// dead: the next one asked in its place, until six are known to be had (or the options end).
-/// Waits `wait` at most for the first ones' answers (trackers answer in seconds).
+/// the background: of each only those whose source's number may not be believed (old, few); the
+/// options' first ones all at once (their trackers answer in seconds), then of those that can be
+/// had the rest, a few at once; one with none ends its option (it cannot be had whole: nothing
+/// more asked of it). Waits `wait` at most for most of them.
 pub fn ask_options(options: Vec<Vec<Release>>, wait: Duration) {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     let options: Vec<Vec<Release>> = options
         .into_iter()
         .map(|releases| {
@@ -226,25 +223,15 @@ pub fn ask_options(options: Vec<Vec<Release>>, wait: Duration) {
             todo
         })
         .collect();
-    let firsts: Vec<Release> = options.iter().take(SIDE_BY_SIDE).filter_map(|o| o.first().cloned()).collect();
+    let firsts: Vec<Release> = options.iter().filter_map(|o| o.first().cloned()).collect();
     let all: Vec<Release> = options.iter().flatten().cloned().collect();
-    // (how many options known to be had: nothing to ask, or the first with seeders)
-    let alive = std::sync::Arc::new(AtomicUsize::new(0));
-    let running = std::sync::Arc::new(AtomicUsize::new(0));
+    // every option side by side (its first alone: a dozen trackers asked at once, answering in
+    // seconds); the rest of those that can be had then
     std::thread::spawn(move || {
         for todo in options {
-            if alive.load(Ordering::Relaxed) >= SIDE_BY_SIDE {
-                break;
-            }
             if todo.is_empty() {
-                alive.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            while running.load(Ordering::Relaxed) >= SIDE_BY_SIDE {
-                std::thread::sleep(Duration::from_millis(300));
-            }
-            running.fetch_add(1, Ordering::Relaxed);
-            let (alive, running) = (alive.clone(), running.clone());
             std::thread::spawn(move || {
                 let dead = std::sync::Arc::new(AtomicBool::new(false));
                 let ask = |r: &Release, dead: &AtomicBool| {
@@ -263,7 +250,6 @@ pub fn ask_options(options: Vec<Vec<Release>>, wait: Duration) {
                 };
                 ask(&todo[0], &dead);
                 if known(&todo[0]).and_then(|s| s.seeds()).is_some_and(|n| n > 0) {
-                    alive.fetch_add(1, Ordering::Relaxed);
                     // the rest, a few at once, until one has none
                     let rest = std::sync::Arc::new(Mutex::new(std::collections::VecDeque::from(todo[1..].to_vec())));
                     let workers: Vec<_> = (0..PER_OPTION)
@@ -281,7 +267,6 @@ pub fn ask_options(options: Vec<Vec<Release>>, wait: Duration) {
                         let _ = w.join();
                     }
                 }
-                running.fetch_sub(1, Ordering::Relaxed);
             });
         }
     });

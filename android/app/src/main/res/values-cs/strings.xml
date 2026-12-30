@@ -86,10 +86,10 @@
     <string name="needlessly_big">zbytečně velký soubor</string>
     <string name="picture_fair">kvalita obrazu: ucházející</string>
     <string name="release_page">Stránka vydání u zdroje</string>
-    <string name="as_source_says">podle zdroje</string>
+    <string name="as_source_says">(neověřeno)</string>
     <string name="asking_seeders">ověřuji seedy…</string>
     <string name="seeders_unknown">seedy neznámé</string>
     <string name="checked_of">(ověřeno %1$d z %2$d)</string>
-    <string name="said_old">podle zdroje, neověřeno (starý torrent)</string>
+    <string name="said_old">(starý torrent)</string>
     <string name="checking_releases">Ověřuji dostupnost…</string>
 </resources>

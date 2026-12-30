@@ -5323,10 +5323,10 @@ impl RenameWindow {
                                 match (o.seeders, o.seeders_by) {
                                     (Some(n), "checked") => parts.push(seeders_text(n, o.several)),
                                     (Some(n), "partly") => parts.push(format!("{} ({} {} {} {})", seeders_text(n, o.several), tr("ověřeno", "checked"), o.known_of.0, tr("z", "of"), o.known_of.1)),
-                                    (Some(n), _) => parts.push(format!("{} {}", seeders_text(n, o.several), tr("podle zdroje", "as the source says"))),
+                                    (Some(n), _) => parts.push(format!("{} {}", seeders_text(n, o.several), tr("(neověřeno)", "(not checked)"))),
                                     (None, "asking") => parts.push(tr("ověřuji seedy…", "asking for seeders…").to_string()),
                                     (None, _) => parts.push(match o.said {
-                                        Some(n) => format!("{} {}", seeders_text(n, o.several), tr("podle zdroje, neověřeno (starý torrent)", "as the source says, not checked (an old torrent)")),
+                                        Some(n) => format!("{}? {}", seeders_text(n, o.several), tr("(starý torrent)", "(an old torrent)")),
                                         None => tr("seedy neznámé", "seeders not known").to_string(),
                                     }),
                                 }

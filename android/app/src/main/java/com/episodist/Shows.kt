@@ -366,7 +366,7 @@ private fun optionFacts(o: Option, of: Int): String {
         o.seedersBy == "asking" -> parts += stringResource(R.string.asking_seeders)
         o.said != null -> {
             val n = o.said.toInt()
-            parts += pluralStringResource(if (o.several) R.plurals.min_seeders_n else R.plurals.seeders_n, n, n) + " " + stringResource(R.string.said_old)
+            parts += pluralStringResource(if (o.several) R.plurals.min_seeders_n else R.plurals.seeders_n, n, n) + "? " + stringResource(R.string.said_old)
         }
         else -> parts += stringResource(R.string.seeders_unknown)
     }
