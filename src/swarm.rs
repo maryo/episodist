@@ -46,7 +46,7 @@ impl Swarm {
 const KEPT: Duration = Duration::from_secs(30 * 60);
 /// How long a torrent is asked at most (its trackers answer within seconds; DHT's peers take
 /// longer to meet).
-const SLOW: Duration = Duration::from_secs(15);
+const SLOW: Duration = Duration::from_secs(30);
 /// How many of an option's torrents asked at once (after its first).
 const PER_OPTION: usize = 4;
 
