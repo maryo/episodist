@@ -1089,7 +1089,7 @@ fn download_episodes(config: &Config, p: Option<&episodist::prowlarr::Prowlarr>,
         let (link, title) = (src[0].clone(), src[1].clone());
         let magnet = link.starts_with("magnet:").then(|| link.clone());
         let url = (!link.starts_with("magnet:")).then_some(link);
-        let r = prowlarr::Release { title, size: 0, seeders: None, leechers: None, magnet_url: magnet, download_url: url, info_hash: None, indexer: String::new(), publish_date: None, protocol: "torrent".into(), info_url: None };
+        let r = prowlarr::Release { title, size: 0, seeders: None, leechers: None, magnet_url: magnet, download_url: url, info_hash: None, indexer: String::new(), publish_date: None, protocol: "torrent".into(), info_url: None, ..Default::default() };
         vec![(r, wanted.clone())]
     } else {
         match take {

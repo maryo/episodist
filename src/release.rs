@@ -515,6 +515,19 @@ impl Candidate {
     }
 }
 
+/// A release's name read; one the source paired with the show by its ID is the show whatever
+/// its name says ("hovno.1080p": of the season searched, the whole season when no episode read).
+fn read_release(r: &Release, show: &str, season: u32, prefs: &Prefs) -> Info {
+    let mut info = with_groups_spelling(read_titled(&r.title, &prefs.titles), prefs);
+    if r.of_show {
+        info.show = Some(show.to_string());
+        if info.season.is_none() {
+            info.season = Some(season);
+        }
+    }
+    info
+}
+
 /// The releases that are this show's season (one of `wanted`, or the whole season), in an
 /// allowed quality, not avoided: the rest left out (another show, another season, a cinema
 /// recording, no seeders, too small to be real).
@@ -532,7 +545,7 @@ pub fn candidates(found: &[Release], show: &str, original: Option<&str>, season:
             None => true,
         })
         .filter_map(|r| {
-            let info = with_groups_spelling(read_titled(&r.title, &prefs.titles), prefs);
+            let info = read_release(r, show, season, prefs);
             let quality = info.quality?;
             let same_show = info.show.as_deref().is_some_and(|s| {
                 let s = norm(s);
@@ -559,7 +572,7 @@ pub fn candidates(found: &[Release], show: &str, original: Option<&str>, season:
 /// Why a release found is no candidate (None: it is one): for the log, to see what a source
 /// gives and what is left out.
 pub fn why_not(r: &Release, show: &str, original: Option<&str>, season: u32, wanted: &[u32], prefs: &Prefs) -> Option<String> {
-    let info = with_groups_spelling(read_titled(&r.title, &prefs.titles), prefs);
+    let info = read_release(r, show, season, prefs);
     let Some(quality) = info.quality else { return Some("no quality read".into()) };
     let show_n = norm(show);
     if !info.show.as_deref().is_some_and(|s| {
@@ -849,6 +862,7 @@ mod tests {
             publish_date: None,
             protocol: "torrent".into(),
             info_url: None,
+            ..Default::default()
         }
     }
 
@@ -1116,6 +1130,17 @@ mod probe_season_word {
 mod cut_names {
     use super::*;
     use super::tests::rel;
+
+    #[test]
+    fn paired_by_id_whatever_its_name() {
+        let mut r = rel("hovno 1080p WEB H264-NTb", 4000, 50);
+        let prefs = Prefs::default();
+        assert!(candidates(std::slice::from_ref(&r), "12 12 12", None, 1, &[1, 2], &prefs).is_empty());
+        r.of_show = true;
+        let c = candidates(std::slice::from_ref(&r), "12 12 12", None, 1, &[1, 2], &prefs);
+        assert_eq!(c.len(), 1);
+        assert!(c[0].info.is_season_pack());
+    }
 
     #[test]
     fn season_of_a_show_named_by_numbers() {

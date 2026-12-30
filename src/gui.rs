@@ -221,6 +221,7 @@ fn given_release(given: &Given) -> Result<(String, episodist::prowlarr::Release)
         publish_date: None,
         protocol: "torrent".into(),
         info_url: None,
+        ..Default::default()
     };
     match given {
         Given::File(p) => {

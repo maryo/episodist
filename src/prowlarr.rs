@@ -18,7 +18,7 @@ pub struct Prowlarr {
 }
 
 /// One result: what Prowlarr's search API says of a release.
-#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Release {
     #[serde(default)]
@@ -43,6 +43,16 @@ pub struct Release {
     pub protocol: String,
     #[serde(default)]
     pub info_url: Option<String>,
+    /// The show the source says the release is of, by its IDs (0 or none: not said)
+    #[serde(default)]
+    pub imdb_id: Option<i64>,
+    #[serde(default)]
+    pub tvdb_id: Option<i64>,
+    #[serde(default)]
+    pub tv_maze_id: Option<i64>,
+    /// The source said it is the wanted show (by its ID): it is, whatever its name
+    #[serde(default)]
+    pub of_show: bool,
 }
 
 /// What to look for: a show's episode (or a whole season: `episode` None), by its name and,
@@ -232,6 +242,14 @@ impl Prowlarr {
                 Some(episode) => add(of_episode(season, w.show, w.season, episode), &mut found),
             }
         }
+        // what the source pairs with the show's ID is the show, whatever its name
+        let imdb = w.imdb.and_then(|i| i.trim_start_matches("tt").parse::<i64>().ok());
+        let tvdb = w.tvdb.map(|t| t as i64);
+        let tvmaze = w.tvmaze.map(|t| t as i64);
+        let same = |ours: Option<i64>, theirs: Option<i64>| ours.is_some_and(|o| theirs == Some(o) && o > 0);
+        for r in &mut found {
+            r.of_show = same(imdb, r.imdb_id) || same(tvdb, r.tvdb_id) || same(tvmaze, r.tv_maze_id);
+        }
         found.sort_by_key(|x| std::cmp::Reverse(x.seeders.unwrap_or(-1)));
         Ok(found)
     }
@@ -266,7 +284,7 @@ mod tests {
 
     #[test]
     fn episode_out_of_a_season() {
-        let release = |t: &str| Release { title: t.into(), size: 0, seeders: None, leechers: None, magnet_url: None, download_url: None, info_hash: None, indexer: String::new(), publish_date: None, protocol: String::new(), info_url: None };
+        let release = |t: &str| Release { title: t.into(), size: 0, seeders: None, leechers: None, magnet_url: None, download_url: None, info_hash: None, indexer: String::new(), publish_date: None, protocol: String::new(), info_url: None, ..Default::default() };
         let list = vec![
             release("The Beverly Hillbillies - The Clampetts Meet Mrs. Drysdale S01 E04"),
             release("The Beverly Hillbillies - Getting Settled S01 E02"),
