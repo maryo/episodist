@@ -564,6 +564,20 @@ fn numbers(rest: &str, whole: bool) -> (Option<u32>, Option<(u32, u32)>, Vec<u32
         }
     }
     // (a whole name, its show's not cut off: a number alone may be the show's, "24 Godziny")
+    // episodes listed one by one ("8x12 8x13", "S01E01 S01E02"), of one season
+    static EACH: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\b(?:s(?P<s>\d{1,2}) ?e(?P<e>\d{1,3})|(?P<t>\d{1,2})x(?P<f>\d{2,3}))\b").unwrap());
+    let each: Vec<(u32, u32)> = EACH
+        .captures_iter(&n)
+        .filter_map(|c| Some((c.name("s").or(c.name("t"))?.as_str().parse().ok()?, c.name("e").or(c.name("f"))?.as_str().parse().ok()?)))
+        .collect();
+    if each.len() > 1 && each.iter().all(|(s, _)| *s == each[0].0) {
+        let mut episodes: Vec<u32> = each.iter().map(|(_, e)| *e).collect();
+        episodes.sort_unstable();
+        episodes.dedup();
+        if episodes.len() > 1 {
+            return (Some(each[0].0), None, episodes);
+        }
+    }
     if let Some(e) = rules.parse_episode(&n, None, None).filter(|e| !whole || e.season.is_some()) {
         // (an episode alone: its season said elsewhere, "Season 2 Episode 5" read above, "[S2] - 05")
         let season = e.season.or_else(|| SEASON.captures(&n).and_then(|c| c.name("s").or(c.name("t"))).and_then(|s| s.as_str().parse().ok()));
@@ -611,6 +625,13 @@ pub struct Prefs {
     /// group is looked for in them (an episode called like a group is no group). Not kept.
     #[serde(skip)]
     pub titles: Vec<String>,
+    /// The show's other names (TVmaze's): a release named so is it. Not kept.
+    #[serde(skip)]
+    pub names: Vec<String>,
+    /// The year the show began: a release that says an earlier one is another show of its name
+    /// ("Doctor Who (1963)" for the one of 2005). Not kept.
+    #[serde(skip)]
+    pub year: Option<i32>,
     /// How long the season's episodes are (minutes; TVmaze): with a release's size, its bit rate
     /// (how good its picture is). Not kept.
     #[serde(skip)]
@@ -638,6 +659,8 @@ impl Default for Prefs {
             min_seeders: 3,
             sure_seeders: 10,
             titles: Vec::new(),
+            names: Vec::new(),
+            year: None,
             runtime: None,
             allowed: Vec::new(),
         }
@@ -751,17 +774,41 @@ impl Candidate {
 /// episode is read).
 fn read_release(r: &Release, show: &str, season: u32, prefs: &Prefs) -> Info {
     let mut info = with_groups_spelling(read_for(&r.title, Some(show), &prefs.titles), prefs);
-    if info.show.as_deref() != Some(show) && r.of_show {
-        // the source says it is the show: so it is, whatever its name; its numbers read from
-        // the whole name (a number alone not taken: it may be the show's, "24 Godziny")
-        let (s, seasons, episodes) = numbers(&r.title, true);
-        (info.season, info.seasons, info.episodes) = (s, seasons, episodes);
-        info.show = Some(show.to_string());
+    // by another of its names ("Problem trzech ciał S01E03")
+    if info.show.as_deref() != Some(show) {
+        for name in &prefs.names {
+            let other = with_groups_spelling(read_for(&r.title, Some(name), &prefs.titles), prefs);
+            if other.show.as_deref() == Some(name.as_str()) {
+                info = Info { show: Some(show.to_string()), ..other };
+                break;
+            }
+        }
+    }
+    if r.of_show {
+        if info.show.as_deref() != Some(show) {
+            // the source says it is the show: so it is, whatever its name; its numbers read from
+            // the whole name (a number alone not taken: it may be the show's, "24 Godziny")
+            let (s, seasons, episodes) = numbers(&r.title, true);
+            (info.season, info.seasons, info.episodes) = (s, seasons, episodes);
+            info.show = Some(show.to_string());
+        }
+    } else if info.show.as_deref() == Some(show)
+        && let (Some(began), Some(said)) = (prefs.year, year_in_brackets(&r.title))
+        && said + 1 < began
+    {
+        // a year before the show began: another show of its name ("Doctor Who (1963)")
+        info.show = None;
     }
     if info.show.as_deref() == Some(show) && info.season.is_none() {
         info.season = Some(season);
     }
     info
+}
+
+/// The first year in brackets in a name ("Show (2005) S01", "Show [2017-2020]": 2005, 2017).
+fn year_in_brackets(name: &str) -> Option<i32> {
+    static YEAR: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"[(\[]\s*((?:19|20)\d{2})\s*(?:[)\]]|[-–,/ ])").unwrap());
+    YEAR.captures(name)?[1].parse().ok()
 }
 
 /// The releases that are this show's season (one of `wanted`, or the whole season), in an
@@ -1420,6 +1467,23 @@ mod cut_names {
                 assert_eq!((i.season, i.seasons, i.episodes.as_slice()), (season, seasons, episodes), "{name}");
             }
         }
+    }
+
+    #[test]
+    fn other_names_and_years() {
+        let trusted_not = |t: &str| Release { title: t.into(), ..Default::default() };
+        let prefs = Prefs { names: vec!["Problem trzech ciał".into()], year: Some(2024), ..Prefs::default() };
+        let i = read_release(&trusted_not("Problem.trzech.ciał.S01E03.PL.1080p.NF.WEB-DL.x264"), "3 Body Problem", 1, &prefs);
+        assert_eq!((i.show.as_deref(), i.season, i.episodes.as_slice()), (Some("3 Body Problem"), Some(1), &[3][..]));
+        let who = Prefs { year: Some(2005), ..Prefs::default() };
+        assert_eq!(read_release(&trusted_not("Doctor Who (1963) Season 1 Complete 1080p"), "Doctor Who", 1, &who).show, None);
+        assert_eq!(read_release(&trusted_not("Doctor Who (2005) S01 1080p BluRay x265"), "Doctor Who", 1, &who).show.as_deref(), Some("Doctor Who"));
+        // a later season's year is no other show
+        let sev = Prefs { year: Some(2022), ..Prefs::default() };
+        assert_eq!(read_release(&trusted_not("Rozdzielenie / Severance (2025) [S02E10] [1080p]"), "Severance", 2, &sev).show.as_deref(), Some("Severance"));
+        // several episodes listed
+        let m = read_for("Monk 8x12 8x13 HDTV DVB Spanish", Some("Monk"), &[]);
+        assert_eq!((m.season, m.episodes.as_slice()), (Some(8), &[12, 13][..]));
     }
 
     #[test]

@@ -47,9 +47,11 @@ pub struct SeasonOption {
 /// looked for in them).
 pub fn search_prefs(prefs: &crate::release::Prefs, hunt: &SeasonSearch) -> crate::release::Prefs {
     let mut p = prefs.clone();
-    if let SeasonSearch::Done { missing, .. } = hunt {
+    if let SeasonSearch::Done { missing, names, year, .. } = hunt {
         p.titles = missing.iter().map(|m| m.title.clone()).filter(|t| !t.trim().is_empty()).collect();
         p.runtime = usual_runtime(missing);
+        p.names = names.clone();
+        p.year = *year;
     }
     p
 }
@@ -197,6 +199,8 @@ pub fn search_seasons(
         };
         let today = crate::plan::days_ago(0);
         let mut sources: Option<Result<usize, String>> = None;
+        // (its other names: asked of TVmaze once, when a season is searched)
+        let mut names_asked: Option<Vec<String>> = None;
         for &season in seasons {
             let have = present.get(&season).cloned().unwrap_or_default();
             let missing: Vec<MissingEpisode> = episodes
@@ -241,12 +245,15 @@ pub fn search_seasons(
                 season,
                 episode: (numbers.len() == 1).then(|| numbers[0]),
             };
+            let names = names_asked.get_or_insert_with(|| client.akas(show.id)).clone();
             match p.find_episode(&w) {
                 Ok(found) => {
                     // (the season's episode titles: cut out of names before a known group is looked for)
                     let mut titled = prefs.clone();
                     titled.titles = missing.iter().map(|m| m.title.clone()).filter(|t| !t.trim().is_empty()).collect();
                     titled.runtime = usual_runtime(&missing);
+                    titled.names = names.clone();
+                    titled.year = show.year();
                     let prefs = &titled;
                     // in the log: what the sources gave, and why each is left out (any quality)
                     let loose = crate::release::any_quality(prefs);
@@ -263,7 +270,7 @@ pub fn search_seasons(
                             choice = any;
                         }
                     }
-                    tell(season, SeasonSearch::Done { missing, found, choice, show: show.name.clone(), language: show.language.clone() });
+                    tell(season, SeasonSearch::Done { missing, found, choice, show: show.name.clone(), language: show.language.clone(), names: names.clone(), year: show.year() });
                 }
                 Err(e) => tell(season, SeasonSearch::Failed(format!("{e:#}"))),
             }
@@ -295,7 +302,16 @@ pub enum SeasonSearch {
     /// Done: the missing episodes, all releases found, what is chosen of them
     /// Done: the missing episodes, all releases found, what is chosen of them; the show's
     /// name and language (to rank them again)
-    Done { missing: Vec<MissingEpisode>, found: Vec<crate::prowlarr::Release>, choice: crate::release::Choice, show: String, language: Option<String> },
+    Done {
+        missing: Vec<MissingEpisode>,
+        found: Vec<crate::prowlarr::Release>,
+        choice: crate::release::Choice,
+        show: String,
+        language: Option<String>,
+        /// The show's other names (TVmaze's) and the year it began: to know its releases by
+        names: Vec<String>,
+        year: Option<i32>,
+    },
     /// Nothing missing
     Complete,
     Failed(String),

@@ -238,6 +238,22 @@ impl Client {
     pub fn episodes(&self, id: u64) -> Result<Vec<Episode>> {
         self.get(&format!("/shows/{id}/episodes"))
     }
+
+    /// Its other names (in other countries, "Problem trzech ciał"; none known: empty).
+    pub fn akas(&self, id: u64) -> Vec<String> {
+        #[derive(Deserialize)]
+        struct Aka {
+            name: String,
+        }
+        let akas: Vec<Aka> = self.get(&format!("/shows/{id}/akas")).unwrap_or_default();
+        let mut names: Vec<String> = Vec::new();
+        for a in akas {
+            if !a.name.trim().is_empty() && !names.contains(&a.name) {
+                names.push(a.name);
+            }
+        }
+        names
+    }
 }
 
 const HOUR: u64 = 3600;
