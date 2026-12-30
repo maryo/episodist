@@ -759,8 +759,8 @@ impl Picture {
 }
 
 impl Candidate {
-    /// Its picture's bit rate, as H.264 would need for the same (H.265 about 1.6 times fewer
-    /// bits, AV1 about 2 times), Mb/s: its size an episode over the episode's length, less what
+    /// Its picture's bit rate, as H.264 would need for the same (H.265 about 1.5 times fewer
+    /// bits, 1.65 when 10-bit, AV1 about 2 times), Mb/s: its size an episode over the episode's length, less what
     /// its sound tracks besides the first take (several: about 0.7 Mb/s each, a 5.1 track).
     /// None: its size not known.
     pub fn video_mbps(&self, runtime: Option<u32>) -> Option<f64> {
@@ -775,7 +775,9 @@ impl Candidate {
         Some(
             video
                 * match self.info.codec {
-                    Some("H.265") => 1.6,
+                    // (10-bit, said: a little more saved; not said or 8-bit: less)
+                    Some("H.265") if self.info.ten_bit => 1.65,
+                    Some("H.265") => 1.5,
                     Some("AV1") => 2.0,
                     _ => 1.0,
                 },
