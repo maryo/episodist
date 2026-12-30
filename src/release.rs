@@ -484,7 +484,8 @@ fn goes_on(rest: &str) -> bool {
         if !SAID.contains(&l.as_str()) {
             return true;
         }
-        if ["season", "seasons", "series", "complete", "saison", "staffel", "temporada", "řada", "série", "serie", "episode", "ep", "sezon"].contains(&l.as_str()) || l.starts_with("cap") {
+        // (a word names say after the name: the name ended; "The" may begin "The Complete…")
+        if l != "the" {
             return false;
         }
     }
@@ -510,6 +511,12 @@ fn numbers(rest: &str, whole: bool) -> (Option<u32>, Option<(u32, u32)>, Vec<u32
     static SEASON: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"(?i)(?:^|[^a-z0-9])(?:s|season|series|s[ée]rie|[řr]ada|staffel|saison|temporada|stagione|sezona|sez[óo]na|sezon):? ?0*(?P<s>\d{1,3})(?:[^0-9a-z]|$)|(?:^|[^a-z0-9])0*(?P<t>\d{1,2})(?:st|nd|rd|th|\.)? (?:season|s[ée]rie|[řr]ada|staffel)(?:[^a-z]|$)").unwrap()
     });
+    // "Show - 1140 (1080p)", "Show - 05v2 [1080p]": an episode counted from the show's first
+    // (the season not said)
+    static ABSOLUTE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^\s*-\s*(?P<e>\d{1,4})(?:v\d)?(?:\s|$)").unwrap());
+    if !whole && let Some(c) = ABSOLUTE.captures(&n) {
+        return (None, None, vec![c["e"].parse().unwrap_or(0)]);
+    }
     // "Season: 1 / Episodes: 1-8 of 8" (all: the season), "Season: 1-7 of 7", "Episodes: 3 of 8"
     static OF: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"(?i)season: ?(?P<s>\d{1,3})(?: ?- ?(?P<s2>\d{1,3}))?(?: of \d+)?(?: / episodes?: ?(?P<a>\d{1,4})(?: ?- ?(?P<b>\d{1,4}))?(?: ?\((?P<u>\d+)\))?(?: of (?P<t>\d{1,4}))?)?").unwrap()
@@ -636,6 +643,10 @@ pub struct Prefs {
     /// its name ("Doctor Who 2005" for the one of 1963). Not kept.
     #[serde(skip)]
     pub last_year: Option<i32>,
+    /// The show's episodes aired, (season, airdate "2024-03-21"): how many episodes a pack has
+    /// (a season, several, every season up to when it was published). Not kept.
+    #[serde(skip)]
+    pub aired: Vec<(u32, String)>,
     /// How long the season's episodes are (minutes; TVmaze): with a release's size, its bit rate
     /// (how good its picture is). Not kept.
     #[serde(skip)]
@@ -666,6 +677,7 @@ impl Default for Prefs {
             names: Vec::new(),
             year: None,
             last_year: None,
+            aired: Vec::new(),
             runtime: None,
             allowed: Vec::new(),
         }
@@ -808,13 +820,46 @@ fn read_release(r: &Release, show: &str, season: u32, prefs: &Prefs) -> Info {
     if info.show.as_deref() == Some(show) && info.season.is_none() {
         info.season = Some(season);
     }
+    // every season: the ones begun when it was published (none known: as many as there are)
+    if let Some((first, u32::MAX)) = info.seasons {
+        let by = published(r);
+        let last = prefs.aired.iter().filter(|(s, d)| *s > 0 && by.is_none_or(|b| d.as_str() <= b)).map(|(s, _)| *s).max();
+        if let Some(last) = last.filter(|l| *l >= first) {
+            info.seasons = Some((first, last));
+        }
+    }
     info
 }
 
-/// Whether a torrent has fewer files than the episodes wanted (said by the source): no whole
-/// season then. (More files say nothing: subtitles, samples, pictures go with the episodes.)
-fn too_few_files(r: &Release, wanted: &[u32]) -> bool {
-    r.files.is_some_and(|f| f > 0 && (f as usize) < wanted.len().max(2))
+/// The day a release was published ("2024-03-21"), as its source says.
+fn published(r: &Release) -> Option<&str> {
+    r.publish_date.as_deref().and_then(|d| d.get(..10)).filter(|d| d.len() == 10 && d.as_bytes()[4] == b'-')
+}
+
+/// How many episodes it has: of a pack, the episodes its seasons had aired when it was published
+/// (as TVmaze says; not known: the episodes wanted a season); else the episodes its name says.
+fn episode_count(r: &Release, info: &Info, wanted: &[u32], prefs: &Prefs) -> i64 {
+    if !info.is_season_pack() {
+        return info.episodes.len().max(1) as i64;
+    }
+    let (a, b) = info.seasons.unwrap_or((info.season.unwrap_or(0), info.season.unwrap_or(0)));
+    let guess = wanted.len().max(1) as i64 * info.season_count().unwrap_or(1) as i64;
+    if b == u32::MAX || prefs.aired.is_empty() {
+        return guess;
+    }
+    let by = published(r);
+    let count = |s: u32| prefs.aired.iter().filter(|(x, d)| *x == s && by.is_none_or(|b| d.as_str() <= b)).count() as i64;
+    let counts: Vec<i64> = (a..=b).map(count).collect();
+    // (a season with none aired by then: not known, the guess)
+    if counts.contains(&0) { guess } else { counts.iter().sum() }
+}
+
+/// Whether a torrent has fewer files than the episodes of its seasons (said by the source), one in
+/// ten spared: no whole season then. (More files say nothing: subtitles, samples, pictures go with the episodes.)
+fn too_few_files(r: &Release, episodes: i64) -> bool {
+    // (a file may hold two episodes, "E01-E02" a pilot: one in ten may be missing)
+    let spare = (episodes / 10).max(1);
+    r.files.is_some_and(|f| f > 0 && f + spare < episodes.max(2))
 }
 
 /// The year a name says of its show: in brackets ("Show (2005) S01", "Show [2017-2020]") or right
@@ -850,9 +895,9 @@ pub fn candidates(found: &[Release], show: &str, original: Option<&str>, season:
                 let s = norm(s);
                 s == show_n || s.trim_start_matches("the ") == show_n.trim_start_matches("the ")
             });
-            let episodes_ok = (info.is_season_pack() && !too_few_files(r, wanted)) || info.episodes.iter().any(|e| wanted.contains(e));
+            let count = episode_count(r, &info, wanted, prefs);
+            let episodes_ok = (info.is_season_pack() && !too_few_files(r, count)) || info.episodes.iter().any(|e| wanted.contains(e));
             let avoided = info.group.as_deref().is_some_and(|g| prefs.avoided_groups.iter().any(|a| a.eq_ignore_ascii_case(g)));
-            let count = if info.is_season_pack() { wanted.len().max(1) as i64 * info.season_count().unwrap_or(1) as i64 } else { info.episodes.len().max(1) as i64 };
             let real_size = r.size <= 0 || r.size / 1_000_000 >= least_mb(quality) * count;
             (same_show
                 && info.sound_rank(&prefs.sounds, original).is_some()
@@ -883,7 +928,7 @@ pub fn why_not(r: &Release, show: &str, original: Option<&str>, season: u32, wan
     if !info.has_season(season) {
         return Some(format!("season read as {:?} {:?}", info.season, info.seasons));
     }
-    if info.is_season_pack() && too_few_files(r, wanted) {
+    if info.is_season_pack() && too_few_files(r, episode_count(r, &info, wanted, prefs)) {
         return Some(format!("{} files: no whole season", r.files.unwrap_or(0)));
     }
     if !(info.is_season_pack() || info.episodes.iter().any(|e| wanted.contains(e))) {
@@ -901,7 +946,7 @@ pub fn why_not(r: &Release, show: &str, original: Option<&str>, season: u32, wan
     if r.seeders.is_some_and(|s| s <= 0) {
         return Some("no seeders".into());
     }
-    let count = if info.is_season_pack() { wanted.len().max(1) as i64 * info.season_count().unwrap_or(1) as i64 } else { info.episodes.len().max(1) as i64 };
+    let count = episode_count(r, &info, wanted, prefs);
     if r.size > 0 && r.size / 1_000_000 < least_mb(quality) * count {
         return Some(format!("too small ({} MB)", r.size / 1_000_000));
     }
@@ -1478,6 +1523,11 @@ mod cut_names {
             ("[SubsPlease] Dandadan - 24 (1080p) [AD3DEA4E].mkv", "24", false, None, None, &[24]),
             ("[SubsPlease] Sono Bisque Doll wa Koi wo Suru - 24 (1080p) [E61FB285].mkv", "24", false, None, None, &[24]),
             ("The Last of Us 2x05 Feel Her Love 1080p.H265 Ita Eng AC3 5.1 Multisub", "The Last of Us", true, Some(2), None, &[5]),
+            ("[SubsPlease] One Piece - 1140 (1080p) [EEC80774].mkv", "One Piece", true, None, None, &[1140]),
+            ("Peaky.Blinders.Integrale.WEB-DL.1080P.x264-Notag", "Peaky Blinders", true, Some(1), Some((1, u32::MAX)), &[]),
+            ("Orphan Black Echoes S01E02 MULTi 1080p WEB H264-AMB3R EZTV", "Orphan Black", false, None, None, &[]),
+            ("NCIS Los Angeles S10E02 HDTV x264-SVA", "NCIS", false, None, None, &[]),
+            ("22.11.63.S01E04.FRENCH.720p.BluRay.x264-LiBERTY", "11.22.63", false, None, None, &[]),
         ];
         for &(name, show, is_it, season, seasons, episodes) in cases {
             let i = read_for(name, Some(show), &[]);
@@ -1510,6 +1560,33 @@ mod cut_names {
     }
 
     #[test]
+    fn packs_counted_by_the_episodes_aired() {
+        // season 1: 8 episodes (2020), season 2: 10 (2022), season 3: 6 (2024)
+        let mut aired = Vec::new();
+        for (s, n, y) in [(1, 8, 2020), (2, 10, 2022), (3, 6, 2024)] {
+            for e in 1..=n {
+                aired.push((s, format!("{y}-03-{e:02}")));
+            }
+        }
+        let prefs = Prefs { aired, ..Prefs::default() };
+        let rel = |t: &str, files: i64, date: Option<&str>| Release { title: t.into(), size: 24_000_000_000, seeders: Some(50), files: Some(files), publish_date: date.map(str::to_string), ..Default::default() };
+        // the whole show published in 2023: seasons 1 and 2, 18 episodes
+        let r = rel("Show.Complete.Series.1080p.WEB.H264-NTb", 40, Some("2023-01-01T00:00:00Z"));
+        let i = read_release(&r, "Show", 1, &prefs);
+        assert_eq!(i.seasons, Some((1, 2)));
+        assert_eq!(episode_count(&r, &i, &[1, 2], &prefs), 18);
+        // S02 of 6 files: no whole season (10 episodes); of 9: may be (two episodes in a file); of 12: may be
+        assert!(candidates(&[rel("Show.S02.1080p.WEB.H264-NTb", 6, None)], "Show", None, 2, &[1, 2], &prefs).is_empty());
+        assert_eq!(candidates(&[rel("Show.S02.1080p.WEB.H264-NTb", 9, None)], "Show", None, 2, &[1, 2], &prefs).len(), 1);
+        let c = candidates(&[rel("Show.S02.1080p.WEB.H264-NTb", 12, None)], "Show", None, 2, &[1, 2], &prefs);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].per_episode, 2_400_000_000);
+        // S01-S03: 24 episodes
+        let r = rel("Show.S01-S03.1080p.WEB.H264-NTb", 30, None);
+        assert_eq!(episode_count(&r, &read_release(&r, "Show", 1, &prefs), &[1], &prefs), 24);
+    }
+
+    #[test]
     fn paired_by_id_whatever_its_name_says() {
         let prefs = Prefs::default();
         let trusted = |t: &str| Release { title: t.into(), of_show: true, ..Default::default() };
@@ -1532,10 +1609,10 @@ mod cut_names {
         let c = candidates(std::slice::from_ref(&r), "12 12 12", None, 1, &[1, 2], &prefs);
         assert_eq!(c.len(), 1);
         assert!(c[0].info.is_season_pack());
-        // of fewer files than the episodes wanted: no whole season; more: may be
+        // of fewer files than the episodes wanted (one spared): no whole season; more: may be
         r.files = Some(1);
-        assert!(candidates(std::slice::from_ref(&r), "12 12 12", None, 1, &[1, 2], &prefs).is_empty());
-        r.files = Some(7);
+        assert!(candidates(std::slice::from_ref(&r), "12 12 12", None, 1, &[1, 2, 3], &prefs).is_empty());
+        r.files = Some(6);
         assert!(candidates(std::slice::from_ref(&r), "12 12 12", None, 1, &[1, 2, 3, 4, 5, 6, 7, 8], &prefs).is_empty());
         r.files = Some(20);
         assert_eq!(candidates(std::slice::from_ref(&r), "12 12 12", None, 1, &[1, 2, 3, 4, 5, 6, 7, 8], &prefs).len(), 1);
@@ -1632,10 +1709,17 @@ mod corpus {
         for line in std::fs::read_to_string(input).unwrap().lines() {
             let v: serde_json::Value = serde_json::from_str(line).unwrap();
             let (show, title) = (v["show"].as_str().unwrap(), v["title"].as_str().unwrap());
-            let r = super::Release { title: title.to_string(), of_show: v["kind"] == "tvsearch", ..Default::default() };
+            // paired as Prowlarr said (its IDs against the show's), else by the search's kind
+            let id = |k: &str| v[k].as_i64().filter(|i| *i > 0);
+            let imdb = v["imdb"].as_str().and_then(|i| i.trim_start_matches("tt").parse::<i64>().ok());
+            let paired = match v.get("imdbId") {
+                Some(_) => (imdb.is_some() && id("imdbId") == imdb) || (id("tvMazeId").is_some() && id("tvMazeId") == v["tvmaze"].as_i64()),
+                None => v["kind"] == "tvsearch",
+            };
+            let r = super::Release { title: title.to_string(), of_show: paired, files: v["files"].as_i64(), ..Default::default() };
             let i = super::read_release(&r, show, 1, &super::Prefs::default());
             let g = super::read(title);
-            out.push_str(&serde_json::json!({"show": show, "title": title, "files": v["files"], "kind": v["kind"], "read_show": i.show, "season": i.season, "seasons": i.seasons, "episodes": i.episodes, "quality": i.quality, "group": i.group, "generic_show": g.show, "generic_season": g.season, "generic_episodes": g.episodes}).to_string());
+            out.push_str(&serde_json::json!({"show": show, "title": title, "files": v["files"], "kind": v["kind"], "paired": paired, "read_show": i.show, "season": i.season, "seasons": i.seasons, "episodes": i.episodes, "quality": i.quality, "group": i.group, "generic_show": g.show, "generic_season": g.season, "generic_episodes": g.episodes}).to_string());
             out.push('\n');
         }
         std::fs::write(output, out).unwrap();
