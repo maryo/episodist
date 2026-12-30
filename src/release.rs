@@ -46,6 +46,9 @@ pub struct Info {
     pub dolby_vision: bool,
     /// HDR10 (or HDR10+): what every HDR player shows
     pub hdr10: bool,
+    /// Encoded by its group ("x264", "x265": an encoder's name), not the stream or disc as it
+    /// came ("H.264", "H 265")
+    pub encoded: bool,
 }
 
 /// Sound languages as release names say them: (word, language). Only words that are not
@@ -351,6 +354,7 @@ pub fn read_for(name: &str, show: Option<&str>, titles: &[String]) -> Info {
     let dual_language = w.windows(2).any(|p| p[1] == "dl" && p[0] != "web" && LANGUAGE_WORDS.iter().any(|(word, _)| *word == p[0]));
     let multi = has("multi") || has("dual") || has("dualaudio") || dual_language || languages.len() > 1;
 
+    let encoded = has("x264") || has("x265") || has("xvid") || has("divx");
     let rules = crate::parse::default_rules();
     let stem = name.trim_end_matches(".torrent");
     if let Some(rest) = show.and_then(|s| after_show(stem, s, true)) {
@@ -359,7 +363,7 @@ pub fn read_for(name: &str, show: Option<&str>, titles: &[String]) -> Info {
         let dolby_vision = has("dv") || has("dovi") || has("dolbyvision") || pair("dolby", "vision");
         let hdr10 = has("hdr") || w.iter().any(|y| y.starts_with("hdr10"));
         let show = show.map(str::to_string);
-        return Info { quality, source, codec, group, show, season, seasons, episodes, cam, dubbed, languages, multi, ten_bit, dolby_vision, hdr10 };
+        return Info { quality, source, codec, group, show, season, seasons, episodes, cam, dubbed, languages, multi, ten_bit, dolby_vision, hdr10, encoded };
     }
     // (an episode without a season read in a season's name is a number of the show's name:
     // "12.12.12.S01.1080p" is the season, not episode 12)
@@ -383,7 +387,7 @@ pub fn read_for(name: &str, show: Option<&str>, titles: &[String]) -> Info {
     let dolby_vision = has("dv") || has("dovi") || has("dolbyvision") || pair("dolby", "vision");
     let hdr10 = has("hdr") || w.iter().any(|y| y.starts_with("hdr10"));
     let seasons = None;
-    Info { quality, source, codec, group, show, season, seasons, episodes, cam, dubbed, languages, multi, ten_bit, dolby_vision, hdr10 }
+    Info { quality, source, codec, group, show, season, seasons, episodes, cam, dubbed, languages, multi, ten_bit, dolby_vision, hdr10, encoded }
 }
 
 /// What follows the show's name at a name's start (a site's or group's tag before it left out:
@@ -797,7 +801,8 @@ impl Candidate {
     pub fn picture_ratio(&self, runtime: Option<u32>) -> Option<f64> {
         let r = self.video_mbps(runtime)? / self.ideal_mbps();
         Some(match self.info.source {
-            Some("WEB-DL") => r.max(0.7 * (r / 0.625).min(1.0)),
+            // (encoded by its group, "x265": no stream as it came, judged by its bit rate)
+            Some("WEB-DL") if !self.info.encoded => r.max(0.7 * (r / 0.625).min(1.0)),
             // (a stream encoded again: never better than what it was made of, very good at most)
             Some("WEBRip") => r.min(0.89),
             _ => r,
