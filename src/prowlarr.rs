@@ -54,9 +54,6 @@ pub struct Wanted<'a> {
     pub tvmaze: Option<u64>,
     pub season: u32,
     pub episode: Option<u32>,
-    /// The qualities wanted ("1080p"): asked for by name when a season's search comes back full
-    /// (a source that gives 50 at most leaves out the rest)
-    pub qualities: &'a [String],
 }
 
 /// Where Prowlarr keeps its settings on this computer.
@@ -151,21 +148,18 @@ impl Prowlarr {
     /// Searches all of Prowlarr's indexers: `kind` "tvsearch" (with `query`'s IDs and numbers)
     /// or "search" (text). Torrents only (Usenet results left out), most seeders first.
     pub fn search(&self, query: &str, kind: &str) -> Result<Vec<Release>> {
-        Ok(self.search_cut(query, kind, None)?.0)
+        self.search_in(query, kind, None, 5)
     }
 
-    /// Page after page while they come full, a few at most, and whether the pages ran out before
-    /// the releases did (a source that sorts by seeders: a page that ends with no seeders ends the
-    /// search, what comes after is of no use); with `show`, so does a page with no release of it
+    /// Page after page while they come full, `pages` at most (a source that sorts by seeders: a
+    /// page that ends with no seeders ends the search, what comes after is of no use); with `show`, so does a page with no release of it
     /// (a text search finds other shows too)
-    fn search_cut(&self, query: &str, kind: &str, show: Option<&str>) -> Result<(Vec<Release>, bool)> {
+    fn search_in(&self, query: &str, kind: &str, show: Option<&str>, pages: usize) -> Result<Vec<Release>> {
         let show = show.map(crate::naming::norm);
         let of_show = |r: &Release| show.as_ref().is_none_or(|s| crate::naming::norm(&r.title).starts_with(s.as_str()));
         const PAGE: usize = 100;
-        const PAGES: usize = 5;
         let mut list: Vec<Release> = Vec::new();
-        let mut cut = false;
-        for page in 0..PAGES {
+        for page in 0..pages {
             let got = self.search_page(query, kind, page * PAGE, PAGE)?;
             let full = got.len() >= PAGE;
             let dead = got.last().is_some_and(|r| r.seeders.is_some_and(|s| s <= 0)) || !got.iter().any(&of_show);
@@ -179,11 +173,10 @@ impl Prowlarr {
             if !full || dead || list.len() == before {
                 break;
             }
-            cut = page + 1 == PAGES;
         }
         list.retain(|x| x.protocol.is_empty() || x.protocol == "torrent");
         list.sort_by_key(|x| std::cmp::Reverse(x.seeders.unwrap_or(-1)));
-        Ok((list, cut))
+        Ok(list)
     }
 
     fn search_page(&self, query: &str, kind: &str, offset: usize, limit: usize) -> Result<Vec<Release>> {
@@ -209,11 +202,8 @@ impl Prowlarr {
         r.into_json().context("cannot read Prowlarr's answer")
     }
 
-    /// An episode (or a whole season): by name with IDs and numbers, and by text as well
-    /// ("Show S01E03", "Show S01"), both always (an indexer that half ignores the numbers finds
-    /// one release by them and many by text); for an episode also the whole season's text search,
-    /// of which the releases that are the episode, as Episodist reads names (sites write
-    /// "S01 E03", "1x03", "Season 1 Episode 3"…). Each release once.
+    /// An episode (or a whole season): by name with the show's ID and the numbers, then by the
+    /// season's text. Each release once.
     pub fn find_episode(&self, w: &Wanted) -> Result<Vec<Release>> {
         let mut found = Vec::new();
         let add = |list: Vec<Release>, found: &mut Vec<Release>| {
@@ -227,34 +217,20 @@ impl Prowlarr {
                 }
             }
         };
+        let mut ids = 0;
         for q in queries(w) {
-            add(self.search(&q, "tvsearch")?, &mut found);
+            let list = self.search(&q, "tvsearch")?;
+            ids += list.len();
+            add(list, &mut found);
         }
+        // and once by text, the season ("Show S01"): what the IDs leave out (a release a site
+        // did not pair with the show); an episode out of it as Episodist reads names ("S01 E03",
+        // "1x03"…). A safety net when the IDs found the show (a few pages), the search when not.
+        let pages = if ids == 0 { 5 } else { 2 };
+        let season = self.search_in(&format!("{} S{:02}", w.show, w.season), "search", Some(w.show), pages)?;
         match w.episode {
-            None => {
-                // both ways sites write a season ("Show S04", "Show Season 4"): a source may answer
-                // only one of them
-                let short = format!("{} S{:02}", w.show, w.season);
-                let long = format!("{} Season {}", w.show, w.season);
-                for name in [&short, &long] {
-                    let (text, cut) = self.search_cut(name, "search", Some(w.show))?;
-                    // more than the pages hold, or as many as a source that does not page gives
-                    // at most (50): what is left out is asked for more closely, by quality
-                    // ("Show S04 1080p")
-                    let full = cut || text.len() == 50;
-                    add(text, &mut found);
-                    if full {
-                        for q in w.qualities.iter().filter(|q| q.as_str() != "?") {
-                            add(self.search_cut(&format!("{name} {q}"), "search", Some(w.show))?.0, &mut found);
-                        }
-                    }
-                }
-            }
-            Some(episode) => {
-                add(self.search_cut(&format!("{} S{:02}E{episode:02}", w.show, w.season), "search", Some(w.show))?.0, &mut found);
-                let season = self.search_cut(&format!("{} S{:02}", w.show, w.season), "search", Some(w.show))?.0;
-                add(of_episode(season, w.show, w.season, episode), &mut found);
-            }
+            None => add(season, &mut found),
+            Some(episode) => add(of_episode(season, w.show, w.season, episode), &mut found),
         }
         found.sort_by_key(|x| std::cmp::Reverse(x.seeders.unwrap_or(-1)));
         Ok(found)
@@ -303,11 +279,11 @@ mod tests {
 
     #[test]
     fn query_with_ids() {
-        let w = Wanted { show: "Supacell", imdb: Some("tt14966898"), tvdb: Some(372151), tvmaze: Some(60521), season: 1, episode: Some(3), qualities: &[] };
+        let w = Wanted { show: "Supacell", imdb: Some("tt14966898"), tvdb: Some(372151), tvmaze: Some(60521), season: 1, episode: Some(3) };
         assert_eq!(queries(&w), ["Supacell{ImdbId:tt14966898}{Season:01}{Episode:03}"]);
         let no_imdb = Wanted { imdb: None, ..w };
         assert_eq!(queries(&no_imdb), ["Supacell{TvdbId:372151}{Season:01}{Episode:03}"]);
-        let season = Wanted { show: "Supacell", imdb: None, tvdb: None, tvmaze: None, season: 2, episode: None, qualities: &[] };
+        let season = Wanted { show: "Supacell", imdb: None, tvdb: None, tvmaze: None, season: 2, episode: None };
         assert_eq!(queries(&season), ["Supacell{Season:02}"]);
     }
 }

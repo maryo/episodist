@@ -240,7 +240,6 @@ pub fn search_seasons(
                 tvmaze: Some(show.id),
                 season,
                 episode: (numbers.len() == 1).then(|| numbers[0]),
-                qualities: &prefs.qualities,
             };
             match p.find_episode(&w) {
                 Ok(found) => {
