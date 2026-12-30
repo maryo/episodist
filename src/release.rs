@@ -919,7 +919,9 @@ pub fn candidates(found: &[Release], show: &str, original: Option<&str>, season:
                 && episodes_ok
                 && !info.cam
                 && !avoided
-                && r.seeders.is_none_or(|s| s > 0)
+                // (none known by asking its torrent: kept, its option told dead, ranked last; a
+                // source's none: left out)
+                && (r.seeders.is_none_or(|s| s > 0) || r.checked.is_some_and(|s| s.seeds().is_some()))
                 && real_size
                 && prefs.qualities.iter().any(|q| q == quality))
             .then_some(Candidate { per_episode: if r.size > 0 && info.season_count().is_some() { r.size / count } else { 0 }, release: r.clone(), info })
