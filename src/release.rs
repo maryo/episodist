@@ -471,7 +471,7 @@ fn goes_on(rest: &str) -> bool {
     let plain = BRACKETS.replace_all(plain, " ").replace("U.S.", "US").replace("U.K.", "UK");
     const SAID: &[&str] = &[
         "complete", "the", "series", "serie", "season", "seasons", "saison", "saisons", "staffel", "temporada", "temporadas", "stagione", "sezona", "seria", "collection",
-        "integrale", "full", "all", "box", "set", "boxset", "remastered", "extended", "uncut", "proper", "repack", "multi", "dual", "audio", "web", "webrip", "webdl",
+        "integrale", "intégrale", "entire", "full", "all", "box", "set", "boxset", "remastered", "extended", "uncut", "proper", "repack", "multi", "dual", "audio", "web", "webrip", "webdl",
         "hdtv", "bluray", "dvd", "dvdrip", "bdrip", "ita", "eng", "fra", "ger", "spa", "esp", "cz", "czech", "english", "german", "french", "italian", "spanish",
         "polish", "russian", "hindi", "korean", "japanese", "us", "uk", "au", "nz", "ca", "ova", "tv", "mini", "miniseries", "episode", "episodes", "ep", "part", "pt",
         "vol", "volume", "chapter", "book", "sezon", "komplet", "sezony", "nf", "amzn", "atvp", "dsnp", "hmax", "max", "hulu", "pcok", "peacock", "netflix", "amazon", "hbo", "pmtp", "stan", "itvx", "bbc", "iplayer", "now", "skyshowtime", "crav", "it", "ru", "pl", "lektor", "napisy", "dubbing", "subs", "sub", "vostfr", "vf", "vff", "truefrench", "french", "latino", "castellano", "kompletni", "kompletní", "řada", "rada", "série", "díl", "dil", "x264", "x265", "h264", "h265", "hevc", "avc",
@@ -507,7 +507,7 @@ fn numbers(rest: &str, whole: bool) -> (Option<u32>, Option<(u32, u32)>, Vec<u32
         regex::Regex::new(r"(?i)(?:^|[^a-z0-9])(?:s|seasons?|series|s[ée]rie|[řr]ady?|staffel|saison|temporadas?|sezony?):? ?0*(?P<a>\d{1,2}) ?(?:-|to|až|&|and|a|\+|~) ?(?:s|season|series|s[ée]rie|staffel|saison)? ?0*(?P<b>\d{1,2})(?:[^0-9a-z]|$)").unwrap()
     });
     static COMPLETE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?i)(?:^|[^a-z])(?:complete[ .-]*series|the[ .-]*complete[ .-]*collection|all[ .-]*seasons|integrale|kompletn[ií][ .-]*seri[aá]l|complete[ .-]*box[ .-]*set)(?:[^a-z]|$)").unwrap()
+        regex::Regex::new(r"(?i)(?:^|[^a-z])(?:complete[ .-]*series|full[ .-]*series|entire[ .-]*series|the[ .-]*complete[ .-]*collection|all[ .-]*seasons|int[ée]grale|kompletn[ií][ .-]*seri[aá]l|complete[ .-]*box[ .-]*set)(?:[^a-z]|$)").unwrap()
     });
     static RANGE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"(?i)(?:^|[^a-z0-9])(?:s(?P<s>\d{1,2}) ?)?e(?P<a>\d{1,3}) ?- ?e?(?P<b>\d{1,3})(?:[^0-9a-z]|$)").unwrap()
@@ -542,6 +542,28 @@ fn numbers(rest: &str, whole: bool) -> (Option<u32>, Option<(u32, u32)>, Vec<u32
     static CAP: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)cap[ .]?(?P<s>\d{1,2})(?P<e>\d{2})(?:[^0-9]|$)").unwrap());
     if let Some(c) = CAP.captures(&n) {
         return (c["s"].parse().ok(), None, vec![c["e"].parse().unwrap_or(0)]);
+    }
+    // several seasons' marks, each said ("S01 S02 S03", "S01S02S03", "S01, S02", "S01.S04",
+    // "S01E01-S04E10"): the seasons from the least to the most. A mark is a word of its own
+    // ("s0urce", "H4S5S" are none), not in square brackets (a note: "[2017 S01 The Return]");
+    // season 0 (specials, another numbering beside: "S04E29 … S00E36") left out
+    static MARKS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)^(?:s\d{1,2}(?:e\d{1,4})?)+$").unwrap());
+    static MARK: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)s(\d{1,2})").unwrap());
+    static NOTE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\[[^\]]*\]").unwrap());
+    let mut marked: Vec<u32> = Vec::new();
+    for word in NOTE.replace_all(&n, " ").split(|c: char| !c.is_alphanumeric()).filter(|w| MARKS.is_match(w)) {
+        for m in MARK.captures_iter(word) {
+            if let Ok(season) = m[1].parse::<u32>()
+                && season > 0
+                && !marked.contains(&season)
+            {
+                marked.push(season);
+            }
+        }
+    }
+    if marked.len() > 1 {
+        let (a, b) = (*marked.iter().min().unwrap(), *marked.iter().max().unwrap());
+        return (Some(a), Some((a, b)), Vec::new());
     }
     // several seasons
     if let Some(c) = SEASONS.captures(&n) {
@@ -1577,6 +1599,23 @@ mod cut_names {
             ("[SubsPlease] Dandadan - 24 (1080p) [AD3DEA4E].mkv", "24", false, None, None, &[24]),
             ("[SubsPlease] Sono Bisque Doll wa Koi wo Suru - 24 (1080p) [E61FB285].mkv", "24", false, None, None, &[24]),
             ("The Last of Us 2x05 Feel Her Love 1080p.H265 Ita Eng AC3 5.1 Multisub", "The Last of Us", true, Some(2), None, &[5]),
+            // several seasons' marks: from the least to the most
+            ("Ted Lasso COMPLETE S01 S02 S03 720p 10bit WEBRip x265-budgetbits", "Ted Lasso", true, Some(1), Some((1, 3)), &[]),
+            ("Ted.Lasso.S01S02S03.1080p.WEB.H264-NTb", "Ted Lasso", true, Some(1), Some((1, 3)), &[]),
+            ("Ted Lasso S01, S02, S03 1080p WEB H264", "Ted Lasso", true, Some(1), Some((1, 3)), &[]),
+            ("Ted.Lasso.S01.S04.1080p.WEB.H264-NTb", "Ted Lasso", true, Some(1), Some((1, 4)), &[]),
+            ("Ted Lasso S01E01-S04E10 1080p WEB H264", "Ted Lasso", true, Some(1), Some((1, 4)), &[]),
+            ("Ted Lasso S03 1080p WEB H264-NTb", "Ted Lasso", true, Some(3), None, &[]),
+            ("Ted Lasso S02E05 1080p WEB H264-NTb", "Ted Lasso", true, Some(2), None, &[5]),
+            ("Mr Robot S01E07 eps1 6v1ew-s0urce flv 1080p HEVC x265-MeGusta EZTV", "Mr Robot", true, Some(1), None, &[7]),
+            ("Peaky.Blinders.S02.MULTi.1080p.BluRay.HDLight.x265-H4S5S", "Peaky Blinders", true, Some(2), None, &[]),
+            ("Twin Peaks S03 1080p BluRay X264-REWARD [2017 S01 The Return]", "Twin Peaks", true, Some(3), None, &[]),
+            ("[Baws] Attack on Titan - S04E29 v4 - The Final Chapters (Part 1) (WEB 1080p HEVC EAC3 AAC) [Dual Audio] | Shingeki no Kyojin - E88 - S00E36 - SP01", "Attack on Titan", true, Some(4), None, &[29]),
+            ("Dark (S01)(S02)(S03)(2017–2020)[WebRip][1080p]", "Dark", true, Some(1), Some((1, 3)), &[]),
+            ("Ted Lasso Full Series 1080p WEB H264", "Ted Lasso", true, Some(1), Some((1, u32::MAX)), &[]),
+            ("Ted Lasso Entire Series 1080p WEB H264", "Ted Lasso", true, Some(1), Some((1, u32::MAX)), &[]),
+            ("Ted Lasso Intégrale MULTi 1080p WEB H264", "Ted Lasso", true, Some(1), Some((1, u32::MAX)), &[]),
+            ("Ted Lasso Integrale MULTi 1080p WEB H264", "Ted Lasso", true, Some(1), Some((1, u32::MAX)), &[]),
             ("[SubsPlease] One Piece - 1140 (1080p) [EEC80774].mkv", "One Piece", true, None, None, &[1140]),
             ("Peaky.Blinders.Integrale.WEB-DL.1080P.x264-Notag", "Peaky Blinders", true, Some(1), Some((1, u32::MAX)), &[]),
             ("Orphan Black Echoes S01E02 MULTi 1080p WEB H264-AMB3R EZTV", "Orphan Black", false, None, None, &[]),
