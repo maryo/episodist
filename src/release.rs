@@ -771,10 +771,15 @@ impl Candidate {
     /// Its picture's bit rate over the ideal one (None: its size not known). A WEB-DL, the
     /// service's own stream, as sent in full (a 1080p one from 5 Mb/s, 0.625 of the ideal): at
     /// least very good (0.8), as good as the service gives; better only by its own bit rate (a
-    /// BluRay with more bits still beats it).
+    /// BluRay with more bits still beats it). A WEBRip, a stream encoded again: very good at most.
     pub fn picture_ratio(&self, runtime: Option<u32>) -> Option<f64> {
         let r = self.video_mbps(runtime)? / self.ideal_mbps();
-        Some(if self.info.source == Some("WEB-DL") { r.max(0.8 * (r / 0.625).min(1.0)) } else { r })
+        Some(match self.info.source {
+            Some("WEB-DL") => r.max(0.8 * (r / 0.625).min(1.0)),
+            // (a stream encoded again: never better than what it was made of, very good at most)
+            Some("WEBRip") => r.min(0.94),
+            _ => r,
+        })
     }
 
     /// How good its picture is likely to be (higher is better), in tenths of the ideal bit
@@ -1585,6 +1590,9 @@ mod cut_names {
         let rip = c("Show.S01E01.1080p.WEBRip.x264-A", 1717);
         assert_eq!(Picture::of(rip.picture_ratio(Some(45)).unwrap()), Picture::Good);
         // a BluRay of more bits (7 Mb/s) beats it
+        // a WEBRip however big: very good at most
+        let big = c("Show.S01E01.1080p.WEBRip.x264-A", 4000);
+        assert_eq!(Picture::of(big.picture_ratio(Some(45)).unwrap()), Picture::VeryGood);
         let bluray = c("Show.S01E01.1080p.BluRay.x264-B", 2362);
         assert!(bluray.picture_ratio(Some(45)).unwrap() > web.picture_ratio(Some(45)).unwrap());
     }
@@ -1597,11 +1605,11 @@ mod cut_names {
             ranked(&found, "Show", None, 1, &[1], &prefs)[0].release.title.clone()
         };
         // H.264 of four stars (7 Mb/s) before H.265 10-bit of five
-        assert_eq!(order(("Show.S01E01.1080p.WEBRip.x264-A", 2362), ("Show.S01E01.1080p.WEBRip.x265.10bit-B", 1900)), "Show.S01E01.1080p.WEBRip.x264-A");
+        assert_eq!(order(("Show.S01E01.1080p.BluRay.x264-A", 2362), ("Show.S01E01.1080p.BluRay.x265.10bit-B", 1900)), "Show.S01E01.1080p.BluRay.x264-A");
         // of three stars (5.5 Mb/s): the five stars first
-        assert_eq!(order(("Show.S01E01.1080p.WEBRip.x264-A", 1856), ("Show.S01E01.1080p.WEBRip.x265.10bit-B", 1900)), "Show.S01E01.1080p.WEBRip.x265.10bit-B");
+        assert_eq!(order(("Show.S01E01.1080p.BluRay.x264-A", 1856), ("Show.S01E01.1080p.BluRay.x265.10bit-B", 1900)), "Show.S01E01.1080p.BluRay.x265.10bit-B");
         // one codec: the better picture
-        assert_eq!(order(("Show.S01E01.1080p.WEBRip.x264-A", 2362), ("Show.S01E01.1080p.WEBRip.x264-B", 2900)), "Show.S01E01.1080p.WEBRip.x264-B");
+        assert_eq!(order(("Show.S01E01.1080p.BluRay.x264-A", 2362), ("Show.S01E01.1080p.BluRay.x264-B", 2900)), "Show.S01E01.1080p.BluRay.x264-B");
     }
 
     #[test]
