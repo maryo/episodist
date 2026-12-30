@@ -35,7 +35,7 @@
     <string name="search_hint">Název seriálu</string>
     <string name="no_shows">Žádný seriál toho jména.</string>
     <string name="not_aired">zatím nevyšla</string>
-    <string name="searching">Hledám…</string>
+    <string name="searching">Hledám vydání…</string>
     <string name="nothing_found">Nic nenalezeno.</string>
     <string name="release">Vydání</string>
     <string name="subtitles">Titulky</string>

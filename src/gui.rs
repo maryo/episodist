@@ -779,7 +779,7 @@ fn picture_text(p: episodist::release::Picture) -> String {
 fn phase_text(phase: Option<&str>, otherwise: &str) -> String {
     match phase {
         Some("searching") => tr("Hledám vydání…", "Looking for releases…").to_string(),
-        Some("checking") => tr("Ověřuji dostupnost vydání…", "Checking who shares the releases…").to_string(),
+        Some("checking") => tr("Ověřuji dostupnost…", "Checking who shares them…").to_string(),
         _ => otherwise.to_string(),
     }
 }

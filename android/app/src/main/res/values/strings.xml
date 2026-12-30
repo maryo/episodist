@@ -35,7 +35,7 @@
     <string name="search_hint">The show\'s name</string>
     <string name="no_shows">No show of that name.</string>
     <string name="not_aired">not aired yet</string>
-    <string name="searching">Looking…</string>
+    <string name="searching">Looking for releases…</string>
     <string name="nothing_found">Nothing found.</string>
     <string name="release">Release</string>
     <string name="subtitles">Subtitles</string>
