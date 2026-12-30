@@ -873,7 +873,9 @@ fn serve_request(stream: std::net::TcpStream, shared: &Arc<Mutex<Shared>>, metho
                     let shared = shared.clone();
                     std::thread::spawn(move || {
                         let keys = j.keys.clone();
-                        let j = crate::phone::plan_from_files(j);
+                        // (one episode's torrent: named by TVmaze, its files not waited for; the
+                        // download reads them anyway)
+                        let j = if j.keys.len() > 1 { crate::phone::plan_from_files(j) } else { j };
                         let mut s = shared.lock().unwrap();
                         s.preparing.retain(|p| p.keys != keys);
                         s.add(j);
