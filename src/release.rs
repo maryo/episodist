@@ -752,31 +752,16 @@ impl Candidate {
 fn read_release(r: &Release, show: &str, season: u32, prefs: &Prefs) -> Info {
     let mut info = with_groups_spelling(read_for(&r.title, Some(show), &prefs.titles), prefs);
     if info.show.as_deref() != Some(show) && r.of_show {
-        // the source says it is the show: so it is, when its name has the show's name (another
-        // of its names may go on: "24 heures chrono S01", "24 Godziny [Sezon:03]") and says a
-        // season, or says nothing of any show or number ("hovno 1080p"). A source may give the
-        // ID it was asked for to all it found ("Yomi no Tsugai - 24" for "24"): not those.
+        // the source says it is the show: so it is, whatever its name; its numbers read from
+        // the whole name (a number alone not taken: it may be the show's, "24 Godziny")
         let (s, seasons, episodes) = numbers(&r.title, true);
-        if after_show(&r.title, show, false).is_some() && s.is_some() {
-            (info.season, info.seasons, info.episodes) = (s, seasons, episodes);
-            info.show = Some(show.to_string());
-        } else if info.show.is_none() && info.season.is_none() && info.episodes.is_empty() && s.is_none() && episodes.is_empty() && !bare_number(&r.title) {
-            info.show = Some(show.to_string());
-        }
+        (info.season, info.seasons, info.episodes) = (s, seasons, episodes);
+        info.show = Some(show.to_string());
     }
     if info.show.as_deref() == Some(show) && info.season.is_none() {
         info.season = Some(season);
     }
     info
-}
-
-/// Whether a name has a number alone before its brackets (its tags before it left out): an
-/// episode's, in a way not read ("Yomi no Tsugai - 24 (1080p)").
-fn bare_number(name: &str) -> bool {
-    static LEAD: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^\s*(?:\[[^\]]*\]\s*)+").unwrap());
-    let name = LEAD.replace(name, "");
-    let before = name.split(['[', '(', '{']).next().unwrap_or("");
-    before.split(|c: char| !c.is_alphanumeric()).any(|w| !w.is_empty() && w.len() <= 3 && w.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// The releases that are this show's season (one of `wanted`, or the whole season), in an
@@ -1438,7 +1423,7 @@ mod cut_names {
     }
 
     #[test]
-    fn paired_by_id_when_its_name_says_so() {
+    fn paired_by_id_whatever_its_name_says() {
         let prefs = Prefs::default();
         let trusted = |t: &str| Release { title: t.into(), of_show: true, ..Default::default() };
         // another of its names, its season said
@@ -1449,9 +1434,6 @@ mod cut_names {
         // nothing said: the season searched, whole
         let i = read_release(&trusted("hovno 1080p WEB H264-NTb"), "24", 2, &prefs);
         assert_eq!((i.show.as_deref(), i.season, i.is_season_pack()), (Some("24"), Some(2), true));
-        // another show's episode, given the ID it was asked for: not it
-        let i = read_release(&trusted("[SubsPlease] Yomi no Tsugai - 24 (1080p) [A228D407].mkv"), "24", 1, &prefs);
-        assert_ne!(i.show.as_deref(), Some("24"));
     }
 
     #[test]
