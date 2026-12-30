@@ -783,7 +783,7 @@ fn seeders_text(n: i64, several: bool) -> String {
         (false, 1) => "seeder",
         (false, _) => "seeders",
     };
-    if several { format!("min. {n} {word}") } else { format!("{n} {word}") }
+    if several { format!("≥ {n} {word}") } else { format!("{n} {word}") }
 }
 
 /// A doubt in words.

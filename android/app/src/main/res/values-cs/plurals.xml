@@ -25,10 +25,10 @@
         <item quantity="other">%1$d seedů</item>
     </plurals>
     <plurals name="min_seeders_n">
-        <item quantity="one">nejméně %1$d seed</item>
-        <item quantity="few">nejméně %1$d seedy</item>
-        <item quantity="many">nejméně %1$d seedu</item>
-        <item quantity="other">nejméně %1$d seedů</item>
+        <item quantity="one">≥ %1$d seed</item>
+        <item quantity="few">≥ %1$d seedy</item>
+        <item quantity="many">≥ %1$d seedu</item>
+        <item quantity="other">≥ %1$d seedů</item>
     </plurals>
     <plurals name="sent">
         <item quantity="one">Stahuje se %1$d díl</item>

@@ -17,8 +17,8 @@
         <item quantity="other">%1$d seeders</item>
     </plurals>
     <plurals name="min_seeders_n">
-        <item quantity="one">at least %1$d seeder</item>
-        <item quantity="other">at least %1$d seeders</item>
+        <item quantity="one">≥ %1$d seeder</item>
+        <item quantity="other">≥ %1$d seeders</item>
     </plurals>
     <plurals name="sent">
         <item quantity="one">Downloading %1$d episode</item>
