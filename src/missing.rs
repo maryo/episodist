@@ -297,7 +297,8 @@ pub fn search_seasons(
                     }
                     // the best of them asked who shares them now (their trackers: seconds; the
                     // rest, DHT's peers, in the background)
-                    // (the best options, each of their releases in the episodes' order)
+                    // (the best options, each of their releases in the episodes' order: six to be had
+                    // looked for among the twelve best)
                     let looked = SeasonSearch::Done {
                         missing: missing.clone(),
                         found: found.clone(),
@@ -310,7 +311,7 @@ pub fn search_seasons(
                         aired: aired.clone(),
                     };
                     let (options, ranked) = season_options(&looked, season, prefs);
-                    let ask: Vec<Vec<crate::prowlarr::Release>> = options.iter().take(6).map(|o| option_releases(&looked, &ranked, o).into_iter().map(|(_, c)| c.release).collect()).collect();
+                    let ask: Vec<Vec<crate::prowlarr::Release>> = options.iter().take(12).map(|o| option_releases(&looked, &ranked, o).into_iter().map(|(_, c)| c.release).collect()).collect();
                     crate::swarm::ask_options(ask, std::time::Duration::from_secs(4));
                     let found_now = crate::swarm::apply(&found);
                     let mut choice = crate::release::choose(&found_now, &show.name, show.language.as_deref(), season, &numbers, prefs, groups.get(&season).map(String::as_str));

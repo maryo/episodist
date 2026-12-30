@@ -47,6 +47,8 @@ const KEPT: Duration = Duration::from_secs(30 * 60);
 /// How long a torrent is asked at most (its trackers answer within seconds; DHT's peers take
 /// longer to meet).
 const SLOW: Duration = Duration::from_secs(30);
+/// How many options asked side by side, and how many to find that can be had.
+const SIDE_BY_SIDE: usize = 6;
 /// How many of an option's torrents asked at once (after its first).
 const PER_OPTION: usize = 4;
 
@@ -205,53 +207,83 @@ fn answered(r: &Release) -> bool {
 }
 
 /// Asks who shares the options' releases (each option its releases in the episodes' order), in
-/// the background, the options side by side: of each only those whose source's number may not
-/// be believed (old, few); its first one alone, and the rest only when that one has seeders (none:
-/// the option cannot be had whole, nothing more asked of it). Waits `wait` at most for the
-/// first ones' answers (trackers answer in seconds).
+/// the background, six options side by side: of each only those whose source's number may not be
+/// believed (old, few), one after another from its first, a few at once after the first; one
+/// with none ends the option (it cannot be had whole: nothing more asked of it). An option found
+/// dead: the next one asked in its place, until six are known to be had (or the options end).
+/// Waits `wait` at most for the first ones' answers (trackers answer in seconds).
 pub fn ask_options(options: Vec<Vec<Release>>, wait: Duration) {
-    let mut firsts: Vec<Release> = Vec::new();
-    for releases in options {
-        let mut todo: Vec<Release> = Vec::new();
-        for r in releases {
-            if r.protocol != "http" && !believed(&r) && !todo.iter().any(|x| key(x) == key(&r)) {
-                todo.push(r);
-            }
-        }
-        let Some(first) = todo.first().cloned() else { continue };
-        firsts.push(first.clone());
-        std::thread::spawn(move || {
-            if claim(&first) {
-                ask_one(&first);
-            } else {
-                // (asked by another option or search now: its answer waited for)
-                let start = Instant::now();
-                while !answered(&first) && start.elapsed() < SLOW + Duration::from_secs(5) {
-                    std::thread::sleep(Duration::from_millis(500));
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let options: Vec<Vec<Release>> = options
+        .into_iter()
+        .map(|releases| {
+            let mut todo: Vec<Release> = Vec::new();
+            for r in releases {
+                if r.protocol != "http" && !believed(&r) && !todo.iter().any(|x| key(x) == key(&r)) {
+                    todo.push(r);
                 }
             }
-            if !known(&first).and_then(|s| s.seeds()).is_some_and(|n| n > 0) {
-                return;
+            todo
+        })
+        .collect();
+    let firsts: Vec<Release> = options.iter().take(SIDE_BY_SIDE).filter_map(|o| o.first().cloned()).collect();
+    // (how many options known to be had: nothing to ask, or the first with seeders)
+    let alive = std::sync::Arc::new(AtomicUsize::new(0));
+    let running = std::sync::Arc::new(AtomicUsize::new(0));
+    std::thread::spawn(move || {
+        for todo in options {
+            if alive.load(Ordering::Relaxed) >= SIDE_BY_SIDE {
+                break;
             }
-            // the rest, a few at a time
-            let rest = std::sync::Arc::new(Mutex::new(std::collections::VecDeque::from(todo[1..].to_vec())));
-            let workers: Vec<_> = (0..PER_OPTION)
-                .map(|_| {
-                    let rest = rest.clone();
-                    std::thread::spawn(move || {
-                        while let Some(r) = rest.lock().unwrap().pop_front() {
-                            if claim(&r) {
-                                ask_one(&r);
-                            }
+            if todo.is_empty() {
+                alive.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            while running.load(Ordering::Relaxed) >= SIDE_BY_SIDE {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            running.fetch_add(1, Ordering::Relaxed);
+            let (alive, running) = (alive.clone(), running.clone());
+            std::thread::spawn(move || {
+                let dead = std::sync::Arc::new(AtomicBool::new(false));
+                let ask = |r: &Release, dead: &AtomicBool| {
+                    if claim(r) {
+                        ask_one(r);
+                    } else {
+                        // (asked by another option or search now: its answer waited for)
+                        let start = Instant::now();
+                        while !answered(r) && start.elapsed() < SLOW + Duration::from_secs(5) {
+                            std::thread::sleep(Duration::from_millis(500));
                         }
-                    })
-                })
-                .collect();
-            for w in workers {
-                let _ = w.join();
-            }
-        });
-    }
+                    }
+                    if known(r).and_then(|s| s.seeds()).is_some_and(|n| n <= 0) {
+                        dead.store(true, Ordering::Relaxed);
+                    }
+                };
+                ask(&todo[0], &dead);
+                if known(&todo[0]).and_then(|s| s.seeds()).is_some_and(|n| n > 0) {
+                    alive.fetch_add(1, Ordering::Relaxed);
+                    // the rest, a few at once, until one has none
+                    let rest = std::sync::Arc::new(Mutex::new(std::collections::VecDeque::from(todo[1..].to_vec())));
+                    let workers: Vec<_> = (0..PER_OPTION)
+                        .map(|_| {
+                            let (rest, dead) = (rest.clone(), dead.clone());
+                            std::thread::spawn(move || {
+                                while !dead.load(Ordering::Relaxed) {
+                                    let Some(r) = rest.lock().unwrap().pop_front() else { break };
+                                    ask(&r, &dead);
+                                }
+                            })
+                        })
+                        .collect();
+                    for w in workers {
+                        let _ = w.join();
+                    }
+                }
+                running.fetch_sub(1, Ordering::Relaxed);
+            });
+        }
+    });
     let start = Instant::now();
     while start.elapsed() < wait && !firsts.iter().all(answered) {
         std::thread::sleep(Duration::from_millis(250));
