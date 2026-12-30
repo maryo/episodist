@@ -51,6 +51,42 @@ const SLOW: Duration = Duration::from_secs(30);
 const AT_ONCE: usize = 12;
 
 static KNOWN: LazyLock<Mutex<HashMap<String, (Instant, Swarm)>>> = LazyLock::new(Default::default);
+/// Each time something is learned (counted), and a wake-up for those waiting for it.
+static LEARNED: Mutex<u64> = Mutex::new(0);
+static LEARNT: std::sync::Condvar = std::sync::Condvar::new();
+
+static HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Told each time something is learned (the process's own wake-up for those listening).
+pub fn on_learned(hook: fn()) {
+    let _ = HOOK.set(hook);
+}
+
+fn learned() {
+    *LEARNED.lock().unwrap() += 1;
+    LEARNT.notify_all();
+    if let Some(h) = HOOK.get() {
+        h();
+    }
+}
+
+/// How many times something was learned so far: to wait for more (`wait_for_more`).
+pub fn learned_count() -> u64 {
+    *LEARNED.lock().unwrap()
+}
+
+/// Waits until something is learned after `seen` (`learned_count`), `wait` at most; what is
+/// counted then.
+pub fn wait_for_more(seen: u64, wait: Duration) -> u64 {
+    let now = LEARNED.lock().unwrap();
+    let (now, _) = LEARNT.wait_timeout_while(now, wait, |c| *c == seen).unwrap();
+    *now
+}
+
+/// Whether any release of these is still being asked.
+pub fn asking(found: &[Release]) -> bool {
+    found.iter().any(|r| matches!(known(r), Some(Swarm::Asking) | Some(Swarm::Met { done: false, .. })))
+}
 
 fn key(r: &Release) -> String {
     format!("{}\u{1}{}", r.title, r.size)
@@ -86,9 +122,10 @@ fn age_days(r: &Release) -> Option<i64> {
 }
 
 /// Whether the source's number of seeders may be believed, its torrent not asked: young, or so
-/// many (an old torrent its few seeders likely left).
+/// many (an old torrent its few seeders likely left), or none.
 fn believed(r: &Release) -> bool {
-    r.seeders.is_some_and(|s| s >= MANY) || age_days(r).is_some_and(|a| a <= FRESH_DAYS)
+    // (none said: believed too, the torrent not worth asking; one that has some since is rare)
+    r.seeders.is_some_and(|s| s >= MANY || s <= 0) || age_days(r).is_some_and(|a| a <= FRESH_DAYS)
 }
 
 /// The releases as their torrents are now: their seeders what was learned of them; not asked
@@ -158,7 +195,10 @@ pub fn ask(releases: Vec<Release>, wait: Duration) {
                 let Some(r) = queue.lock().unwrap().pop() else { break };
                 let k = key(&r);
                 let set = |s: Swarm| {
-                    KNOWN.lock().unwrap().insert(k.clone(), (Instant::now(), s));
+                    let changed = KNOWN.lock().unwrap().insert(k.clone(), (Instant::now(), s)).map(|(_, old)| old) != Some(s);
+                    if changed {
+                        learned();
+                    }
                 };
                 let Some(source) = crate::download::Source::of(&r) else {
                     set(Swarm::Failed);

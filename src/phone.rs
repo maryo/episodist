@@ -64,6 +64,13 @@ fn had(c: &Config, show: &Show, seasons: &[u32], queued: &[(u64, u32, u32)]) -> 
 }
 
 /// A phone's question: Some(answer, or why not) when it is one of these.
+/// The seasons searched lately whose releases are still being asked who shares them.
+pub fn seasons_asking() -> Vec<(u64, u32)> {
+    let searches = SEARCHES.lock().unwrap();
+    let Some(m) = searches.as_ref() else { return Vec::new() };
+    m.iter().filter(|(_, s)| matches!(s, SeasonSearch::Done { found, .. } if episodist::swarm::asking(found))).map(|(k, _)| *k).collect()
+}
+
 pub fn answer(method: &str, path: &str, body: &[u8], queued: &[(u64, u32, u32)]) -> Option<Result<serde_json::Value, String>> {
     let route = path.split('?').next().unwrap_or("");
     let c = config();

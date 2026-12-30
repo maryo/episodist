@@ -25,6 +25,8 @@ import kotlinx.coroutines.launch
 object Watcher {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val state = MutableStateFlow<List<Job>>(emptyList())
+    /** A season's options told anew (its releases' seeders learned on the PC). */
+    val seasonOptions = kotlinx.coroutines.flow.MutableSharedFlow<Event.SeasonOptions>(extraBufferCapacity = 16)
     /** Whether the PC answers (false: it did not, the last time). */
     val reachable = MutableStateFlow(true)
     private var watching: Pc? = null
@@ -44,11 +46,16 @@ object Watcher {
                 var fails = 0
                 while (true) {
                     try {
-                        Api.events(pc).collect {
+                        Api.events(pc).collect { e ->
                             fails = 0
                             reachable.value = true
-                            state.value = it
-                            tell(app, it)
+                            when (e) {
+                                is Event.Jobs -> {
+                                    state.value = e.jobs
+                                    tell(app, e.jobs)
+                                }
+                                is Event.SeasonOptions -> seasonOptions.tryEmit(e)
+                            }
                         }
                     } catch (e: Exception) {
                         fails++

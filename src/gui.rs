@@ -775,6 +775,21 @@ fn picture_text(p: episodist::release::Picture) -> String {
     t
 }
 
+/// While releases found are asked who shares them: `redraw` at each answer (the window shows
+/// what is learned), and once when done.
+fn redraw_while_asked(found: &[episodist::prowlarr::Release], redraw: &dyn Fn()) {
+    let mut seen = episodist::swarm::learned_count();
+    let start = std::time::Instant::now();
+    while episodist::swarm::asking(found) && start.elapsed() < std::time::Duration::from_secs(60) {
+        let now = episodist::swarm::wait_for_more(seen, std::time::Duration::from_secs(5));
+        if now != seen {
+            seen = now;
+            redraw();
+        }
+    }
+    redraw();
+}
+
 fn seeders_text(n: i64, several: bool) -> String {
     let word = match (czech(), n) {
         (true, 1) => "seed",
@@ -3072,10 +3087,17 @@ impl RenameWindow {
         }
         let report = context.completion();
         self.hunt_tasks.push(context.spawn_background(move |_| {
+            let found: Mutex<Vec<episodist::prowlarr::Release>> = Mutex::new(Vec::new());
             let tell = |season: u32, h: SeasonSearch| {
+                if let SeasonSearch::Done { found: f, .. } = &h {
+                    found.lock().unwrap().extend(f.iter().cloned());
+                }
                 let _ = report.clone().complete(Msg::Hunted(Arc::new(Mutex::new(Some(((show.id, season), h))))));
             };
             search_seasons(&engine.client, &show, &seasons, &present, &groups, prowlarr.as_ref(), &prefs, &tell);
+            redraw_while_asked(&found.into_inner().unwrap(), &|| {
+                let _ = report.clone().complete(Msg::Nothing);
+            });
             Msg::Nothing
         }));
     }
@@ -4737,10 +4759,17 @@ impl RenameWindow {
         }
         let report = context.completion();
         std::thread::spawn(move || {
+            let found: Mutex<Vec<episodist::prowlarr::Release>> = Mutex::new(Vec::new());
             let tell = |season: u32, h: SeasonSearch| {
+                if let SeasonSearch::Done { found: f, .. } = &h {
+                    found.lock().unwrap().extend(f.iter().cloned());
+                }
                 let _ = report.clone().complete(Msg::NewShowHunted(show_id, Arc::new(Mutex::new(Some((season, h))))));
             };
             search_seasons(&engine.client, &show, &seasons, &present, &groups, prowlarr.as_ref(), &prefs, &tell);
+            redraw_while_asked(&found.into_inner().unwrap(), &|| {
+                let _ = report.clone().complete(Msg::Nothing);
+            });
         });
     }
 

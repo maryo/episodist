@@ -133,11 +133,16 @@ fn changed() {
 }
 
 /// Tells a window the jobs' states as they change (Server-Sent Events): the state at once, then
-/// at each change; a ping now and then (a window gone ends this).
+/// at each change; and a season's options anew ("event: options") as who shares its releases is
+/// learned, while they are asked and once more when done; a ping now and then (a window gone
+/// ends this).
 fn events(mut out: std::net::TcpStream, shared: &Arc<Mutex<Shared>>) -> std::io::Result<()> {
     write!(out, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n")?;
     let mut last = String::new();
     let mut seen = u64::MAX;
+    let mut learned = episodist::swarm::learned_count();
+    // (the seasons being asked when last told: told once more when done)
+    let mut asking: Vec<(u64, u32)> = Vec::new();
     loop {
         let now = *CHANGES.lock().unwrap();
         if now != seen {
@@ -147,6 +152,21 @@ fn events(mut out: std::net::TcpStream, shared: &Arc<Mutex<Shared>>) -> std::io:
                 write!(out, "data: {state}\n\n")?;
                 out.flush()?;
                 last = state;
+            }
+            let count = episodist::swarm::learned_count();
+            if count != learned {
+                learned = count;
+                let now_asking = crate::phone::seasons_asking();
+                let queued: Vec<Key> = shared.lock().unwrap().entries.iter().filter(|e| e.state.status.is_running() || matches!(e.state.status, Status::Failed(_))).flat_map(|e| e.job.keys.clone()).collect();
+                for &(id, season) in now_asking.iter().chain(asking.iter().filter(|k| !now_asking.contains(k))) {
+                    if let Some(Ok(mut v)) = crate::phone::answer("GET", &format!("/api/options?id={id}&season={season}&again=1"), &[], &queued) {
+                        v["id"] = serde_json::json!(id);
+                        v["season"] = serde_json::json!(season);
+                        write!(out, "event: options\ndata: {v}\n\n")?;
+                        out.flush()?;
+                    }
+                }
+                asking = now_asking;
             }
         }
         // a change, or a ping after a while (to notice a window gone)
@@ -194,6 +214,8 @@ pub(crate) fn run() -> anyhow::Result<()> {
     remote_listen(&shared);
     // the downloads' port asked of the router at once (whether peers reach us known early)
     std::thread::spawn(episodist::download::start_listening);
+    // who shares releases, as learned: told to those listening as a change
+    episodist::swarm::on_learned(changed);
     // downloading, one job after another
     {
         let shared = shared.clone();

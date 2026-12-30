@@ -54,6 +54,12 @@ data class Season(val number: Int, val episodes: List<Episode>) {
 data class Option(val group: String, val quality: String, val desc: String, val count: Int, val perEpisode: Long?, val seeders: Long?, val several: Boolean, val chosen: Boolean, val same: Boolean = false, val picture: String? = null, val rest: String? = null, val pages: List<Pair<String, String>> = emptyList(), val seedersBy: String = "source")
 
 /** A season's releases looked for: the episodes missing, the options; or why none. */
+/** What the PC tells as it changes. */
+sealed class Event {
+    data class Jobs(val jobs: List<Job>) : Event()
+    data class SeasonOptions(val id: Long, val season: Int, val options: Options) : Event()
+}
+
 data class Options(val state: String, val why: String?, val missing: List<Int>, val options: List<Option>)
 
 /** A library's show missing episodes: by season, those missing, whether the season is new. */
@@ -167,15 +173,25 @@ object Api {
         }
     }
 
-    /** The downloads as they change (the PC tells each change; a lost connection ends it). */
-    fun events(pc: Pc): Flow<List<Job>> = callbackFlow {
+    /** What the PC tells as it changes: the downloads, or a season's options anew (its releases'
+     * seeders learned). A lost connection ends it. */
+    fun events(pc: Pc): Flow<Event> = callbackFlow {
         val c = open(pc.base + "/events", pc.key, "GET", null, readTimeout = 60_000)
         try {
             if (c.responseCode >= 400) throw ApiError("HTTP ${c.responseCode}")
             c.inputStream.bufferedReader().use { r ->
+                var name = ""
                 while (isActive) {
                     val line = r.readLine() ?: break
-                    if (line.startsWith("data: ")) trySend(jobs(JSONArray(line.removePrefix("data: "))))
+                    when {
+                        line.startsWith("event: ") -> name = line.removePrefix("event: ")
+                        line.startsWith("data: ") -> {
+                            val data = line.removePrefix("data: ")
+                            if (name == "options") JSONObject(data).let { trySend(Event.SeasonOptions(it.getLong("id"), it.getInt("season"), optionsOf(it))) }
+                            else trySend(Event.Jobs(jobs(JSONArray(data))))
+                        }
+                        line.isEmpty() -> name = ""
+                    }
                 }
             }
         } finally {
@@ -224,8 +240,11 @@ object Api {
     }
 
     /** A season's releases (searched on the PC through Prowlarr: may take a while). */
-    suspend fun options(pc: Pc, id: Long, season: Int, again: Boolean = false): Options {
-        val o = JSONObject(call(pc, "GET", "/api/options?id=$id&season=$season" + (if (again) "&again=1" else ""), readTimeout = 180_000))
+    suspend fun options(pc: Pc, id: Long, season: Int): Options =
+        optionsOf(JSONObject(call(pc, "GET", "/api/options?id=$id&season=$season", readTimeout = 180_000)))
+
+    /** A season's options as the PC tells them. */
+    fun optionsOf(o: JSONObject): Options {
         val m = o.optJSONArray("missing") ?: JSONArray()
         val a = o.optJSONArray("options") ?: JSONArray()
         return Options(

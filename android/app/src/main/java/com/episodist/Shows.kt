@@ -124,16 +124,17 @@ fun ShowScreen(pc: Pc, show: Show, checkedAtFirst: Set<Int>, snackbar: SnackbarH
             val o = runCatching { Api.options(pc, show.id, season) }.getOrElse { Options("failed", it.message ?: unreachable, emptyList(), emptyList()) }
             options[season] = o
             o.options.firstOrNull { it.chosen }?.let { picked[season] = it }
-            // seeders still being asked (DHT's peers, half a minute at most): asked again a while
-            var o2 = o
-            repeat(12) {
-                if (o2.options.none { it.seedersBy == "asking" }) return@launch
-                delay(3_000)
-                o2 = runCatching { Api.options(pc, show.id, season, again = true) }.getOrNull() ?: return@launch
-                options[season] = o2
-                // (the one picked kept, its numbers anew)
-                picked[season]?.let { p -> o2.options.firstOrNull { it.group == p.group && it.quality == p.quality }?.let { picked[season] = it } }
-            }
+        }
+    }
+    // a season's options told anew as its releases' seeders are learned on the PC (the one picked
+    // kept, its numbers anew)
+    val context = androidx.compose.ui.platform.LocalContext.current
+    LaunchedEffect(show.id) {
+        Watcher.jobs(context, pc)
+        Watcher.seasonOptions.collect { e ->
+            if (e.id != show.id || options[e.season] == null) return@collect
+            options[e.season] = e.options
+            picked[e.season]?.let { p -> e.options.options.firstOrNull { it.group == p.group && it.quality == p.quality }?.let { picked[e.season] = it } }
         }
     }
     fun toggle(season: Int) {
