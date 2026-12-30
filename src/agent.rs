@@ -473,7 +473,8 @@ fn next_ready(shared: &Arc<Mutex<Shared>>) -> Option<(Job, Arc<Control>)> {
         let mut s = shared.lock().unwrap();
         // (failed ones stay: tried again or cancelled by hand)
         let before = s.entries.len();
-        s.entries.retain(|e| matches!(e.state.status, Status::Failed(_)) || e.ended.is_none_or(|t| t.elapsed() < Duration::from_secs(600)));
+        // (cancelled ones: gone at once, as asked)
+        s.entries.retain(|e| matches!(e.state.status, Status::Failed(_)) || (!matches!(e.state.status, Status::Cancelled) && e.ended.is_none_or(|t| t.elapsed() < Duration::from_secs(600))));
         if s.entries.len() != before {
             changed();
         }

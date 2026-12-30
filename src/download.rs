@@ -940,14 +940,34 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
             let _ = manager.session().remove_torrent(&handle, RemoveFlags::DELETE_PARTFILE);
             // cancelled: what came goes too (stopped: kept, the next time goes on from it)
             if Control::get(&control.cancel) {
-                std::thread::sleep(Duration::from_millis(500));
+                let mut gone: Vec<PathBuf> = Vec::new();
                 for (_, to) in &picked {
-                    let _ = std::fs::remove_file(part_of(to));
-                    // (named already to be played: not whole, goes too)
+                    gone.push(part_of(to));
+                    // (named already to be played: not whole, goes too, and the subtitles found
+                    // for it: "….srt", "….cs.srt")
                     if playable.contains(to) {
-                        let _ = std::fs::remove_file(to);
+                        gone.push(to.clone());
                         forget_playable(to);
+                        if let (Some(dir), Some(stem)) = (to.parent(), to.file_stem().map(|s| s.to_string_lossy().into_owned())) {
+                            for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                                let name = f.file_name().to_string_lossy().into_owned();
+                                if name.starts_with(&format!("{stem}.")) && SUBTITLES.iter().any(|x| name.to_lowercase().ends_with(&format!(".{x}"))) {
+                                    gone.push(f.path());
+                                }
+                            }
+                        }
                     }
+                }
+                // (libtorrent lets go of its files a while after: tried again for some seconds)
+                for _ in 0..20 {
+                    gone.retain(|p| p.exists() && std::fs::remove_file(p).is_err());
+                    if gone.is_empty() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                for p in &gone {
+                    crate::log(&format!("download: cancelled, cannot remove {} (in use?)", p.display()));
                 }
             }
             bail!("stopped");
