@@ -805,8 +805,9 @@ impl Candidate {
     pub fn picture_ratio(&self, runtime: Option<u32>) -> Option<f64> {
         let r = self.video_mbps(runtime)? / self.ideal_mbps();
         Some(match self.info.source {
-            // (encoded by its group, "x265": no stream as it came, judged by its bit rate)
-            Some("WEB-DL") if !self.info.encoded => r.max(0.7 * (r / 0.625).min(1.0)),
+            // (encoded by its group, "x265": no stream as it came, judged by its bit rate; a
+            // "WEB" one with the stream's own codec, "H264", is one)
+            Some("WEB-DL") | Some("WEB") if !self.info.encoded => r.max(0.7 * (r / 0.625).min(1.0)),
             // (a stream encoded again: never better than what it was made of, very good at most)
             Some("WEBRip") => r.min(0.89),
             _ => r,
