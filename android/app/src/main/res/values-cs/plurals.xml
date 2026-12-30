@@ -42,4 +42,10 @@
         <item quantity="many">Stahuje se %1$d dílu</item>
         <item quantity="other">Stahuje se %1$d dílů</item>
     </plurals>
+    <plurals name="n_torrents">
+        <item quantity="one">%1$d torrent</item>
+        <item quantity="few">%1$d torrenty</item>
+        <item quantity="many">%1$d torrentu</item>
+        <item quantity="other">%1$d torrentů</item>
+    </plurals>
 </resources>

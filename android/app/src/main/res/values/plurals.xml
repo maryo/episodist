@@ -28,4 +28,8 @@
         <item quantity="one">Downloading %1$d episode</item>
         <item quantity="other">Downloading %1$d episodes</item>
     </plurals>
+    <plurals name="n_torrents">
+        <item quantity="one">%1$d torrent</item>
+        <item quantity="other">%1$d torrents</item>
+    </plurals>
 </resources>

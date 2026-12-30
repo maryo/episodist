@@ -103,6 +103,18 @@ private fun GroupCard(pc: Pc, g: Group) {
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    // what is downloaded: the release (several: their group, how many torrents)
+                    val releases = g.jobs.map { it.release }.distinct()
+                    Text(
+                        if (releases.size == 1) releases[0]
+                        else releases.map { it.substringAfterLast('-').substringBefore(' ').trim() }.distinct().let { gs ->
+                            (if (gs.size == 1) gs[0] + " · " else "") + pluralStringResource(R.plurals.n_torrents, releases.size, releases.size)
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
                 if (running) {
                     // (paused: ▶ filled in the app's colour, what says it is paused and goes on)
