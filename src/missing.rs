@@ -339,7 +339,7 @@ pub fn search_seasons(
                     let (options, ranked) = season_options(&looked, season, prefs);
                     let ask: Vec<Vec<crate::prowlarr::Release>> = options.iter().take(20).map(|o| option_releases(&looked, &ranked, o).into_iter().map(|(_, c)| c.release).collect()).collect();
                     set_phase((show.id, season), Some("checking"));
-                    crate::swarm::ask_options(ask, std::time::Duration::from_secs(35));
+                    crate::swarm::ask_options(ask, std::time::Duration::from_secs(16));
                     set_phase((show.id, season), None);
                     let found_now = crate::swarm::apply(&found);
                     let mut choice = crate::release::choose(&found_now, &show.name, show.language.as_deref(), season, &numbers, prefs, groups.get(&season).map(String::as_str));
