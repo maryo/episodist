@@ -40,8 +40,11 @@ pub struct SeasonOption {
     pub seeders: Option<i64>,
     pub several: bool,
     /// What its seeders are said by: "checked" (its torrents asked now), "source" (the source's
-    /// number, young or many), "asking", "unknown"
+    /// number, young or many), "partly" (some of its releases known: the fewest of those),
+    /// "asking", "unknown"
     pub seeders_by: &'static str,
+    /// Of its releases, how many have their seeders known ("partly": the rest not yet)
+    pub known_of: (usize, usize),
 }
 
 
@@ -95,14 +98,23 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
         let sizes_known = !taken.is_empty() && taken.iter().all(|t| t.release.size > 0);
         // (each release's size an episode: a pack's over its episodes, several seasons' too)
         let per_episode = (sizes_known && count > 0 && taken.iter().all(|t| t.per_episode > 0)).then(|| taken.iter().map(|t| t.per_episode).sum::<i64>() / taken.len() as i64);
-        let seeders = if taken.iter().all(|t| t.release.seeders.is_some()) { taken.iter().filter_map(|t| t.release.seeders).min() } else { None };
-        // (said by the least sure of them)
-        let by: Vec<&str> = taken.iter().map(|t| crate::swarm::said_by(&t.release)).collect();
-        let seeders_by = ["asking", "unknown", "source", "checked"].into_iter().find(|b| by.contains(b)).unwrap_or("unknown");
+        // its seeders: the fewest of its releases known (one known to have none: none, it cannot
+        // be had whole); some not known yet: of those known, said so ("partly")
+        let known: Vec<(i64, &str)> = taken.iter().filter_map(|t| Some((t.release.seeders?, crate::swarm::said_by(&t.release)))).collect();
+        let dead = known.iter().find(|(n, _)| *n <= 0);
+        let seeders = dead.map(|d| d.0).or_else(|| known.iter().map(|k| k.0).min());
+        let by_of = |list: &[&str]| ["asking", "unknown", "source", "checked"].into_iter().find(|b| list.contains(b)).unwrap_or("unknown");
+        let seeders_by = match dead {
+            Some((_, b)) => *b,
+            None if known.len() == taken.len() => by_of(&known.iter().map(|k| k.1).collect::<Vec<_>>()),
+            None if !known.is_empty() => "partly",
+            None => by_of(&taken.iter().map(|t| crate::swarm::said_by(&t.release)).collect::<Vec<_>>()),
+        };
+        let known_of = (known.len(), taken.len());
         // how good its picture is: its releases' bit rates against the ideal one, on average
         let rates: Vec<f64> = taken.iter().filter_map(|t| t.picture_ratio(prefs.runtime)).collect();
         let picture = (!rates.is_empty() && rates.len() == taken.len()).then(|| crate::release::Picture::of(rates.iter().sum::<f64>() / rates.len() as f64));
-        out.push(SeasonOption { group: g, quality: kind, desc, count, per_episode, picture, seeders, several: taken.len() > 1, seeders_by });
+        out.push(SeasonOption { group: g, quality: kind, desc, count, per_episode, picture, seeders, several: taken.len() > 1, seeders_by, known_of });
     }
     // more episodes first, then as ranked (an allowed quality, the preferences)
     out.sort_by_key(|o| std::cmp::Reverse(o.count));
@@ -281,15 +293,34 @@ pub fn search_seasons(
                     }
                     // the best of them asked who shares them now (their trackers: seconds; the
                     // rest, DHT's peers, in the background)
+                    // (the best options whole, each of their releases; then the best releases besides)
                     let mut ask: Vec<crate::prowlarr::Release> = Vec::new();
-                    for c in crate::release::ranked(&crate::swarm::apply(&found), &show.name, show.language.as_deref(), season, &numbers, &loose) {
-                        if !ask.iter().any(|r| r.title == c.release.title && r.size == c.release.size) {
-                            ask.push(c.release.clone());
+                    let add = |r: &crate::prowlarr::Release, ask: &mut Vec<crate::prowlarr::Release>| {
+                        if !ask.iter().any(|x| x.title == r.title && x.size == r.size) {
+                            ask.push(r.clone());
                         }
-                        if ask.len() >= 15 {
-                            break;
+                    };
+                    let looked = SeasonSearch::Done {
+                        missing: missing.clone(),
+                        found: found.clone(),
+                        choice: crate::release::Choice::Incomplete { have: Vec::new() },
+                        show: show.name.clone(),
+                        language: show.language.clone(),
+                        names: names.clone(),
+                        year: show.year(),
+                        last_year,
+                        aired: aired.clone(),
+                    };
+                    let (options, ranked) = season_options(&looked, season, prefs);
+                    for o in options.iter().take(6) {
+                        for (_, c) in option_releases(&looked, &ranked, o) {
+                            add(&c.release, &mut ask);
                         }
                     }
+                    for c in ranked.iter().take(15) {
+                        add(&c.release, &mut ask);
+                    }
+                    ask.truncate(60);
                     crate::swarm::ask(ask, std::time::Duration::from_secs(4));
                     let found_now = crate::swarm::apply(&found);
                     let mut choice = crate::release::choose(&found_now, &show.name, show.language.as_deref(), season, &numbers, prefs, groups.get(&season).map(String::as_str));

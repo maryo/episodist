@@ -5286,6 +5286,7 @@ impl RenameWindow {
                                 // seeders as learned now; the source's only when it may be believed
                                 match (o.seeders, o.seeders_by) {
                                     (Some(n), "checked") => parts.push(seeders_text(n, o.several)),
+                                    (Some(n), "partly") => parts.push(format!("{} ({} {} {} {})", seeders_text(n, o.several), tr("ověřeno", "checked"), o.known_of.0, tr("z", "of"), o.known_of.1)),
                                     (Some(n), _) => parts.push(format!("{} {}", seeders_text(n, o.several), tr("podle zdroje", "as the source says"))),
                                     (None, "asking") => parts.push(tr("ověřuji seedy…", "asking for seeders…").to_string()),
                                     (None, _) => parts.push(tr("seedy neznámé", "seeders not known").to_string()),

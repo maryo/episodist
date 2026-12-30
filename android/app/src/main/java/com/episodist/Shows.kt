@@ -349,7 +349,11 @@ private fun optionFacts(o: Option, of: Int): String {
         o.seeders != null -> {
             val n = o.seeders.toInt()
             val t = pluralStringResource(if (o.several) R.plurals.min_seeders_n else R.plurals.seeders_n, n, n)
-            parts += if (o.seedersBy == "checked") t else t + " " + stringResource(R.string.as_source_says)
+            parts += when (o.seedersBy) {
+                "checked" -> t
+                "partly" -> t + " " + stringResource(R.string.checked_of, o.knownOf.first, o.knownOf.second)
+                else -> t + " " + stringResource(R.string.as_source_says)
+            }
         }
         o.seedersBy == "asking" -> parts += stringResource(R.string.asking_seeders)
         else -> parts += stringResource(R.string.seeders_unknown)
