@@ -861,7 +861,9 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
         if let Some(i) = handle.torrent_info()? {
             break i;
         }
-        progress(&Progress { metadata: true, ..Default::default() });
+        // (who it meets meanwhile told too: none at all says more than waiting)
+        let (seeds, peers) = handle.status().map_or((0, 0), |s| (s.num_seeds, (s.num_peers - s.num_seeds).max(0)));
+        progress(&Progress { metadata: true, seeds, peers, ..Default::default() });
         std::thread::sleep(Duration::from_millis(300));
     };
     // (the torrent's own name: a magnet often has none)

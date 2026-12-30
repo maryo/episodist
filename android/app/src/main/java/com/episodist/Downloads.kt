@@ -25,7 +25,7 @@ import kotlinx.coroutines.launch
 /// A torrent's seeds and peers now: "3 seedy · 5 peerů".
 @Composable
 private fun swarm(s: Status.Going): String =
-    pluralStringResource(R.plurals.seeders_n, s.seeds, s.seeds) + " · " + pluralStringResource(R.plurals.peers_n, s.peers, s.peers)
+    pluralStringResource(R.plurals.seeders_n, s.seeds, s.seeds) + ", " + pluralStringResource(R.plurals.peers_n, s.peers, s.peers)
 
 private data class Group(val show: String, val showId: Long, val season: Int, val jobs: List<Job>) {
     val keys get() = jobs.flatMap { it.keys.filter { k -> k.season == season } }
@@ -108,7 +108,7 @@ private fun GroupCard(pc: Pc, g: Group) {
                     Text(
                         if (releases.size == 1) releases[0]
                         else releases.map { it.substringAfterLast('-').substringBefore(' ').trim() }.distinct().let { gs ->
-                            (if (gs.size == 1) gs[0] + " · " else "") + pluralStringResource(R.plurals.n_torrents, releases.size, releases.size)
+                            (if (gs.size == 1) gs[0] + ", " else "") + pluralStringResource(R.plurals.n_torrents, releases.size, releases.size)
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -153,7 +153,7 @@ private fun GroupCard(pc: Pc, g: Group) {
                                 Text(name, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 // several torrents: each one's seeds and peers under its first episode
                                 // (one torrent: said once, above)
-                                if (g.jobs.size > 1 && s != null && !s.metadata && i == 0 && !j.paused) Text(
+                                if (g.jobs.size > 1 && s != null && i == 0 && !j.paused) Text(
                                     swarm(s),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
