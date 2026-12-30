@@ -186,14 +186,15 @@ pub fn ask(releases: Vec<Release>, wait: Duration) {
         return;
     }
     let keys: Vec<String> = todo.iter().map(key).collect();
-    let queue = std::sync::Arc::new(Mutex::new(todo));
+    let queue = std::sync::Arc::new(Mutex::new(std::collections::VecDeque::from(todo)));
     let mut threads = Vec::new();
     let n = queue.lock().unwrap().len().min(AT_ONCE);
     for _ in 0..n {
         let queue = queue.clone();
         threads.push(std::thread::spawn(move || {
             loop {
-                let Some(r) = queue.lock().unwrap().pop() else { break };
+                // (in their order: the best first)
+                let Some(r) = queue.lock().unwrap().pop_front() else { break };
                 let k = key(&r);
                 let set = |s: Swarm| {
                     let changed = KNOWN.lock().unwrap().insert(k.clone(), (Instant::now(), s)).map(|(_, old)| old) != Some(s);
