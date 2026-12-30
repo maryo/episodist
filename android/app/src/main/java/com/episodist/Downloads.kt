@@ -157,7 +157,8 @@ private fun GroupCard(pc: Pc, g: Group) {
                                 // several torrents: each one's seeds and peers under its first episode
                                 // (one torrent: said once, above)
                                 if (g.jobs.size > 1 && s != null && i == 0 && !j.paused) Text(
-                                    groupOf(j.release) + ", " + swarm(s),
+                                    // (its group only when the torrents' groups differ: one group said above)
+                                    (if (g.jobs.map { groupOf(it.release) }.distinct().size > 1) groupOf(j.release) + ", " else "") + swarm(s),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
