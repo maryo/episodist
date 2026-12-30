@@ -562,6 +562,74 @@ pub fn files_and_hash_of(source: &Source, wait: Duration, stop: &dyn Fn() -> boo
 }
 
 
+/// Who shares a torrent now: as its trackers say (asked at once, a second or two), else, none
+/// answering in `slow`, as the peers met through DHT show (the seeds among them). `seen`
+/// (seeds, peers, by a tracker, the last word) told whenever known better, the last word once.
+/// Nothing downloaded but its list of files.
+pub fn swarm_now(source: &Source, slow: Duration, seen: &dyn Fn(i64, i64, bool, bool)) -> Result<()> {
+    let dir = work_dir().context("no folder for downloads")?.join("look");
+    std::fs::create_dir_all(&dir)?;
+    let mut fetched = None;
+    let source = match source {
+        Source::Url(u) => {
+            let s = fetch_torrent(u)?;
+            if let Source::File(f) = &s {
+                fetched = Some(f.clone());
+            }
+            s
+        }
+        s => s.clone(),
+    };
+    let manager = look_session()?;
+    let mut params = match &source {
+        Source::Magnet(m) => AddTorrentParams::from_magnet(m)?,
+        Source::File(file) => AddTorrentParams::from_file(file)?,
+        Source::Url(u) | Source::Direct(u) => bail!("not a torrent: {u}"),
+    };
+    params.set_flags(params.flags() | TorrentFlags::DEFAULT_DONT_DOWNLOAD);
+    let handle = manager.download(&params, &dir)?;
+    let start = Instant::now();
+    // (a tracker's answer: a little longer for the others' too, the most of them taken)
+    let mut answered: Option<Instant> = None;
+    let mut tracker = (-1i64, -1i64);
+    let mut met = (0i64, 0i64);
+    loop {
+        if let Ok(st) = handle.status() {
+            if st.num_complete >= 0 {
+                let now = (i64::from(st.num_complete), i64::from(st.num_incomplete.max(0)));
+                if now > tracker {
+                    tracker = now;
+                    seen(tracker.0, tracker.1, true, false);
+                }
+                answered.get_or_insert_with(Instant::now);
+            }
+            // (the peers met besides: a tracker that knows nobody may not know the swarm)
+            let now = (i64::from(st.num_seeds.max(st.list_seeds)), i64::from(st.list_peers.max(st.num_peers)));
+            if now.0 > met.0 || now.1 > met.1 {
+                met = (met.0.max(now.0), met.1.max(now.1));
+                if tracker.0 <= 0 {
+                    seen(met.0, met.1, false, false);
+                }
+            }
+        }
+        // (a tracker that knows seeds: enough; one that knows none: the DHT's peers asked too)
+        if answered.is_some_and(|t| t.elapsed() >= Duration::from_millis(1500)) && tracker.0 > 0 || start.elapsed() >= slow {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    if tracker.0 > 0 || (tracker.0 == 0 && met.0 == 0) {
+        seen(tracker.0, tracker.1.max(met.1), true, true);
+    } else {
+        seen(met.0, met.1, false, true);
+    }
+    let _ = manager.session().remove_torrent(&handle, RemoveFlags::DELETE_PARTFILE);
+    if let Some(f) = fetched {
+        let _ = std::fs::remove_file(f);
+    }
+    Ok(())
+}
+
 /// The subtitles a torrent's files bring in `languages`: each language once, and whether they
 /// are pictures only (VobSub, PGS) there.
 pub fn subtitles_brought(files: &[(String, i64)], languages: &[String]) -> Vec<(String, bool)> {

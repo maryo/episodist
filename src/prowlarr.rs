@@ -53,6 +53,10 @@ pub struct Release {
     /// How many files the torrent has (0 or none: not said)
     #[serde(default)]
     pub files: Option<i64>,
+    /// Who shares it now, as its torrent was asked (see `swarm`; None: not asked). `seeders`
+    /// then what was learned, not the source's number.
+    #[serde(default)]
+    pub checked: Option<crate::swarm::Swarm>,
     /// The source said it is the wanted show (by its ID): it is, whatever its name
     #[serde(default)]
     pub of_show: bool,

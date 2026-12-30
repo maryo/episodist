@@ -19,6 +19,7 @@ pub mod prowlarr;
 pub mod release;
 pub mod missing;
 pub mod download;
+pub mod swarm;
 pub mod queue;
 pub mod remote;
 

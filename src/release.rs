@@ -978,7 +978,7 @@ pub fn why_not(r: &Release, show: &str, original: Option<&str>, season: u32, wan
 /// stars) before a worse one, among those the codec preferred (with its bit depth, as listed)
 /// before the better picture, among worse ones the better picture first (see
 /// `Candidate::picture`); then source, preferred groups, original sound, seeders.
-type Score = (bool, bool, bool, i64, i64, i64, i64, i64, i64, bool, i64);
+type Score = (i8, bool, bool, i64, i64, i64, i64, i64, i64, bool, i64);
 
 /// Where a release's source is in `sources` (higher is better); an entry may name several sharing
 /// one place ("WEB-DL / BluRay": the codec then decides between them).
@@ -1000,8 +1000,12 @@ fn score(c: &Candidate, prefs: &Prefs, group: Option<&str>) -> Score {
     // then the better picture; under it the better picture first
     let very_good = picture >= 8;
     (
-        // (seeders unknown: taken as coming)
-        c.release.seeders.is_none() || seeders >= prefs.min_seeders,
+        // enough seeders known first, then not known (may come), then too few known
+        match c.release.seeders {
+            Some(s) if s >= prefs.min_seeders => 2,
+            None => 1,
+            Some(_) => 0,
+        },
         group.is_some_and(|want| g.is_some_and(|g| g.eq_ignore_ascii_case(want))),
         very_good,
         if very_good { codec } else { 0 },

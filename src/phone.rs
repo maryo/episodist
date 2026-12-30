@@ -120,15 +120,22 @@ pub fn answer(method: &str, path: &str, body: &[u8], queued: &[(u64, u32, u32)])
             let show = client.show(id).map_err(|e| format!("{e:#}"))?;
             let present = had(&c, &show, &[season], queued);
             let prowlarr = episodist::prowlarr::find(c.torrents.prowlarr_url.as_deref(), c.torrents.prowlarr_key.as_deref());
-            let found: Mutex<Option<SeasonSearch>> = Mutex::new(None);
+            // (asked again for seeders learned since: the search kept, not searched anew)
+            let kept = (query(path, "again").as_deref() == Some("1")).then(|| SEARCHES.lock().unwrap().as_ref().and_then(|m| m.get(&(id, season)).cloned())).flatten();
             // the group the season's episodes came from: taken for the others too, when it has them
             let group = match (library(&c), rules(&c)) {
                 (Some(lib), Ok(r)) => episodist::missing::library_group(&lib, &show, season, &r, c.naming.windows_compatible),
                 _ => None,
             };
-            let groups: HashMap<u32, String> = group.iter().map(|g| (season, g.clone())).collect();
-            search_seasons(&client, &show, &[season], &present, &groups, prowlarr.as_ref(), &c.torrents.prefs, &|_, s| *found.lock().unwrap() = Some(s));
-            let search = found.into_inner().unwrap().ok_or("nothing searched")?;
+            let search = match kept {
+                Some(s) => s,
+                None => {
+                    let found: Mutex<Option<SeasonSearch>> = Mutex::new(None);
+                    let groups: HashMap<u32, String> = group.iter().map(|g| (season, g.clone())).collect();
+                    search_seasons(&client, &show, &[season], &present, &groups, prowlarr.as_ref(), &c.torrents.prefs, &|_, s| *found.lock().unwrap() = Some(s));
+                    found.into_inner().unwrap().ok_or("nothing searched")?
+                }
+            };
             let reply = match &search {
                 SeasonSearch::Done { missing, .. } => {
                     let (options, ranked) = season_options(&search, season, &c.torrents.prefs);
@@ -185,7 +192,7 @@ pub fn answer(method: &str, path: &str, body: &[u8], queued: &[(u64, u32, u32)])
 fn option_json(o: &SeasonOption, chosen: bool) -> serde_json::Value {
     // (no group: what its name says besides, to tell it apart)
     let rest = o.group.strip_prefix('=').map(episodist::missing::name_rest);
-    serde_json::json!({ "rest": rest, "group": o.group, "quality": o.quality, "desc": o.desc, "count": o.count, "per_episode": o.per_episode, "picture": o.picture, "seeders": o.seeders, "several": o.several, "chosen": chosen })
+    serde_json::json!({ "rest": rest, "group": o.group, "quality": o.quality, "desc": o.desc, "count": o.count, "per_episode": o.per_episode, "picture": o.picture, "seeders": o.seeders, "seeders_by": o.seeders_by, "several": o.several, "chosen": chosen })
 }
 
 /// Downloads what the phone chose: for each season its option's releases, each episode to its

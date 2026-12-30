@@ -86,4 +86,7 @@
     <string name="needlessly_big">needlessly big file</string>
     <string name="picture_fair">picture quality: fair</string>
     <string name="release_page">The release\'s page at its source</string>
+    <string name="as_source_says">as the source says</string>
+    <string name="asking_seeders">asking for seeders…</string>
+    <string name="seeders_unknown">seeders not known</string>
 </resources>

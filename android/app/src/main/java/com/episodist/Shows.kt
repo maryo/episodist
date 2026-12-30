@@ -124,6 +124,16 @@ fun ShowScreen(pc: Pc, show: Show, checkedAtFirst: Set<Int>, snackbar: SnackbarH
             val o = runCatching { Api.options(pc, show.id, season) }.getOrElse { Options("failed", it.message ?: unreachable, emptyList(), emptyList()) }
             options[season] = o
             o.options.firstOrNull { it.chosen }?.let { picked[season] = it }
+            // seeders still being asked (DHT's peers, half a minute at most): asked again a while
+            var o2 = o
+            repeat(12) {
+                if (o2.options.none { it.seedersBy == "asking" }) return@launch
+                delay(3_000)
+                o2 = runCatching { Api.options(pc, show.id, season, again = true) }.getOrNull() ?: return@launch
+                options[season] = o2
+                // (the one picked kept, its numbers anew)
+                picked[season]?.let { p -> o2.options.firstOrNull { it.group == p.group && it.quality == p.quality }?.let { picked[season] = it } }
+            }
         }
     }
     fun toggle(season: Int) {
@@ -333,7 +343,16 @@ private fun optionFacts(o: Option, of: Int): String {
     if (o.same) parts += stringResource(R.string.same_as_yours)
     // (what it has said only when it lacks some)
     if (o.count < of) parts += stringResource(R.string.has_missing_of, o.count, of)
-    o.seeders?.let { n -> parts += pluralStringResource(if (o.several) R.plurals.min_seeders_n else R.plurals.seeders_n, n.toInt(), n.toInt()) }
+    // seeders as learned now; the source's only when it may be believed (young, or many)
+    when {
+        o.seeders != null -> {
+            val n = o.seeders.toInt()
+            val t = pluralStringResource(if (o.several) R.plurals.min_seeders_n else R.plurals.seeders_n, n, n)
+            parts += if (o.seedersBy == "checked") t else t + " " + stringResource(R.string.as_source_says)
+        }
+        o.seedersBy == "asking" -> parts += stringResource(R.string.asking_seeders)
+        else -> parts += stringResource(R.string.seeders_unknown)
+    }
     o.perEpisode?.let { parts += stringResource(R.string.per_episode, size(it)) }
     return parts.joinToString(", ")
 }

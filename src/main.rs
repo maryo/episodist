@@ -47,6 +47,11 @@ enum SubLangArg {
 enum TorrentsAction {
     /// Which Prowlarr is used (found on this computer, or set in config.json)
     Prowlarr,
+    /// Who shares a torrent now (its trackers asked, else the peers DHT finds)
+    Swarm {
+        /// A magnet link, or a link to its .torrent
+        link: String,
+    },
     /// Look for an episode (or a whole season) of a show, by its name and IDs (from TVmaze)
     Search {
         /// The show's name
@@ -456,6 +461,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let found = prowlarr::find(config.torrents.prowlarr_url.as_deref(), config.torrents.prowlarr_key.as_deref());
             let need = || found.clone().ok_or_else(|| anyhow::anyhow!("no Prowlarr found on this computer, nor set in config.json (torrents.prowlarr_url, prowlarr_key)"));
             match action {
+                TorrentsAction::Swarm { link } => {
+                    let source = if link.starts_with("magnet:") { episodist::download::Source::Magnet(link) } else { episodist::download::Source::Url(link) };
+                    let start = std::time::Instant::now();
+                    episodist::download::swarm_now(&source, std::time::Duration::from_secs(30), &|seeds, peers, tracker, done| {
+                        println!("{:5.1} s: {seeds} seeds, {peers} peers{}{}", start.elapsed().as_secs_f64(), if tracker { " (tracker)" } else { " (met)" }, if done { ", done" } else { "" });
+                    })?;
+                }
                 TorrentsAction::Prowlarr => {
                     println!("libtorrent {}", rlibtorrent::libtorrent_version());
                     let p = need()?;

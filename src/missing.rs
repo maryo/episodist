@@ -39,6 +39,9 @@ pub struct SeasonOption {
     /// The fewest seeders of its releases (None: not known), and whether it is several releases
     pub seeders: Option<i64>,
     pub several: bool,
+    /// What its seeders are said by: "checked" (its torrents asked now), "source" (the source's
+    /// number, young or many), "asking", "unknown"
+    pub seeders_by: &'static str,
 }
 
 
@@ -62,6 +65,8 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
     let prefs = &search_prefs(prefs, hunt);
     let SeasonSearch::Done { found, missing, show, language, .. } = hunt else { return (Vec::new(), Vec::new()) };
     let numbers: Vec<u32> = missing.iter().map(|m| m.episode).collect();
+    // (who shares them as learned now, not the source's old numbers)
+    let found = &crate::swarm::apply(found);
     let ranked = crate::release::ranked(found, show, language.as_deref(), season, &numbers, &crate::release::any_quality(prefs));
     let mut out: Vec<SeasonOption> = Vec::new();
     for c in &ranked {
@@ -90,11 +95,14 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
         let sizes_known = !taken.is_empty() && taken.iter().all(|t| t.release.size > 0);
         // (each release's size an episode: a pack's over its episodes, several seasons' too)
         let per_episode = (sizes_known && count > 0 && taken.iter().all(|t| t.per_episode > 0)).then(|| taken.iter().map(|t| t.per_episode).sum::<i64>() / taken.len() as i64);
-        let seeders = taken.iter().filter_map(|t| t.release.seeders).min();
+        let seeders = if taken.iter().all(|t| t.release.seeders.is_some()) { taken.iter().filter_map(|t| t.release.seeders).min() } else { None };
+        // (said by the least sure of them)
+        let by: Vec<&str> = taken.iter().map(|t| crate::swarm::said_by(&t.release)).collect();
+        let seeders_by = ["asking", "unknown", "source", "checked"].into_iter().find(|b| by.contains(b)).unwrap_or("unknown");
         // how good its picture is: its releases' bit rates against the ideal one, on average
         let rates: Vec<f64> = taken.iter().filter_map(|t| t.picture_ratio(prefs.runtime)).collect();
         let picture = (!rates.is_empty() && rates.len() == taken.len()).then(|| crate::release::Picture::of(rates.iter().sum::<f64>() / rates.len() as f64));
-        out.push(SeasonOption { group: g, quality: kind, desc, count, per_episode, picture, seeders, several: taken.len() > 1 });
+        out.push(SeasonOption { group: g, quality: kind, desc, count, per_episode, picture, seeders, several: taken.len() > 1, seeders_by });
     }
     // more episodes first, then as ranked (an allowed quality, the preferences)
     out.sort_by_key(|o| std::cmp::Reverse(o.count));
@@ -271,10 +279,23 @@ pub fn search_seasons(
                         let why = crate::release::why_not(r, &show.name, show.language.as_deref(), season, &numbers, &loose).unwrap_or_else(|| "candidate".into());
                         crate::log(&format!("  {} [{} MB, {} seeders, hash {:?}] {why}", r.title, r.size / 1_000_000, r.seeders.unwrap_or(-1), r.info_hash));
                     }
-                    let mut choice = crate::release::choose(&found, &show.name, show.language.as_deref(), season, &numbers, prefs, groups.get(&season).map(String::as_str));
+                    // the best of them asked who shares them now (their trackers: seconds; the
+                    // rest, DHT's peers, in the background)
+                    let mut ask: Vec<crate::prowlarr::Release> = Vec::new();
+                    for c in crate::release::ranked(&crate::swarm::apply(&found), &show.name, show.language.as_deref(), season, &numbers, &loose) {
+                        if !ask.iter().any(|r| r.title == c.release.title && r.size == c.release.size) {
+                            ask.push(c.release.clone());
+                        }
+                        if ask.len() >= 15 {
+                            break;
+                        }
+                    }
+                    crate::swarm::ask(ask, std::time::Duration::from_secs(4));
+                    let found_now = crate::swarm::apply(&found);
+                    let mut choice = crate::release::choose(&found_now, &show.name, show.language.as_deref(), season, &numbers, prefs, groups.get(&season).map(String::as_str));
                     // nothing whole in an allowed quality: the best there is (said as a doubt)
                     if matches!(choice, crate::release::Choice::Incomplete { .. }) {
-                        let any = crate::release::choose(&found, &show.name, show.language.as_deref(), season, &numbers, &crate::release::any_quality(prefs), groups.get(&season).map(String::as_str));
+                        let any = crate::release::choose(&found_now, &show.name, show.language.as_deref(), season, &numbers, &crate::release::any_quality(prefs), groups.get(&season).map(String::as_str));
                         if matches!(any, crate::release::Choice::Picked { .. }) {
                             choice = any;
                         }

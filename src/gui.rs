@@ -2855,7 +2855,7 @@ impl RenameWindow {
         let hunt = self.hunts.get(&(show, season))?;
         let SeasonSearch::Done { missing, found, show: show_name, language, .. } = hunt else { return None };
         let numbers: Vec<u32> = missing.iter().map(|m| m.episode).collect();
-        let ranked = episodist::release::ranked(found, show_name, language.as_deref(), season, &numbers, &search_prefs(&self.config.torrents.prefs, hunt));
+        let ranked = episodist::release::ranked(&episodist::swarm::apply(found), show_name, language.as_deref(), season, &numbers, &search_prefs(&self.config.torrents.prefs, hunt));
         let groups = season_groups(&ranked, &numbers);
         let open: Vec<u32> = numbers.iter().copied().filter(|e| !self.downloads.contains_key(&(show, season, *e))).collect();
         if open.len() < 2 || groups.len() < 2 {
@@ -2954,7 +2954,7 @@ impl RenameWindow {
             };
             // the releases to try instead (sound not the one wanted): the others with its episode
             let alternatives: Vec<episodist::prowlarr::Release> = match self.hunts.get(&(k.0, k.1)) {
-                Some(hunt @ SeasonSearch::Done { found, show: name, language, .. }) => episodist::release::ranked(found, name, language.as_deref(), k.1, &[k.2], &search_prefs(&self.config.torrents.prefs, hunt))
+                Some(hunt @ SeasonSearch::Done { found, show: name, language, .. }) => episodist::release::ranked(&episodist::swarm::apply(found), name, language.as_deref(), k.1, &[k.2], &search_prefs(&self.config.torrents.prefs, hunt))
                     .into_iter()
                     .filter(|c| c.release.title != release.title && (c.info.is_season_pack() || c.info.episodes.contains(&k.2)))
                     .map(|c| c.release)
@@ -5254,8 +5254,12 @@ impl RenameWindow {
                                 if o.count < missing.len() {
                                     parts.push(if czech() { format!("obsahuje {} z {} chybějících", o.count, missing.len()) } else { format!("has {} of the {} missing", o.count, missing.len()) });
                                 }
-                                if let Some(n) = o.seeders {
-                                    parts.push(seeders_text(n, o.several));
+                                // seeders as learned now; the source's only when it may be believed
+                                match (o.seeders, o.seeders_by) {
+                                    (Some(n), "checked") => parts.push(seeders_text(n, o.several)),
+                                    (Some(n), _) => parts.push(format!("{} {}", seeders_text(n, o.several), tr("podle zdroje", "as the source says"))),
+                                    (None, "asking") => parts.push(tr("ověřuji seedy…", "asking for seeders…").to_string()),
+                                    (None, _) => parts.push(tr("seedy neznámé", "seeders not known").to_string()),
                                 }
                                 if let Some(b) = o.per_episode {
                                     parts.push(format!("~{} {}", size_text(b), tr("na díl", "an episode")));
@@ -8319,7 +8323,7 @@ impl Component for RenameWindow {
                             // the releases to choose from, best first (with what speaks against each)
                             let hunt_prefs = search_prefs(&self.config.torrents.prefs, hunt);
                             let runtime = hunt_prefs.runtime;
-                            let ranked = episodist::release::ranked(found, show_name, language.as_deref(), season, &numbers, &hunt_prefs);
+                            let ranked = episodist::release::ranked(&episodist::swarm::apply(found), show_name, language.as_deref(), season, &numbers, &hunt_prefs);
                             for m in missing {
                                 let k = (show, season, m.episode);
                                 row += 1;
