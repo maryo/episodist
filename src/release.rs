@@ -719,6 +719,28 @@ pub enum Picture {
 }
 
 impl Picture {
+    /// Its stars (a needlessly big one: five, its picture as good as it gets).
+    pub fn stars(self) -> u8 {
+        match self {
+            Picture::Poor => 1,
+            Picture::Fair => 2,
+            Picture::Good => 3,
+            Picture::VeryGood => 4,
+            Picture::Excellent | Picture::NeedlesslyBig => 5,
+        }
+    }
+
+    /// At most what its resolution can show, on one scale for all (1080p and above: five
+    /// stars; 720p: two; lower or not said: one): sharper than its pixels it never is.
+    pub fn capped(self, quality: Option<&str>) -> Picture {
+        let most = match quality {
+            Some("2160p" | "1440p" | "1080p") => return self,
+            Some("720p") => Picture::Fair,
+            _ => Picture::Poor,
+        };
+        if self.stars() > most.stars() { most } else { self }
+    }
+
     /// From the bit rate over the ideal one.
     pub fn of(ratio: f64) -> Picture {
         match ratio {
@@ -911,14 +933,12 @@ pub fn candidates(found: &[Release], show: &str, original: Option<&str>, season:
             });
             let count = episode_count(r, &info, wanted, prefs);
             let episodes_ok = (info.is_season_pack() && !too_few_files(r, count)) || info.episodes.iter().any(|e| wanted.contains(e));
-            let avoided = info.group.as_deref().is_some_and(|g| prefs.avoided_groups.iter().any(|a| a.eq_ignore_ascii_case(g)));
             let real_size = r.size <= 0 || r.size / 1_000_000 >= least_mb(quality) * count;
             (same_show
                 && info.sound_rank(&prefs.sounds, original).is_some()
                 && info.has_season(season)
                 && episodes_ok
                 && !info.cam
-                && !avoided
                 // (none known by asking its torrent: kept, its option told dead, ranked last; a
                 // source's none: left out)
                 && (r.seeders.is_none_or(|s| s > 0) || r.checked.is_some_and(|s| s.seeds().is_some()))
@@ -956,9 +976,6 @@ pub fn why_not(r: &Release, show: &str, original: Option<&str>, season: u32, wan
     if info.cam {
         return Some("cam".into());
     }
-    if info.group.as_deref().is_some_and(|g| prefs.avoided_groups.iter().any(|a| a.eq_ignore_ascii_case(g))) {
-        return Some("group avoided".into());
-    }
     if r.seeders.is_some_and(|s| s <= 0) {
         return Some("no seeders".into());
     }
@@ -980,7 +997,7 @@ pub fn why_not(r: &Release, show: &str, original: Option<&str>, season: u32, wan
 /// stars) before a worse one, among those the codec preferred (with its bit depth, as listed)
 /// before the better picture, among worse ones the better picture first (see
 /// `Candidate::picture`); then source, preferred groups, original sound, seeders.
-type Score = (i8, bool, bool, i64, i64, i64, i64, i64, i64, bool, i64);
+type Score = (i8, bool, bool, i64, i64, i64, i64, i64, bool, i64);
 
 /// Where a release's source is in `sources` (higher is better); an entry may name several sharing
 /// one place ("WEB-DL / BluRay": the codec then decides between them).
@@ -991,16 +1008,13 @@ fn source_rank(sources: &[String], source: Option<&str>) -> i64 {
 }
 
 fn score(c: &Candidate, prefs: &Prefs, group: Option<&str>) -> Score {
-    let rank = |list: &[String], v: Option<&str>| -> i64 {
-        v.and_then(|v| list.iter().position(|x| x.eq_ignore_ascii_case(v))).map_or(-(list.len() as i64) - 1, |p| -(p as i64))
-    };
     let g = c.info.group.as_deref();
     let seeders = c.release.seeders.unwrap_or(0);
     let picture = c.picture(prefs.runtime);
     let codec = codec_rank(&prefs.codecs, &c.info);
     // a very good picture (four stars, 0.7 of the ideal) or better: the codec preferred first,
     // then the better picture; under it the better picture first
-    let very_good = c.picture_ratio(prefs.runtime).is_some_and(|r| r >= 0.7);
+    let very_good = c.picture_ratio(prefs.runtime).is_some_and(|r| Picture::of(r).capped(c.info.quality).stars() >= 4);
     (
         // enough seeders known first, then not known (may come), then too few known
         match c.release.seeders {
@@ -1008,14 +1022,16 @@ fn score(c: &Candidate, prefs: &Prefs, group: Option<&str>) -> Score {
             None => 1,
             Some(_) => 0,
         },
-        group.is_some_and(|want| g.is_some_and(|g| g.eq_ignore_ascii_case(want))),
+        group.is_some_and(|want| {
+            let (want, quality) = crate::missing::library_parts(want);
+            g.is_some_and(|g| g.eq_ignore_ascii_case(want)) && quality.is_none_or(|q| c.info.quality == Some(q))
+        }),
         very_good,
         if very_good { codec } else { 0 },
         picture,
         codec,
         range_rank(&prefs.ranges, &c.info),
         source_rank(&prefs.sources, c.info.source),
-        rank(&prefs.groups, g),
         !c.info.dubbed,
         seeders,
     )
@@ -1033,7 +1049,7 @@ pub fn range_rank(ranges: &[String], info: &Info) -> i64 {
 
 /// Where a release's codec is in `codecs` (higher is better): "H.265 10bit" when listed so,
 /// else its codec ("H.265"); not listed: after all.
-fn codec_rank(codecs: &[String], info: &Info) -> i64 {
+pub fn codec_rank(codecs: &[String], info: &Info) -> i64 {
     let Some(codec) = info.codec else { return -(codecs.len() as i64) - 1 };
     let with_depth = format!("{codec} {}", if info.ten_bit { "10bit" } else { "8bit" });
     codecs
@@ -1192,7 +1208,7 @@ pub fn choose(found: &[Release], show: &str, original: Option<&str>, season: u32
             .or_else(|| {
                 groups
                     .iter()
-                    .max_by_key(|g| (covers(g), prefs.groups.iter().position(|p| p.eq_ignore_ascii_case(g)).map_or(0, |p| usize::MAX - p), best_of(g)))
+                    .max_by_key(|g| (covers(g), best_of(g)))
                     .cloned()
             });
         let lead = group.as_deref().and_then(|g| here.iter().find(|c| c.info.group.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(g))));

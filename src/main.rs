@@ -47,6 +47,15 @@ enum SubLangArg {
 enum TorrentsAction {
     /// Which Prowlarr is used (found on this computer, or set in config.json)
     Prowlarr,
+    /// A season's options as the phone gets them (searched, their seeders asked), told at once
+    /// and again when the asking is done
+    Options {
+        /// The show's name
+        #[arg(required = true)]
+        show: Vec<String>,
+        #[arg(short, long)]
+        season: u32,
+    },
     /// Who shares a torrent now (its trackers asked, else the peers DHT finds)
     Swarm {
         /// A magnet link, or a link to its .torrent
@@ -461,6 +470,43 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let found = prowlarr::find(config.torrents.prowlarr_url.as_deref(), config.torrents.prowlarr_key.as_deref());
             let need = || found.clone().ok_or_else(|| anyhow::anyhow!("no Prowlarr found on this computer, nor set in config.json (torrents.prowlarr_url, prowlarr_key)"));
             match action {
+                TorrentsAction::Options { show, season } => {
+                    let name = show.join(" ");
+                    let client = episodist::tvmaze::new_client(false);
+                    let s = client.search(&name)?.into_iter().next().ok_or_else(|| anyhow::anyhow!("no show {name}"))?;
+                    println!("{} (TVmaze {})", s.label(), s.id);
+                    let print = |v: &serde_json::Value| {
+                        for o in v["options"].as_array().into_iter().flatten() {
+                            println!(
+                                "  {} {:<12} {:<26} {:>2} eps  seeders {:>4} {:<8} said {:>4}  {:>6} MB/ep  {}{}",
+                                if o["chosen"].as_bool() == Some(true) { "*" } else { " " },
+                                o["group"].as_str().unwrap_or("").chars().take(12).collect::<String>(),
+                                o["desc"].as_str().unwrap_or(""),
+                                o["count"],
+                                o["seeders"].as_i64().map_or("-".into(), |n| n.to_string()),
+                                o["seeders_by"].as_str().unwrap_or(""),
+                                o["said"].as_i64().map_or("-".into(), |n| n.to_string()),
+                                o["per_episode"].as_i64().map_or(0, |b| b / 1_000_000),
+                                o["picture"].as_str().unwrap_or("-"),
+                                if o["same"].as_bool() == Some(true) { "  (library's)" } else { "" },
+                            );
+                        }
+                    };
+                    let ask = |again: bool| crate::phone::answer("GET", &format!("/api/options?id={}&season={season}{}", s.id, if again { "&again=1" } else { "" }), &[], &[]);
+                    match ask(false) {
+                        Some(Ok(v)) => {
+                            println!("as shown (after ten seconds at most):");
+                            print(&v);
+                        }
+                        Some(Err(e)) => anyhow::bail!(e),
+                        None => anyhow::bail!("no answer"),
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(35));
+                    if let Some(Ok(v)) = ask(true) {
+                        println!("half a minute later (asking done):");
+                        print(&v);
+                    }
+                }
                 TorrentsAction::Swarm { link } => {
                     let source = if link.starts_with("magnet:") { episodist::download::Source::Magnet(link) } else { episodist::download::Source::Url(link) };
                     let start = std::time::Instant::now();

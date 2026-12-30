@@ -117,15 +117,34 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
         let said = if taken.iter().all(|t| t.release.said.is_some()) { taken.iter().filter_map(|t| t.release.said).min() } else { None };
         // how good its picture is: its releases' bit rates against the ideal one, on average
         let rates: Vec<f64> = taken.iter().filter_map(|t| t.picture_ratio(prefs.runtime)).collect();
-        let picture = (!rates.is_empty() && rates.len() == taken.len()).then(|| crate::release::Picture::of(rates.iter().sum::<f64>() / rates.len() as f64));
+        let picture = (!rates.is_empty() && rates.len() == taken.len()).then(|| crate::release::Picture::of(rates.iter().sum::<f64>() / rates.len() as f64).capped(c.info.quality));
         out.push(SeasonOption { group: g, quality: kind, desc, count, per_episode, picture, seeders, several: taken.len() > 1, seeders_by, known_of, said });
     }
-    // more episodes first, then as ranked (an allowed quality, the preferences); the first one
-    // is the one chosen
-    // (one known not to be had whole, a release of it nobody shares: last, shown still)
-    // (then the library's group: the season's other episodes as they are)
+    // the order (the first one is the one chosen), each step deciding only between those alike in
+    // the ones before: one known not to be had whole (a release nobody shares) last; the
+    // library's release (its group and resolution) first, the season not a mixture; more
+    // episodes; enough seeders known, then not known, then too few; the resolutions wanted, in
+    // their order; from four stars the codec preferred, then the better picture (under four:
+    // the picture first); then as ranked (range, source, sound, groups, seeders)
     let library = if let SeasonSearch::Done { group, .. } = hunt { group.clone() } else { None };
-    out.sort_by_key(|o| (o.seeders == Some(0), std::cmp::Reverse(o.count), !library.as_deref().is_some_and(|g| o.group.eq_ignore_ascii_case(g))));
+    let place = |o: &SeasonOption| ranked.iter().position(|c| c.info.group.clone().unwrap_or_else(|| format!("={}", c.release.title)).eq_ignore_ascii_case(&o.group) && kind_of(c) == o.quality);
+    let key = |o: &SeasonOption| {
+        let first = place(o).map(|i| &ranked[i]);
+        let dead = o.seeders == Some(0);
+        let ours = !dead && library.as_deref().is_some_and(|l| same_as_library(o, l));
+        let enough = match o.seeders {
+            Some(n) if n >= prefs.min_seeders => 0,
+            None => 1,
+            Some(_) => 2,
+        };
+        let quality = o.quality.split('|').next().unwrap_or("");
+        let resolution = prefs.qualities.iter().position(|q| q == quality).unwrap_or(usize::MAX);
+        let stars = o.picture.map_or(0, |p| p.stars()) as i64;
+        let codec = first.map_or(i64::MIN, |c| crate::release::codec_rank(&prefs.codecs, &c.info));
+        let picture = if stars >= 4 { (0, -codec, -stars) } else { (1, -stars, -codec) };
+        (dead, !ours, std::cmp::Reverse(o.count), enough, resolution, picture, place(o).unwrap_or(usize::MAX))
+    };
+    out.sort_by_key(|o| key(o));
     (out, ranked)
 }
 
@@ -292,7 +311,7 @@ pub fn search_seasons(
                     }
                     // the best of them asked who shares them now (their trackers: seconds; the
                     // rest, DHT's peers, in the background)
-                    // (the twelve best options, each of their releases in the episodes' order)
+                    // (the twenty best options, each of their releases in the episodes' order)
                     let looked = SeasonSearch::Done {
                         missing: missing.clone(),
                         found: found.clone(),
@@ -306,7 +325,7 @@ pub fn search_seasons(
                         group: groups.get(&season).cloned(),
                     };
                     let (options, ranked) = season_options(&looked, season, prefs);
-                    let ask: Vec<Vec<crate::prowlarr::Release>> = options.iter().take(12).map(|o| option_releases(&looked, &ranked, o).into_iter().map(|(_, c)| c.release).collect()).collect();
+                    let ask: Vec<Vec<crate::prowlarr::Release>> = options.iter().take(20).map(|o| option_releases(&looked, &ranked, o).into_iter().map(|(_, c)| c.release).collect()).collect();
                     set_phase((show.id, season), Some("checking"));
                     crate::swarm::ask_options(ask, std::time::Duration::from_secs(10));
                     set_phase((show.id, season), None);
@@ -422,19 +441,47 @@ pub enum SeasonSearch {
 /// released): the one most of them have. None: not known.
 pub fn library_group(library: &crate::plan::Library, show: &crate::tvmaze::Show, season: u32, rules: &crate::parse::Rules, windows_compatible: bool) -> Option<String> {
     let dir = crate::plan::library_dir(library, show, season, rules, windows_compatible)?;
-    let mut count: HashMap<String, usize> = HashMap::new();
+    let mut names = Vec::new();
     for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
         let p = e.path();
         let video = p.extension().is_some_and(|x| ["mkv", "mp4", "avi", "m4v", "ts", "mov", "wmv", "webm", "mpg"].contains(&x.to_string_lossy().to_lowercase().as_str()));
-        if !video {
-            continue;
+        if video {
+            names.push(crate::origins::original(&p).unwrap_or_else(|| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
         }
-        let name = crate::origins::original(&p).unwrap_or_else(|| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-        if let Some(g) = crate::release::read(&name).group {
-            *count.entry(g.to_lowercase()).or_default() += 1;
+    }
+    library_release(&names)
+}
+
+/// The release most of these names (episodes' first names) are of: its group and resolution,
+/// as "group@1080p" (the resolution not said: "group"). None: no group read.
+pub fn library_release(names: &[String]) -> Option<String> {
+    let mut count: HashMap<String, usize> = HashMap::new();
+    for name in names {
+        let info = crate::release::read(name);
+        if let Some(g) = info.group {
+            let key = match info.quality.filter(|q| *q != "?") {
+                Some(q) => format!("{}@{q}", g.to_lowercase()),
+                None => g.to_lowercase(),
+            };
+            *count.entry(key).or_default() += 1;
         }
     }
     count.into_iter().max_by_key(|(_, n)| *n).map(|(g, _)| g)
+}
+
+/// A library's release ("group@1080p", see `library_release`): its group and resolution.
+pub fn library_parts(library: &str) -> (&str, Option<&str>) {
+    match library.split_once('@') {
+        Some((g, q)) => (g, Some(q)),
+        None => (library, None),
+    }
+}
+
+/// Whether an option is the release the library's episodes are of: its group, in their
+/// resolution (when said).
+pub fn same_as_library(option: &SeasonOption, library: &str) -> bool {
+    let (group, quality) = library_parts(library);
+    option.group.eq_ignore_ascii_case(group) && quality.is_none_or(|q| option.quality.split('|').next() == Some(q))
 }
 
 /// The episodes of a season had in the library (its season folder's videos, by their names;

@@ -753,7 +753,7 @@ fn release_facts(c: &episodist::release::Candidate, runtime: Option<u32>) -> Str
         parts.push(format!("~{} {}", size_text(c.per_episode), tr("na díl", "an episode")));
     }
     if let Some(r) = c.picture_ratio(runtime) {
-        parts.push(picture_text(episodist::release::Picture::of(r)));
+        parts.push(picture_text(episodist::release::Picture::of(r).capped(c.info.quality)));
     }
     parts.join(", ")
 }
@@ -1776,7 +1776,6 @@ enum Msg {
     Ranges(usize),
     /// A source order (of `SOURCE_ORDERS`)
     Sources(usize),
-    Groups(String, bool),
     /// The timing source chosen: subtitles (next to their videos) no longer the source, those
     /// that are now
     TimingSource(Vec<(PathBuf, PathBuf)>, Vec<(PathBuf, PathBuf)>),
@@ -1992,7 +1991,6 @@ struct RenameWindow {
     /// The "Download a show" dialog (when open)
     new_show: Option<NewShow>,
     /// Settings' boxes of groups preferred and left out, as typed
-    groups_text: (Option<String>, Option<String>),
     /// The box to add a subtitle language (Settings): focused, its text
     lang_focus: bool,
     lang_text: String,
@@ -3032,16 +3030,13 @@ impl RenameWindow {
     /// The release group a season's videos here are of (most of them), by the names they were
     /// released as (kept when Episodist renamed them).
     fn season_group(&self, show: u64, season: u32) -> Option<String> {
-        let mut count: HashMap<String, usize> = HashMap::new();
+        let mut names = Vec::new();
         for p in self.plans.iter().filter(|p| p.show.as_ref().is_some_and(|s| s.id == show)) {
             for i in p.items.iter().filter(|i| is_video(&i.src) && i.episode.as_ref().is_some_and(|e| e.season == season)) {
-                let name = episodist::origins::original(&i.src).unwrap_or_else(|| file_name(&i.src));
-                if let Some(g) = episodist::release::read(&name).group {
-                    *count.entry(g.to_lowercase()).or_default() += 1;
-                }
+                names.push(episodist::origins::original(&i.src).unwrap_or_else(|| file_name(&i.src)));
             }
         }
-        count.into_iter().max_by_key(|(_, n)| *n).map(|(g, _)| g)
+        episodist::missing::library_release(&names)
     }
 
     /// The episodes (by season) these sections have of their show.
@@ -4570,29 +4565,6 @@ impl RenameWindow {
                                 ), 50))
                                 .into()
                         }),
-                        (24, heading(tr("Oblíbené skupiny", "Preferred groups")).grid_row(at(24)).vertical_alignment(VerticalAlignment::Center).into()),
-                        (24, TextBox::new()
-                            .grid_row(at(24))
-                            .grid_column(1)
-                            .grid_column_span(2)
-                            .placeholder_text("NTb, FLUX, CAKES")
-                            .text(self.groups_text.0.clone().unwrap_or_else(|| self.config.torrents.prefs.groups.join(", ")))
-                            .on_text_changed(context.callback(|v: std::rc::Rc<str>| Msg::Groups(v.to_string(), false)))
-                            .tip(wrap(tr(
-                                "Skupiny, jejichž vydání mají přednost (první nejvíc). Skupina, kterou série už v knihovně má, má přednost vždy.",
-                                "Groups whose releases come first (the first most). The group a season has in the library always comes first.",
-                            ), 50))
-                            .into()),
-                        (25, heading(tr("Vynechat skupiny", "Groups left out")).grid_row(at(25)).vertical_alignment(VerticalAlignment::Center).into()),
-                        (25, TextBox::new()
-                            .grid_row(at(25))
-                            .grid_column(1)
-                            .grid_column_span(2)
-                            .placeholder_text("YIFY, RARBG")
-                            .text(self.groups_text.1.clone().unwrap_or_else(|| self.config.torrents.prefs.avoided_groups.join(", ")))
-                            .on_text_changed(context.callback(|v: std::rc::Rc<str>| Msg::Groups(v.to_string(), true)))
-                            .tip(tr("Vydání těchto skupin se nikdy nestáhnou.", "Releases of these groups are never downloaded."))
-                            .into()),
                         // the phone app: on, the firewall, pairing (a QR code), the phones paired
                         (30, heading(tr("Ovládání", "Control")).grid_row(at(30)).vertical_alignment(VerticalAlignment::Center).into()),
                         (30, CheckBox::new()
@@ -5312,7 +5284,7 @@ impl RenameWindow {
                                     None => format!("{} {}", o.group, o.desc).trim().to_string(),
                                 });
                                 // (the group the season's episodes came from)
-                                if n.groups.get(&season).is_some_and(|g| o.group.eq_ignore_ascii_case(g)) {
+                                if n.groups.get(&season).is_some_and(|g| episodist::missing::same_as_library(o, g)) {
                                     parts.push(tr("stejné jako vaše díly", "same as your episodes").to_string());
                                 }
                                 // (what it has said only when it lacks some)
@@ -5647,7 +5619,6 @@ impl Component for RenameWindow {
             paths,
             unchecked: Vec::new(),
             others_on: HashSet::new(),
-            groups_text: (None, None),
             new_show: None,
             torrents: HashMap::new(),
             pairing: None,
@@ -7019,21 +6990,6 @@ impl Component for RenameWindow {
                     self.config.torrents.prefs.codecs = order.iter().map(|x| x.to_string()).collect();
                     let _ = self.config.save(&self.config_path);
                 }
-            }
-            Msg::Groups(v, avoided) => {
-                // the text as typed stays (a comma being typed is not taken away)
-                if avoided {
-                    self.groups_text.1 = Some(v.clone());
-                } else {
-                    self.groups_text.0 = Some(v.clone());
-                }
-                let list: Vec<String> = v.split([',', ';']).map(str::trim).filter(|x| !x.is_empty()).map(str::to_string).collect();
-                if avoided {
-                    self.config.torrents.prefs.avoided_groups = list;
-                } else {
-                    self.config.torrents.prefs.groups = list;
-                }
-                let _ = self.config.save(&self.config_path);
             }
             Msg::LangText(t) => self.lang_text = t,
             Msg::PicturesBeside(on) => {

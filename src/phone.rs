@@ -163,7 +163,7 @@ pub fn answer(method: &str, path: &str, body: &[u8], queued: &[(u64, u32, u32)])
                             }
                             j["pages"] = serde_json::json!(pages.iter().map(|(t, u)| serde_json::json!({ "title": t, "url": u })).collect::<Vec<_>>());
                             // (the group the season's episodes had: the same release)
-                            j["same"] = serde_json::json!(group.as_deref().is_some_and(|g| o.group.eq_ignore_ascii_case(g)));
+                            j["same"] = serde_json::json!(group.as_deref().is_some_and(|g| episodist::missing::same_as_library(o, g)));
                             j
                         }).collect::<Vec<_>>(),
                     })
