@@ -22,6 +22,9 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 
 /** A season's downloads (as the PC's bars have them): its jobs. */
+/// The width of the percentages' column ("100 %").
+private val PERCENT = 40.dp
+
 /// A release's group, as its name ends ("…H 264-playWEB" → playWEB).
 private fun groupOf(release: String): String = release.substringAfterLast('-').substringBefore(' ').substringBefore('[').trim()
 
@@ -81,7 +84,7 @@ private fun GroupCard(pc: Pc, g: Group) {
         paused && going.isNotEmpty() && total > 0 -> "${size(done)}/${size(total)}"
         paused -> stringResource(R.string.paused)
         going.isNotEmpty() && going.all { it.metadata } -> stringResource(R.string.reading)
-        going.isNotEmpty() -> (if (total > 0) "${done * 100 / total} %, " else "") + "${size(done)}/${size(total)}, ${rate(rateNow)}" + (if (g.jobs.size == 1) ", " + swarm(going[0]) else "")
+        going.isNotEmpty() -> "${size(done)}/${size(total)}, ${rate(rateNow)}" + (if (g.jobs.size == 1) ", " + swarm(going[0]) else "")
         statuses.all { it is Status.Done } -> stringResource(R.string.done)
         statuses.all { it is Status.Cancelled } -> stringResource(R.string.cancelled)
         else -> statuses.filterIsInstance<Status.Retrying>().firstOrNull()?.let { stringResource(R.string.retrying, it.inSecs.toInt(), it.why) } ?: stringResource(R.string.waiting)
@@ -108,18 +111,6 @@ private fun GroupCard(pc: Pc, g: Group) {
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    // what is downloaded: the release (several: their group, how many torrents)
-                    val releases = g.jobs.map { it.release }.distinct()
-                    Text(
-                        if (releases.size == 1) releases[0]
-                        else releases.map { groupOf(it) }.distinct().let { gs ->
-                            (if (gs.size == 1) gs[0] + ", " else "") + pluralStringResource(R.plurals.n_torrents, releases.size, releases.size)
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
                 }
                 if (running) {
                     // (paused: ▶ filled in the app's colour, what says it is paused and goes on)
@@ -132,6 +123,23 @@ private fun GroupCard(pc: Pc, g: Group) {
                 if (running || failed != null) {
                     IconButton({ cancelling = true }) { Icon(Icons.Filled.Delete, stringResource(R.string.cancel_download), tint = MaterialTheme.colorScheme.onSurface) }
                 }
+            }
+            // what is downloaded (the release; several: their group, how many torrents), and how
+            // far, in the column of the episodes' percentages below
+            val releases = g.jobs.map { it.release }.distinct()
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    if (releases.size == 1) releases[0]
+                    else releases.map { groupOf(it) }.distinct().let { gs ->
+                        (if (gs.size == 1) gs[0] + ", " else "") + pluralStringResource(R.plurals.n_torrents, releases.size, releases.size)
+                    },
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (going.isNotEmpty() && total > 0) Text("${done * 100 / total} %", Modifier.width(PERCENT), style = MaterialTheme.typography.bodySmall, textAlign = androidx.compose.ui.text.style.TextAlign.End)
             }
             // (paused: the bar grey)
             if (going.isNotEmpty() && total > 0) LinearProgressIndicator(
@@ -169,9 +177,16 @@ private fun GroupCard(pc: Pc, g: Group) {
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
-                            if (playable) Icon(Icons.Outlined.PlayCircle, stringResource(R.string.playable), tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                            if (file != null && file.third > 0) Text("${file.second * 100 / file.third} %", style = MaterialTheme.typography.bodySmall)
-                            else if (j.status is Status.Done) Text("100 %", style = MaterialTheme.typography.bodySmall)
+                            // (a column each: the ▶ and the percentages under one another)
+                            Box(Modifier.size(18.dp)) {
+                                if (playable) Icon(Icons.Outlined.PlayCircle, stringResource(R.string.playable), tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                            }
+                            val percent = when {
+                                j.status is Status.Done -> "100 %"
+                                file != null && file.third > 0 -> "${file.second * 100 / file.third} %"
+                                else -> ""
+                            }
+                            Text(percent, Modifier.width(PERCENT), style = MaterialTheme.typography.bodySmall, textAlign = androidx.compose.ui.text.style.TextAlign.End)
                         }
                     }
                 }
