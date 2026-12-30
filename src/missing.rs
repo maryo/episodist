@@ -88,7 +88,8 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
             }
         }
         let sizes_known = !taken.is_empty() && taken.iter().all(|t| t.release.size > 0);
-        let per_episode = (sizes_known && count > 0).then(|| taken.iter().map(|t| t.release.size).sum::<i64>() / count as i64);
+        // (each release's size an episode: a pack's over its episodes, several seasons' too)
+        let per_episode = (sizes_known && count > 0 && taken.iter().all(|t| t.per_episode > 0)).then(|| taken.iter().map(|t| t.per_episode).sum::<i64>() / taken.len() as i64);
         let seeders = taken.iter().filter_map(|t| t.release.seeders).min();
         // how good its picture is: its releases' bit rates against the ideal one, on average
         let rates: Vec<f64> = taken.iter().filter_map(|t| Some(t.video_mbps(prefs.runtime)? / t.ideal_mbps())).collect();
@@ -213,7 +214,7 @@ pub fn search_seasons(
                 .iter()
                 .filter(|e| e.season == season && e.airdate.as_deref().is_some_and(|d| d <= today.as_str()))
                 // (an episode without its length: the show's usual one)
-                .filter_map(|e| Some(MissingEpisode { episode: e.number?, title: e.name.clone(), runtime: e.runtime.or(show.average_runtime) }))
+                .filter_map(|e| Some(MissingEpisode { episode: e.number?, title: e.name.clone(), runtime: e.runtime.or(show.average_runtime).map(|m| played(show, m)) }))
                 .filter(|m| !have.contains(&m.episode))
                 .collect();
             if missing.is_empty() {
@@ -292,6 +293,17 @@ pub struct MissingEpisode {
     pub title: String,
     /// Minutes (TVmaze; None: not known)
     pub runtime: Option<u32>,
+}
+
+/// How long an episode plays (minutes): a TV channel's shows say their slot, adverts in it (60 for
+/// about 43 played): a whole slot (30, 60, 90 minutes) of a channel's show counted as 3/4 of it.
+/// (A streaming service's say what plays.)
+pub fn played(show: &crate::tvmaze::Show, minutes: u32) -> u32 {
+    if show.network.is_some() && show.web_channel.is_none() && minutes >= 30 && minutes % 30 == 0 {
+        minutes * 3 / 4
+    } else {
+        minutes
+    }
 }
 
 /// The episodes' usual length (minutes): what most of them run.
