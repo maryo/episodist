@@ -121,7 +121,8 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
         out.push(SeasonOption { group: g, quality: kind, desc, count, per_episode, picture, seeders, several: taken.len() > 1, seeders_by, known_of, said });
     }
     // more episodes first, then as ranked (an allowed quality, the preferences)
-    out.sort_by_key(|o| std::cmp::Reverse(o.count));
+    // (one known not to be had whole, a release of it nobody shares: last, shown still)
+    out.sort_by_key(|o| (o.seeders == Some(0), std::cmp::Reverse(o.count)));
     (out, ranked)
 }
 
