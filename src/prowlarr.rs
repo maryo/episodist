@@ -202,7 +202,7 @@ impl Prowlarr {
         r.into_json().context("cannot read Prowlarr's answer")
     }
 
-    /// An episode (or a whole season): by name with the show's ID and the numbers, then by the
+    /// An episode (or a whole season): by name with the show's ID and the numbers, else by the
     /// season's text. Each release once.
     pub fn find_episode(&self, w: &Wanted) -> Result<Vec<Release>> {
         let mut found = Vec::new();
@@ -223,14 +223,14 @@ impl Prowlarr {
             ids += list.len();
             add(list, &mut found);
         }
-        // and once by text, the season ("Show S01"): what the IDs leave out (a release a site
-        // did not pair with the show); an episode out of it as Episodist reads names ("S01 E03",
-        // "1x03"…). A safety net when the IDs found the show (a few pages), the search when not.
-        let pages = if ids == 0 { 5 } else { 2 };
-        let season = self.search_in(&format!("{} S{:02}", w.show, w.season), "search", Some(w.show), pages)?;
-        match w.episode {
-            None => add(season, &mut found),
-            Some(episode) => add(of_episode(season, w.show, w.season, episode), &mut found),
+        // by text ("Show S01") only when the IDs found nothing (no ID, or a source that does not
+        // search by them); an episode out of it as Episodist reads names ("S01 E03", "1x03"…)
+        if ids == 0 {
+            let season = self.search_in(&format!("{} S{:02}", w.show, w.season), "search", Some(w.show), 5)?;
+            match w.episode {
+                None => add(season, &mut found),
+                Some(episode) => add(of_episode(season, w.show, w.season, episode), &mut found),
+            }
         }
         found.sort_by_key(|x| std::cmp::Reverse(x.seeders.unwrap_or(-1)));
         Ok(found)
