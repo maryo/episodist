@@ -84,7 +84,7 @@ private fun GroupCard(pc: Pc, g: Group) {
         paused && going.isNotEmpty() && total > 0 -> "${size(done)}/${size(total)}"
         paused -> stringResource(R.string.paused)
         going.isNotEmpty() && going.all { it.metadata } -> stringResource(R.string.reading)
-        going.isNotEmpty() -> "${size(done)}/${size(total)}, ${rate(rateNow)}" + (if (g.jobs.size == 1) ", " + swarm(going[0]) else "")
+        going.isNotEmpty() -> "${size(done)}/${size(total)}" + (if (g.jobs.size == 1) ", " + swarm(going[0]) else "")
         statuses.all { it is Status.Done } -> stringResource(R.string.done)
         statuses.all { it is Status.Cancelled } -> stringResource(R.string.cancelled)
         else -> statuses.filterIsInstance<Status.Retrying>().firstOrNull()?.let { stringResource(R.string.retrying, it.inSecs.toInt(), it.why) } ?: stringResource(R.string.waiting)
@@ -139,6 +139,8 @@ private fun GroupCard(pc: Pc, g: Group) {
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                // (its speed beside its percentage, while it goes)
+                if (going.isNotEmpty() && !paused && going.any { !it.metadata }) Text(rate(rateNow), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (going.isNotEmpty() && total > 0) Text("${done * 100 / total} %", Modifier.width(PERCENT), style = MaterialTheme.typography.bodySmall, textAlign = androidx.compose.ui.text.style.TextAlign.End)
             }
             // (paused: the bar grey)
