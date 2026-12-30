@@ -151,12 +151,24 @@ impl Prowlarr {
     /// Searches all of Prowlarr's indexers: `kind` "tvsearch" (with `query`'s IDs and numbers)
     /// or "search" (text). Torrents only (Usenet results left out), most seeders first.
     pub fn search(&self, query: &str, kind: &str) -> Result<Vec<Release>> {
-        // page after page while they come full (a source that gives more than a page), a few at most
+        Ok(self.search_cut(query, kind, None)?.0)
+    }
+
+    /// Page after page while they come full, a few at most, and whether the pages ran out before
+    /// the releases did (a source that sorts by seeders: a page that ends with no seeders ends the
+    /// search, what comes after is of no use); with `show`, so does a page with no release of it
+    /// (a text search finds other shows too)
+    fn search_cut(&self, query: &str, kind: &str, show: Option<&str>) -> Result<(Vec<Release>, bool)> {
+        let show = show.map(crate::naming::norm);
+        let of_show = |r: &Release| show.as_ref().is_none_or(|s| crate::naming::norm(&r.title).starts_with(s.as_str()));
         const PAGE: usize = 100;
+        const PAGES: usize = 5;
         let mut list: Vec<Release> = Vec::new();
-        for page in 0..5 {
+        let mut cut = false;
+        for page in 0..PAGES {
             let got = self.search_page(query, kind, page * PAGE, PAGE)?;
             let full = got.len() >= PAGE;
+            let dead = got.last().is_some_and(|r| r.seeders.is_some_and(|s| s <= 0)) || !got.iter().any(&of_show);
             let before = list.len();
             for r in got {
                 if !list.iter().any(|x| x.title == r.title && x.size == r.size) {
@@ -164,13 +176,14 @@ impl Prowlarr {
                 }
             }
             // (a source that ignores the offset gives the same page again: nothing new, so stop)
-            if !full || list.len() == before {
+            if !full || dead || list.len() == before {
                 break;
             }
+            cut = page + 1 == PAGES;
         }
         list.retain(|x| x.protocol.is_empty() || x.protocol == "torrent");
         list.sort_by_key(|x| std::cmp::Reverse(x.seeders.unwrap_or(-1)));
-        Ok(list)
+        Ok((list, cut))
     }
 
     fn search_page(&self, query: &str, kind: &str, offset: usize, limit: usize) -> Result<Vec<Release>> {
@@ -224,21 +237,22 @@ impl Prowlarr {
                 let short = format!("{} S{:02}", w.show, w.season);
                 let long = format!("{} Season {}", w.show, w.season);
                 for name in [&short, &long] {
-                    let text = self.search(name, "search")?;
-                    // as many as a source gives at most: what is left out is asked for more
-                    // closely, by quality ("Show S04 1080p")
-                    let full = text.len() >= 50;
+                    let (text, cut) = self.search_cut(name, "search", Some(w.show))?;
+                    // more than the pages hold, or as many as a source that does not page gives
+                    // at most (50): what is left out is asked for more closely, by quality
+                    // ("Show S04 1080p")
+                    let full = cut || text.len() == 50;
                     add(text, &mut found);
                     if full {
                         for q in w.qualities.iter().filter(|q| q.as_str() != "?") {
-                            add(self.search(&format!("{name} {q}"), "search")?, &mut found);
+                            add(self.search_cut(&format!("{name} {q}"), "search", Some(w.show))?.0, &mut found);
                         }
                     }
                 }
             }
             Some(episode) => {
-                add(self.search(&format!("{} S{:02}E{episode:02}", w.show, w.season), "search")?, &mut found);
-                let season = self.search(&format!("{} S{:02}", w.show, w.season), "search")?;
+                add(self.search_cut(&format!("{} S{:02}E{episode:02}", w.show, w.season), "search", Some(w.show))?.0, &mut found);
+                let season = self.search_cut(&format!("{} S{:02}", w.show, w.season), "search", Some(w.show))?.0;
                 add(of_episode(season, w.show, w.season, episode), &mut found);
             }
         }
