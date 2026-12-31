@@ -73,7 +73,7 @@
     <string name="missing_episodes">episodes %1$s missing</string>
     <string name="has_missing_one">has the missing episode</string>
     <string name="has_missing_all">has all the missing ones</string>
-    <string name="has_missing_of">has %1$d of the %2$d missing</string>
+    <string name="has_missing_of">%1$d of %2$d episodes</string>
     <string name="same_as_yours">same as your episodes</string>
     <string name="picture_poor">picture quality: poor</string>
     <string name="picture_good">picture quality: good</string>

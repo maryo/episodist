@@ -73,7 +73,7 @@
     <string name="missing_episodes">chybí díly %1$s</string>
     <string name="has_missing_one">obsahuje chybějící díl</string>
     <string name="has_missing_all">obsahuje všechny chybějící</string>
-    <string name="has_missing_of">obsahuje %1$d z %2$d chybějících</string>
+    <string name="has_missing_of">%1$d z %2$d dílů</string>
     <string name="same_as_yours">stejné jako vaše díly</string>
     <string name="picture_poor">kvalita obrazu: slabá</string>
     <string name="picture_good">kvalita obrazu: dobrá</string>

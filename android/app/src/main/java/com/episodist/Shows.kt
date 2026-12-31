@@ -346,10 +346,11 @@ private fun OptionLines(o: Option, of: Int) {
         // (without a group, the name's first line beside the stars, the rest under them the whole
         // width: where the first line ends known once it is laid out)
         var cut by remember(what) { mutableStateOf<Int?>(null) }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            if (noGroup) Text(what, Modifier.weight(1f), style = small, color = grey, maxLines = 1, onTextLayout = { cut = it.getLineEnd(0, visibleEnd = true) })
-            else Text(o.group, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            PictureStars(o.picture)
+        // (the stars on the text's baseline, as its capitals: their bottom a little above theirs)
+        Row {
+            if (noGroup) Text(what, Modifier.weight(1f).alignByBaseline(), style = small, color = grey, maxLines = 1, onTextLayout = { cut = it.getLineEnd(0, visibleEnd = true) })
+            else Text(o.group, Modifier.weight(1f).alignByBaseline(), style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            PictureStars(o.picture, Modifier.alignBy { it.measuredHeight * 7 / 8 })
         }
         val rest = if (noGroup) cut?.let { what.substring(it.coerceAtMost(what.length)).trimStart() } ?: "" else what
         if (rest.isNotEmpty()) Text(rest, style = small, color = grey, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -372,7 +373,7 @@ private fun optionFacts(o: Option, of: Int): androidx.compose.ui.text.AnnotatedS
     when {
         o.seeders != null -> {
             val n = o.seeders.toInt()
-            parts += (if (o.seedersBy == "checked") pluralStringResource(if (o.several) R.plurals.min_seeders_n else R.plurals.seeders_n, n, n)
+            parts += (if (o.seedersBy == "checked") pluralStringResource(if (o.several && n > 0) R.plurals.min_seeders_n else R.plurals.seeders_n, n, n)
             else "~" + pluralStringResource(R.plurals.seeders_n, n, n)) to false
         }
         o.seedersBy == "asking" -> parts += stringResource(R.string.asking_seeders) to false
@@ -397,7 +398,7 @@ private fun optionFacts(o: Option, of: Int): androidx.compose.ui.text.AnnotatedS
 /** How good its picture likely is (by its bit rate, the codec counted in): "★★★★☆", said in
  * words to a screen reader ("needlessly big" is said among the facts). Not known: nothing. */
 @Composable
-private fun PictureStars(picture: String?) {
+private fun PictureStars(picture: String?, modifier: Modifier = Modifier) {
     val (stars, said) = when (picture) {
         "poor" -> 1 to R.string.picture_poor
         "fair" -> 2 to R.string.picture_fair
@@ -409,7 +410,7 @@ private fun PictureStars(picture: String?) {
     }
     val description = stringResource(said)
     Row(
-        Modifier.padding(start = 8.dp).semantics(mergeDescendants = true) { contentDescription = description },
+        modifier.padding(start = 8.dp).semantics(mergeDescendants = true) { contentDescription = description },
         verticalAlignment = Alignment.CenterVertically,
     ) {
         repeat(5) { i ->

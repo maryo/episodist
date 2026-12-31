@@ -859,7 +859,8 @@ fn seeders_text(n: i64, several: bool) -> String {
         (false, 1) => "seeder",
         (false, _) => "seeders",
     };
-    if several { format!("≥ {n} {word}") } else { format!("{n} {word}") }
+    // (none: none, "≥ 0" says nothing)
+    if several && n > 0 { format!("≥ {n} {word}") } else { format!("{n} {word}") }
 }
 
 /// A doubt in words.
@@ -5334,7 +5335,7 @@ impl RenameWindow {
                                 }
                                 // (what it has said only when it lacks some)
                                 else if o.count < missing.len() {
-                                    parts.push(if czech() { format!("obsahuje {} z {} chybějících", o.count, missing.len()) } else { format!("has {} of the {} missing", o.count, missing.len()) });
+                                    parts.push(if czech() { format!("{} z {} {}", o.count, missing.len(), if missing.len() == 1 { "dílu" } else { "dílů" }) } else { format!("{} of {} episodes", o.count, missing.len()) });
                                 }
                                 // seeders as learned now; the source's only when it may be believed
                                 match (o.seeders, o.seeders_by) {

@@ -443,6 +443,8 @@ pub fn read_for(name: &str, show: Option<&str>, titles: &[String]) -> Info {
         .or_else(|| bracket_group(&whole))
         .or_else(|| group_without_dash(&whole))
         .filter(|g| !g.chars().all(|c| c.is_ascii_digit()))
+        // (said in a group's place, yet none: "-Anonymous", "-NoGroup", "-Unknown")
+        .filter(|g| !["anonymous", "nogroup", "unknown"].contains(&g.to_lowercase().as_str()))
         // written as the group writes itself, when known ("ntb", "NTB": "NTb")
         .map(|g| KNOWN_GROUPS.iter().find(|k| k.eq_ignore_ascii_case(&g)).map_or(g, |k| k.to_string()));
     let dubbed = has("dub") || has("dubbed") || has("dabing") || has("czdub") || has("dublado") || has("pldub");
@@ -2049,6 +2051,7 @@ mod cut_names {
         assert_eq!(read("Show.S01E02.1080p.WEB.H264-NTb.MKV").group.as_deref(), Some("NTb"));
         assert_eq!(read("The.Agency.2024 S01E01-S02E05").group, None);
         assert_eq!(read("Fauda.S05E01-E09.RUS").group, None);
+        assert_eq!(read("Gomorrah.S05E03.SUBFRENCH.1080p.WEB.DD5.1.H.264-Anonymous").group, None);
         assert_eq!(read("[WEB] The Furious Yama - Seasons 1 + 2 [1080P][HEVC][x265][10-bit][HFR][AAC]").group, None);
         assert_eq!(read("Furious.S01E01-E07.HD1080p.WEBRip.Rus").quality, Some("1080p"));
         assert_eq!(read("[KH] Sword Art Online II - 14.5 - Debriefing.mkv").group.as_deref(), Some("KH"));
