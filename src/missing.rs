@@ -337,7 +337,7 @@ pub fn search_seasons(
                     }
                     // the best of them asked who shares them now (their trackers: seconds; the
                     // rest, DHT's peers, in the background)
-                    // (the best options, each of their releases in the episodes' order: of them the twelve best
+                    // (the best options, each of their releases in the episodes' order: of them the twenty best
                     // with any to ask about asked)
                     let looked = SeasonSearch::Done {
                         missing: missing.clone(),

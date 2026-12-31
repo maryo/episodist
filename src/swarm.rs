@@ -50,7 +50,7 @@ const SLOW: Duration = Duration::from_secs(30);
 /// How many of an option's torrents asked at once (after its first).
 const PER_OPTION: usize = 4;
 /// How many options are asked about (those with some release to ask about, the best first).
-const ASKED_OPTIONS: usize = 12;
+const ASKED_OPTIONS: usize = 20;
 
 static KNOWN: LazyLock<Mutex<HashMap<String, (Instant, Swarm)>>> = LazyLock::new(Default::default);
 /// The episodes a release's torrent holds, its files' names read (season, episode); being read
