@@ -350,7 +350,8 @@ private fun OptionLines(o: Option, of: Int) {
         Row {
             if (noGroup) Text(what, Modifier.weight(1f).alignByBaseline(), style = small, color = grey, maxLines = 1, onTextLayout = { cut = it.getLineEnd(0, visibleEnd = true) })
             else Text(o.group, Modifier.weight(1f).alignByBaseline(), style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            PictureStars(o.picture, Modifier.alignBy { it.measuredHeight * 7 / 8 })
+            // (a little higher still: looks in the middle of the capitals)
+            PictureStars(o.picture, Modifier.alignBy { it.measuredHeight * 7 / 8 }.offset(y = (-1).dp))
         }
         val rest = if (noGroup) cut?.let { what.substring(it.coerceAtMost(what.length)).trimStart() } ?: "" else what
         if (rest.isNotEmpty()) Text(rest, style = small, color = grey, maxLines = 2, overflow = TextOverflow.Ellipsis)
