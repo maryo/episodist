@@ -349,7 +349,7 @@ private fun OptionLines(o: Option, of: Int) {
         // (the stars on the text's baseline, as its capitals: their bottom a little above theirs)
         Row {
             if (noGroup) Text(what, Modifier.weight(1f).alignByBaseline(), style = small, color = grey, maxLines = 1, onTextLayout = { cut = it.getLineEnd(0, visibleEnd = true) })
-            else Text(o.group, Modifier.weight(1f).alignByBaseline(), style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            else Text(if (o.community != null) "${o.group} (${o.community})" else o.group, Modifier.weight(1f).alignByBaseline(), style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
             // (a little higher still: looks in the middle of the capitals)
             PictureStars(o.picture, Modifier.alignBy { it.measuredHeight * 7 / 8 }.offset(y = (-1).dp))
         }

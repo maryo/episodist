@@ -16,6 +16,9 @@ use std::sync::LazyLock;
 /// What a release's name says.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Info {
+    /// Where who signed it releases, said beside the signature ("byMe7alh [MIRCrew]":
+    /// "MIRCrew"; the group is who signed it): only shown, not what tells options apart
+    pub community: Option<String>,
     /// "2160p", "1440p", "1080p", "720p", "576p", "480p", "?" (no resolution said)
     pub quality: Option<&'static str>,
     /// "WEB-DL", "WEBRip", "WEB", "BluRay", "HDTV", "DVD"
@@ -228,6 +231,12 @@ fn leading_group(name: &str) -> Option<String> {
 /// (the first). After it at most a word, a bracket and the extension; "by" so written (not
 /// "-BYOR", a group), and not in the middle of an episode's title ("Blinded by Blue Lights").
 fn signed_group(name: &str) -> Option<String> {
+    signed(name).map(|(g, _)| g)
+}
+
+/// Who signed a release (see `signed_group`), and the bracket beside the signature, before it or
+/// after it ("[MirCrewRelease] byMe7alh", "byMe7alh [MIRCrew]"), when a name (no tag of a release).
+fn signed(name: &str) -> Option<(String, Option<String>)> {
     static SIGNED: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"(?:^|[\s._\-\[\]()])[bB]y(?:[\s._-]+([A-Za-z0-9]+)|([A-Z0-9][A-Za-z0-9]*))(?:[\s._+-]+[A-Za-z0-9]+)?(?:\s*\[[^\]]*\])?(?:\.(?:mkv|mp4|avi))?\s*$").unwrap()
     });
@@ -239,7 +248,25 @@ fn signed_group(name: &str) -> Option<String> {
     let at = c.get(0)?.start();
     TECH.is_match(&name.trim()[..at + 1]).then_some(())?;
     let g = c.get(1).or(c.get(2))?.as_str().to_string();
-    (!g.chars().all(|c| c.is_ascii_digit())).then_some(g)
+    if g.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    static AFTER: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\[([A-Za-z0-9_-]+)\]\s*(?:\.(?:mkv|mp4|avi))?\s*$").unwrap());
+    static BEFORE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\[([A-Za-z0-9_-]+)\]\s*$").unwrap());
+    let signature = &name.trim()[at..];
+    let community = AFTER
+        .captures(signature)
+        .or_else(|| BEFORE.captures(name.trim()[..at + 1].trim_end_matches(|c: char| !c.is_whitespace() && c != ']')))
+        .map(|c| c[1].trim().to_string())
+        // (one word, a name: not "[COMPLETE SERIES]", "[Final]")
+        .filter(|c| !TECH.is_match(c) && !SITES.contains(&c.to_lowercase().as_str()) && !c.eq_ignore_ascii_case(&g) && !["complete", "final", "proper", "repack", "extended"].contains(&c.to_lowercase().as_str()));
+    Some((g, community))
+}
+
+/// Where who signed a release releases, when the group read is who signed it.
+fn community_of(group: &Option<String>, name: &str) -> Option<String> {
+    let (signer, community) = signed(name)?;
+    (group.as_deref() == Some(signer.as_str())).then_some(community).flatten()
 }
 
 /// Sites that put their tag in names ("[eztv]", "rarbg"): no group.
@@ -467,7 +494,8 @@ pub fn read_for(name: &str, show: Option<&str>, titles: &[String]) -> Info {
         let dolby_vision = has("dv") || has("dovi") || has("dolbyvision") || pair("dolby", "vision");
         let hdr10 = has("hdr") || w.iter().any(|y| y.starts_with("hdr10"));
         let show = show.map(str::to_string);
-        return Info { quality, source, codec, group, show, season, seasons, episodes, dubbed, languages, multi, ten_bit, dolby_vision, hdr10, encoded };
+        let community = community_of(&group, name);
+        return Info { community, quality, source, codec, group, show, season, seasons, episodes, dubbed, languages, multi, ten_bit, dolby_vision, hdr10, encoded };
     }
     // (an episode without a season read in a season's name is a number of the show's name:
     // "12.12.12.S01.1080p" is the season, not episode 12)
@@ -491,7 +519,8 @@ pub fn read_for(name: &str, show: Option<&str>, titles: &[String]) -> Info {
     let dolby_vision = has("dv") || has("dovi") || has("dolbyvision") || pair("dolby", "vision");
     let hdr10 = has("hdr") || w.iter().any(|y| y.starts_with("hdr10"));
     let seasons = None;
-    Info { quality, source, codec, group, show, season, seasons, episodes, dubbed, languages, multi, ten_bit, dolby_vision, hdr10, encoded }
+    let community = community_of(&group, name);
+    Info { community, quality, source, codec, group, show, season, seasons, episodes, dubbed, languages, multi, ten_bit, dolby_vision, hdr10, encoded }
 }
 
 /// What follows the show's name at a name's start (a site's or group's tag before it left out:
@@ -2076,6 +2105,13 @@ mod cut_names {
         assert_eq!(read("11 22 63 S01e04[Mux - 720p - H264 - Ita Eng Ac3 - Sub Ita Eng]by GiuseppeTnT Littlelinx").group.as_deref(), Some("GiuseppeTnT"));
         assert_eq!(read("Orphan Black S02e04[BDmux - 720p - H264 - Ita Eng Ac3 - Sub Ita Eng]By IGM+GiuseppeTnT").group.as_deref(), Some("IGM"));
         assert_eq!(read("Lost.S05E05.sub.ita.by.ro579").group.as_deref(), Some("ro579"));
+        // where who signed it releases, beside the signature (only shown)
+        let i = read("Gomorra S05e03-04 [720p Ita 5 1 Sub Eng Spa][MirCrewRelease] byMe7alh");
+        assert_eq!((i.group.as_deref(), i.community.as_deref()), (Some("Me7alh"), Some("MirCrewRelease")));
+        let i = read("House Of The Dragon S03e07 [1080p Ita Eng Spa 5.1 HEVC10 SubS] byMe7alh [MIRCrew]");
+        assert_eq!((i.group.as_deref(), i.community.as_deref()), (Some("Me7alh"), Some("MIRCrew")));
+        assert_eq!(read("Twin Peaks S03e04[Mux 1080p - H264 - Ita Eng Ac3 - Sub Ita Eng] WEBMux by Morpheus").community, None);
+        assert_eq!(read("The Americans S01-06E01-75 [Ita-Eng DLMux] by Pir8 [COMPLETE SERIES]").community, None);
         assert_eq!(read("Show S01E02 720p x264 by-Name").group.as_deref(), Some("Name"));
         assert_eq!(read("Show S01E02 720p x264 by - Name").group.as_deref(), Some("Name"));
         assert_eq!(read("Show_S01E02_720p_x264_by_Name").group.as_deref(), Some("Name"));
@@ -2143,7 +2179,7 @@ mod corpus {
             let r = super::Release { title: title.to_string(), of_show: paired, files: v["files"].as_i64(), ..Default::default() };
             let i = super::read_release(&r, show, 1, &super::Prefs::default());
             let g = super::read(title);
-            out.push_str(&serde_json::json!({"show": show, "title": title, "files": v["files"], "kind": v["kind"], "paired": paired, "read_show": i.show, "season": i.season, "seasons": i.seasons, "episodes": i.episodes, "quality": i.quality, "group": i.group, "generic_show": g.show, "generic_season": g.season, "generic_seasons": g.seasons, "generic_episodes": g.episodes, "generic_group": g.group, "generic_quality": g.quality, "generic_source": g.source, "generic_codec": g.codec, "generic_languages": g.languages, "generic_dubbed": g.dubbed, "generic_multi": g.multi}).to_string());
+            out.push_str(&serde_json::json!({"show": show, "title": title, "files": v["files"], "kind": v["kind"], "paired": paired, "read_show": i.show, "season": i.season, "seasons": i.seasons, "episodes": i.episodes, "quality": i.quality, "group": i.group, "generic_show": g.show, "generic_season": g.season, "generic_seasons": g.seasons, "generic_episodes": g.episodes, "generic_group": g.group, "community": i.community, "generic_quality": g.quality, "generic_source": g.source, "generic_codec": g.codec, "generic_languages": g.languages, "generic_dubbed": g.dubbed, "generic_multi": g.multi}).to_string());
             out.push('\n');
         }
         std::fs::write(output, out).unwrap();

@@ -5314,7 +5314,10 @@ impl RenameWindow {
                                             (false, false) => format!("{} – {rest}", o.desc),
                                         }
                                     }
-                                    None => format!("{} {}", o.group, o.desc).trim().to_string(),
+                                    None => match &o.community {
+                                        Some(c) => format!("{} ({c}) {}", o.group, o.desc).trim().to_string(),
+                                        None => format!("{} {}", o.group, o.desc).trim().to_string(),
+                                    },
                                 });
                                 // (how good its picture likely is, by its bit rate: beside what it is)
                                 if let Some(p) = o.picture {

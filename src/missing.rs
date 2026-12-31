@@ -26,6 +26,9 @@ pub fn season_groups(ranked: &[crate::release::Candidate], episodes: &[u32]) -> 
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct SeasonOption {
     pub group: String,
+    /// Where its group (who signed it) releases, as its first release says ("MIRCrew"): shown
+    /// beside the group, "Me7alh (MIRCrew)"
+    pub community: Option<String>,
     /// What it is besides its group: quality, source, codec ("1080p|WEB-DL|H.264")
     pub quality: String,
     /// "1080p WEB-DL H.264"
@@ -125,7 +128,8 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
         let rates: Vec<f64> = taken.iter().filter_map(|t| t.picture_ratio(prefs.runtime)).collect();
         let picture = (!rates.is_empty() && rates.len() == taken.len()).then(|| crate::release::Picture::of(rates.iter().sum::<f64>() / rates.len() as f64).capped(c.info.quality));
         let short = taken.iter().find_map(|t| t.short);
-        out.push(SeasonOption { group: g, quality: kind, desc, count, per_episode, picture, seeders, several: taken.len() > 1, seeders_by, known_of, said, short });
+        let community = taken.iter().find_map(|t| t.info.community.clone());
+        out.push(SeasonOption { group: g, community, quality: kind, desc, count, per_episode, picture, seeders, several: taken.len() > 1, seeders_by, known_of, said, short });
     }
     // the order (the first one is the one chosen), each step deciding only between those alike in
     // the ones before: one known not to be had whole (a release nobody shares) last; the
