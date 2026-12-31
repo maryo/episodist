@@ -59,6 +59,17 @@ pub struct Wanted {
 }
 
 /// How a download is going (for the window or a terminal).
+/// What was done for a piece the start of an episode waits for, held up.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hold {
+    /// waited for, nothing done yet
+    Watched,
+    /// asked of the fastest peers too (since when)
+    Fastest(Instant),
+    /// the top level, every peer asked (since when)
+    Top(Instant),
+}
+
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Progress {
     /// Bytes there of the files wanted, and all of them
@@ -1014,9 +1025,10 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
         }
     };
     let mut reseq = Some(Instant::now() + Duration::from_secs(3));
-    // the piece the current episode's start waits for: (which, since when, deadline set, the bytes
-    // come by then)
-    let (mut stuck, mut checked_stuck): (Option<(i32, Instant, bool, i64)>, Instant) = (None, Instant::now());
+    // the pieces the current and next episodes' starts wait for: piece → (since when, what was
+    // done for it so far, the bytes come by then)
+    let mut stuck: std::collections::HashMap<i32, (Instant, Hold, i64)> = std::collections::HashMap::new();
+    let mut checked_stuck = Instant::now();
 
     let total: i64 = picked.iter().map(|(i, _)| files[*i as usize].1).sum();
     let mut last = Instant::now() - Duration::from_secs(10);
@@ -1356,33 +1368,68 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
             reseq = None;
             resequence();
         }
-        // the piece the current episode's start waits for, held up by a slow peer (in order, the
-        // rest goes on past it, the start stays): a deadline for it alone once the rest came 100 MB
-        // past it (fast: seconds; at 30 MB/s half a minute was 900 MB, the start a hole till the
-        // end) or after half a minute; libtorrent then asks the fastest peers for it too
+        // the piece the current and the next episodes' starts wait for, held up by a slow peer
+        // (in order, the rest goes on past it, the start stays: not playable, the next episode not
+        // begun), more and more: asked of the fastest peers too once the rest came 100 MB past it
+        // or after half a minute; still not there 10 s on, the top level (every peer asked for it);
+        // 20 s on, asked anew (a slow peer's requests for it dropped)
         if checked_stuck.elapsed() >= Duration::from_secs(2) {
             checked_stuck = Instant::now();
-            let current = picked.iter().map(|(i, _)| *i).find(|i| videos.contains(i) && priorities.get(*i as usize) == Some(&6));
-            if let Some(i) = current {
+            let come = handle.status().map_or(0, |s| s.total_wanted_done);
+            let watched: Vec<i32> = picked.iter().map(|(i, _)| *i).filter(|i| videos.contains(i) && matches!(priorities.get(*i as usize), Some(&6) | Some(&4))).collect();
+            let mut waiting: Vec<i32> = Vec::new();
+            for i in watched {
                 let f = &entries[i as usize];
                 let (first, last) = ((f.offset / piece) as i32, ((f.offset + f.size - 1) / piece) as i32);
-                let mut at = stuck.map_or(first, |(p, _, _, _)| p.max(first));
+                let mut at = first;
                 while at <= last && handle.have_piece(at).unwrap_or(false) {
                     at += 1;
                 }
-                let come = handle.status().map_or(0, |s| s.total_wanted_done);
-                match stuck {
-                    Some((p, _, _, _)) if p != at => {
-                        let _ = handle.reset_piece_deadline(p);
-                        stuck = (at <= last).then(|| (at, Instant::now(), false, come));
-                    }
-                    Some((p, since, false, then)) if since.elapsed() >= Duration::from_secs(30) || come - then >= 100_000_000 => {
-                        crate::log(&format!("download: piece {p} held up ({} s, {} MB came past it): asked of the fastest peers", since.elapsed().as_secs(), (come - then) / 1_000_000));
+                if at <= last {
+                    waiting.push(at);
+                }
+            }
+            // (pieces there now, or no longer waited for: back to as they were)
+            stuck.retain(|p, (_, hold, _)| {
+                let keep = waiting.contains(p);
+                if !keep && *hold != Hold::Watched {
+                    let _ = handle.reset_piece_deadline(*p);
+                }
+                keep
+            });
+            for p in waiting {
+                let entry = stuck.entry(p).or_insert((Instant::now(), Hold::Watched, come));
+                let (since, hold, then) = *entry;
+                let held = since.elapsed();
+                let next = match hold {
+                    Hold::Watched if held >= Duration::from_secs(30) || come - then >= 100_000_000 => {
+                        crate::log(&format!("download: piece {p} held up ({} s, {} MB came past it): asked of the fastest peers", held.as_secs(), (come - then) / 1_000_000));
                         let _ = handle.set_piece_deadline(p, 0, false);
-                        stuck = Some((p, since, true, then));
+                        Some(Hold::Fastest(Instant::now()))
                     }
-                    None if at <= last => stuck = Some((at, Instant::now(), false, come)),
-                    _ => {}
+                    Hold::Fastest(at) if at.elapsed() >= Duration::from_secs(10) => {
+                        crate::log(&format!("download: piece {p} still held up ({} s): the top level, every peer asked", held.as_secs()));
+                        let _ = handle.set_piece_priority(p, 7);
+                        Some(Hold::Top(Instant::now()))
+                    }
+                    Hold::Top(at) if at.elapsed() >= Duration::from_secs(20) => {
+                        crate::log(&format!("download: piece {p} still held up ({} s): asked anew", held.as_secs()));
+                        let _ = handle.reset_piece_deadline(p);
+                        let _ = handle.set_piece_deadline(p, 0, false);
+                        let _ = handle.set_piece_priority(p, 7);
+                        Some(Hold::Top(Instant::now()))
+                    }
+                    // (the files' levels set again put it back: the top again)
+                    Hold::Top(_) => {
+                        if handle.piece_priority(p).unwrap_or(7) != 7 {
+                            let _ = handle.set_piece_priority(p, 7);
+                        }
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some(h) = next {
+                    entry.1 = h;
                 }
             }
         }
