@@ -172,7 +172,7 @@ fn bracket_group(name: &str) -> Option<String> {
 /// "-BYOR", a group), and not in the middle of an episode's title ("Blinded by Blue Lights").
 fn signed_group(name: &str) -> Option<String> {
     static SIGNED: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?:^|[\s.\[\]()])[bB]y(?:[\s._-]+([A-Za-z0-9]+)|([A-Z0-9][A-Za-z0-9]*))(?:[\s.+]+[A-Za-z0-9]+)?(?:\s*\[[^\]]*\])?(?:\.(?:mkv|mp4|avi))?\s*$").unwrap()
+        regex::Regex::new(r"(?:^|[\s._\-\[\]()])[bB]y(?:[\s._-]+([A-Za-z0-9]+)|([A-Z0-9][A-Za-z0-9]*))(?:[\s._+-]+[A-Za-z0-9]+)?(?:\s*\[[^\]]*\])?(?:\.(?:mkv|mp4|avi))?\s*$").unwrap()
     });
     // (something of a release before it: a quality, a codec, a source, its language, a bracket;
     // else the end of a title: "Stand by Me")
