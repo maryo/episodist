@@ -435,6 +435,8 @@ impl rlibtorrent::AlertListener for DropLog {
         match &a.kind {
             AlertKind::HashFailed { piece } => crate::log(&format!("download: piece {piece} failed its hash: its data thrown away")),
             AlertKind::PeerBan { .. } => crate::log("download: a peer banned (sent bad data)"),
+            // (resume data not taken: every piece checked again; which file, why)
+            _ if a.type_id == 53 => crate::log(&format!("download: resume data rejected: {}", a.message)),
             AlertKind::PeerDisconnected { error, .. } => {
                 let mut l = self.left.lock().unwrap();
                 *l.1.entry(error.clone()).or_default() += 1;
@@ -960,6 +962,13 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
     let hash = params.info_hash().to_hex();
     let resumed = resume_file(&hash).and_then(|f| std::fs::read(f).ok()).and_then(|b| AddTorrentParams::from_resume_data(&b).ok());
     let resumed_from_data = resumed.is_some();
+    // how much of each file was there when last saved (with the resume data): shown while
+    // libtorrent checks what is there (its count starts at nothing then), never a fall to nothing
+    let remembered: Vec<i64> = resume_file(&hash)
+        .map(|f| f.with_extension("have"))
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
     let mut params = match resumed {
         Some(r) => {
             crate::log(&format!("download: {release}: going on from its resume data"));
@@ -1147,6 +1156,13 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
         if resume_saved.elapsed() >= Duration::from_secs(60) {
             resume_saved = Instant::now();
             let _ = handle.save_resume_data(ResumeDataFlags::SAVE_INFO_DICT);
+            let checking = handle.status().is_ok_and(|s| format!("{:?}", s.state).starts_with("Checking"));
+            if !checking
+                && let (Some(f), Ok(have)) = (resume_file(&hash), handle.file_progress(false))
+                && let Ok(t) = serde_json::to_string(&have)
+            {
+                let _ = std::fs::write(f.with_extension("have"), t);
+            }
         }
         if control.ends() {
             // (stopped: its resume data once more, a moment for it to be written)
@@ -1159,6 +1175,7 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
             // goes on from it)
             if Control::get(&control.cancel) {
                 if let Some(f) = resume_file(&hash) {
+                    let _ = std::fs::remove_file(f.with_extension("have"));
                     let _ = std::fs::remove_file(f);
                 }
                 let mut gone: Vec<PathBuf> = Vec::new();
@@ -1546,9 +1563,15 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
                 std::thread::sleep(Duration::from_millis(500));
                 return Err(FilesFixed { error: s.error.clone() }.into());
             }
+            // (while checked: what was there last time, at least; what the check finds after)
+            let checking = format!("{:?}", s.state).starts_with("Checking");
+            let shown = |i: i32| {
+                let now = have.get(i as usize).copied().unwrap_or(0);
+                if checking { now.max(remembered.get(i as usize).copied().unwrap_or(0)) } else { now }
+            };
             progress(&Progress {
                 state: format!("{:?}", s.state),
-                done,
+                done: picked.iter().map(|(i, _)| shown(*i)).sum(),
                 total,
                 rate: if paused { 0 } else { i64::from(s.download_payload_rate) },
                 seeds: s.num_seeds,
@@ -1557,7 +1580,7 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
                 paused,
                 playable: plays_now.iter().chain(playable.iter().filter(|p| !is_video(p))).cloned().collect(),
                 // (to the byte, as `done` is: by whole pieces it fell gigabytes behind it)
-                files: picked.iter().map(|(i, to)| (to.clone(), have.get(*i as usize).copied().unwrap_or(0), files[*i as usize].1)).collect(),
+                files: picked.iter().map(|(i, to)| (to.clone(), shown(*i), files[*i as usize].1)).collect(),
             });
         }
         if done >= total {
@@ -1569,6 +1592,7 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
     // resume data too)
     manager.session().remove_torrent(&handle, RemoveFlags::DELETE_PARTFILE)?;
     if let Some(f) = resume_file(&hash) {
+        let _ = std::fs::remove_file(f.with_extension("have"));
         let _ = std::fs::remove_file(f);
     }
     std::thread::sleep(Duration::from_millis(1000));
