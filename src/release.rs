@@ -922,6 +922,31 @@ fn episode_count(r: &Release, info: &Info, wanted: &[u32], prefs: &Prefs) -> i64
     if counts.contains(&0) { guess } else { counts.iter().sum() }
 }
 
+/// How many days a release may come out before its season airs (TVmaze's dates are a
+/// broadcast's: a streaming service may give the season a few weeks earlier).
+const EARLY_DAYS: i64 = 30;
+
+/// The day number of a date ("2024-03-21"), to count days between two.
+fn day_number(date: &str) -> Option<i64> {
+    let (y, m, d) = (date.get(..4)?.parse::<i64>().ok()?, date.get(5..7)?.parse::<i64>().ok()?, date.get(8..10)?.parse::<i64>().ok()?);
+    // (days from civil: March first, so a leap day ends the year)
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    Some(era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy)
+}
+
+/// The day its season began airing (TVmaze), when a release came out well before it: so it is
+/// another numbering's season, not this one (Netflix's "Season 3" of August 2020 is the
+/// broadcast's S02E07-12; its season 3 began in February 2021).
+fn before_airing(r: &Release, info: &Info, prefs: &Prefs) -> Option<String> {
+    let by = day_number(published(r)?)?;
+    let season = info.seasons.map(|(a, _)| a).or(info.season).filter(|s| *s > 0)?;
+    let first = prefs.aired.iter().filter(|(s, _)| *s == season).map(|(_, d)| d.as_str()).min()?;
+    (by + EARLY_DAYS < day_number(first)?).then(|| first.to_string())
+}
+
 /// Whether a torrent has fewer files than the episodes of its seasons (said by the source), one in
 /// ten spared: no whole season then. (More files say nothing: subtitles, samples, pictures go with the episodes.)
 fn too_few_files(r: &Release, episodes: i64) -> bool {
@@ -975,6 +1000,7 @@ pub fn candidates(found: &[Release], show: &str, original: Option<&str>, season:
                 // source's none: left out)
                 && (r.seeders.is_none_or(|s| s > 0) || r.checked.is_some_and(|s| s.seeds().is_some()))
                 && real_size
+                && before_airing(r, &info, prefs).is_none()
                 && prefs.qualities.iter().any(|q| q == quality))
             .then_some(Candidate { per_episode: if r.size > 0 && info.season_count().is_some() { r.size / count } else { 0 }, release: r.clone(), info })
         })
@@ -995,6 +1021,9 @@ pub fn why_not(r: &Release, show: &str, original: Option<&str>, season: u32, wan
     }
     if !info.has_season(season) {
         return Some(format!("season read as {:?} {:?}", info.season, info.seasons));
+    }
+    if let Some(first) = before_airing(r, &info, prefs) {
+        return Some(format!("published {}, before its season aired ({first}): another numbering", published(r).unwrap_or("?")));
     }
     if info.is_season_pack() && too_few_files(r, episode_count(r, &info, wanted, prefs)) {
         return Some(format!("{} files: no whole season", r.files.unwrap_or(0)));
@@ -1708,6 +1737,31 @@ mod cut_names {
         // S01-S03: 24 episodes
         let r = rel("Show.S01-S03.1080p.WEB.H264-NTb", 30, None);
         assert_eq!(episode_count(&r, &read_release(&r, "Show", 1, &prefs), &[1], &prefs), 24);
+    }
+
+    #[test]
+    fn published_before_its_season_aired_another_numbering() {
+        // season 2: 2022-03-01.., season 3: 2024-03-01..
+        let mut aired = Vec::new();
+        for (s, y) in [(1, 2020), (2, 2022), (3, 2024)] {
+            for e in 1..=6 {
+                aired.push((s, format!("{y}-03-{e:02}")));
+            }
+        }
+        let prefs = Prefs { aired, ..Prefs::default() };
+        let rel = |t: &str, date: &str| Release { title: t.into(), size: 12_000_000_000, seeders: Some(50), publish_date: Some(date.into()), ..Default::default() };
+        let taken = |t: &str, date: &str| candidates(&[rel(t, date)], "Show", None, 3, &[1, 2], &prefs).len();
+        // a "season 3" of 2023 (a streaming service's half of season 2): not season 3
+        assert_eq!(taken("Show.S03.1080p.NF.WEBRip.x264-AMRAP", "2023-08-21T00:00:00Z"), 0);
+        assert_eq!(taken("Show.S03E02.1080p.WEB.H264-AMRAP", "2023-08-21T00:00:00Z"), 0);
+        assert!(why_not(&rel("Show.S03.1080p.WEB.H264-AMRAP", "2023-08-21"), "Show", None, 3, &[1, 2], &prefs).unwrap().contains("another numbering"));
+        // weeks before the broadcast (streamed first), or after: season 3
+        assert_eq!(taken("Show.S03.1080p.WEB.H264-NTb", "2024-02-10T00:00:00Z"), 1);
+        assert_eq!(taken("Show.S03E02.1080p.WEB.H264-NTb", "2024-03-02T00:00:00Z"), 1);
+        // a pack of seasons 2-3: by its first season, aired by then
+        assert_eq!(taken("Show.S02-S03.1080p.WEB.H264-NTb", "2024-05-01T00:00:00Z"), 1);
+        assert_eq!(day_number("2024-03-01").unwrap() - day_number("2024-02-28").unwrap(), 2);
+        assert_eq!(day_number("2023-03-01").unwrap() - day_number("2023-02-28").unwrap(), 1);
     }
 
     #[test]
