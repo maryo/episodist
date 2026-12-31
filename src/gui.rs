@@ -8834,6 +8834,10 @@ impl Component for RenameWindow {
                 let cell = |text: String, column: i32| -> View {
                     TextBlock::new().grid_column(column).text(text).vertical_alignment(VerticalAlignment::Center).text_trimming(TextTrimming::CharacterEllipsis).into()
                 };
+                // (a narrow column's number: in its middle, under its title)
+                let middle = |text: String, column: i32| -> View {
+                    TextBlock::new().grid_column(column).text(text).horizontal_alignment(HorizontalAlignment::Center).vertical_alignment(VerticalAlignment::Center).into()
+                };
                 let small_button = |column: i32| Button::new().grid_column(column).style(ButtonStyle::Subtle).width(28.0).height(28.0).min_height(0.0).padding(Thickness::uniform(0.0));
                 // its folders not in the window: an icon to open them there
                 let open_here: View = if self.downloads_shown(show) {
@@ -8906,8 +8910,8 @@ impl Component for RenameWindow {
                                 .column_spacing(10.0)
                                 .children(vec![
                                     TextBlock::new().text(name).font_weight(FontWeight::SEMI_BOLD).vertical_alignment(VerticalAlignment::Center).text_trimming(TextTrimming::CharacterEllipsis).into(),
-                                    cell(season.to_string(), 1),
-                                    cell(n.to_string(), 2),
+                                    middle(season.to_string(), 1),
+                                    middle(n.to_string(), 2),
                                     progress,
                                     cell(speed, 4),
                                     StackPanel::new().grid_column(5).orientation(Orientation::Horizontal).spacing(8.0).vertical_alignment(VerticalAlignment::Center).children(state_cell).into(),
@@ -8929,6 +8933,7 @@ impl Component for RenameWindow {
             }
             if !rows.is_empty() {
                 let head = |text: &str, column: i32| -> View { TextBlock::new().grid_column(column).text(text).font_size(12.0).opacity(0.6).text_trimming(TextTrimming::CharacterEllipsis).into() };
+                let head_middle = |text: &str, column: i32| -> View { TextBlock::new().grid_column(column).text(text).font_size(12.0).opacity(0.6).horizontal_alignment(HorizontalAlignment::Center).into() };
                 bars.push(
                     StackPanel::new()
                         .spacing(2.0)
@@ -8940,8 +8945,8 @@ impl Component for RenameWindow {
                                 .margin(Thickness::new(13.0, 0.0, 9.0, 0.0))
                                 .children(vec![
                                     head(tr("Stahování", "Downloads"), 0),
-                                    head(tr("Řada", "Season"), 1),
-                                    head(tr("Dílů", "Episodes"), 2),
+                                    head_middle(tr("Řada", "Season"), 1),
+                                    head_middle(tr("Dílů", "Episodes"), 2),
                                     head(tr("Průběh", "Progress"), 3),
                                     head(tr("Rychlost", "Speed"), 4),
                                     head(tr("Stav", "State"), 5),
