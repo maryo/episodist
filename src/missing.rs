@@ -107,7 +107,10 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
         // be had whole); some not known yet: of those known, said so ("partly")
         let known: Vec<(i64, &str)> = taken.iter().filter_map(|t| Some((t.release.seeders?, crate::swarm::said_by(&t.release)))).collect();
         let dead = known.iter().find(|(n, _)| *n <= 0);
-        let seeders = dead.map(|d| d.0).or_else(|| known.iter().map(|k| k.0).min());
+        // (some known, the others' only as an old torrent's source says: the fewest of all, the
+        // option no better than its weakest episode is said to be)
+        let said_rest = taken.iter().filter(|t| t.release.seeders.is_none()).filter_map(|t| t.release.said).min();
+        let seeders = dead.map(|d| d.0).or_else(|| known.iter().map(|k| k.0).min().map(|n| said_rest.map_or(n, |s| n.min(s))));
         let by_of = |list: &[&str]| ["asking", "unknown", "source", "checked"].into_iter().find(|b| list.contains(b)).unwrap_or("unknown");
         let seeders_by = match dead {
             Some((_, b)) => *b,
