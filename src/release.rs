@@ -241,8 +241,15 @@ fn signed(name: &str) -> Option<(String, Option<String>)> {
         regex::Regex::new(r"(?:^|[\s._\-\[\]()])[bB]y(?:[\s._-]+([A-Za-z0-9]+)|([A-Z0-9][A-Za-z0-9]*))(?:[\s._+-]+[A-Za-z0-9]+)?(?:\s*\[[^\]]*\])?(?:\.(?:mkv|mp4|avi))?\s*$").unwrap()
     });
     // (something of a release before it, else the end of a title: "Stand by Me")
-    // (underscores as spaces: "x264_by_Name")
-    let name = name.replace('_', " ");
+    // (underscores as spaces: "x264_by_Name"; what describes it said after the signature left
+    // out: "DLMux by Fratposa - Complete Season", "[COMPLETE SERIES]")
+    let mut name = name.replace('_', " ");
+    static DESCRIBED: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\s*[-–]?\s*[\[(]?\s*(?:complete(?:\s+(?:season|series))?|(?:full\s+)?season(?:\s*\d{1,2})?|series|final|repack|proper)\s*[\])]?\s*$").unwrap()
+    });
+    while let Some(m) = DESCRIBED.find(&name).filter(|m| m.start() > 0) {
+        name.truncate(m.start());
+    }
     let name = name.as_str();
     let c = SIGNED.captures(name.trim())?;
     let at = c.get(0)?.start();
@@ -2112,6 +2119,7 @@ mod cut_names {
         assert_eq!((i.group.as_deref(), i.community.as_deref()), (Some("Me7alh"), Some("MIRCrew")));
         assert_eq!(read("Twin Peaks S03e04[Mux 1080p - H264 - Ita Eng Ac3 - Sub Ita Eng] WEBMux by Morpheus").community, None);
         assert_eq!(read("The Americans S01-06E01-75 [Ita-Eng DLMux] by Pir8 [COMPLETE SERIES]").community, None);
+        assert_eq!(read("Fargo S04 [720p - H264 - Ita Ac3 Eng Aac - Sub Ita Eng] DLMux by Fratposa - Complete Season").group.as_deref(), Some("Fratposa"));
         assert_eq!(read("Show S01E02 720p x264 by-Name").group.as_deref(), Some("Name"));
         assert_eq!(read("Show S01E02 720p x264 by - Name").group.as_deref(), Some("Name"));
         assert_eq!(read("Show_S01E02_720p_x264_by_Name").group.as_deref(), Some("Name"));
