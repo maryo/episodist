@@ -407,6 +407,9 @@ fn resume_file(hash: &str) -> Option<PathBuf> {
 /// stopped).
 struct ResumeSaver;
 
+/// libtorrent's file_renamed_alert
+const FILE_RENAMED: i32 = 7;
+
 /// Resume data written (or failed) so far: `save_all` waits for each torrent's
 static RESUME_ANSWERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -437,6 +440,14 @@ pub fn save_all() {
 
 impl rlibtorrent::AlertListener for ResumeSaver {
     fn alert(&self, a: &rlibtorrent::Alert) {
+        // a file renamed (made playable, moved to its place): the resume data at once, with its
+        // new name (as qBittorrent does): ended before the next save, libtorrent would look for
+        // the old name, reject it all and check every piece again
+        if a.type_id == FILE_RENAMED
+            && let Some(h) = &a.torrent
+        {
+            let _ = h.save_resume_data(ResumeDataFlags::SAVE_INFO_DICT);
+        }
         // (failed: answered too; type 38 save_resume_data_failed)
         if a.type_id == 38 {
             RESUME_ANSWERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
