@@ -497,15 +497,7 @@ fn work(shared: &Arc<Mutex<Shared>>) {
     // the line's speed (B/s): the most all of them together reached, slowly forgotten
     let mut line: f64 = 0.0;
     let mut running: Vec<Running> = Vec::new();
-    // the first's share held for the others: they use theirs (since when they stopped using it),
-    // or a try whether they would (till when; the next try when)
-    let mut competing = false;
-    let mut calm: Option<Instant> = None;
-    let mut probe: Option<Instant> = None;
-    // (the first try a minute on: the line found out first)
-    let mut next_probe = Instant::now() + Duration::from_secs(60);
-    let started = Instant::now();
-    let mut told = (false, 0i64);
+    let mut told = 0i64;
     loop {
         running.retain(|r| !r.thread.is_finished());
         // the running ones in the episodes' order, with their speeds
@@ -530,54 +522,31 @@ fn work(shared: &Arc<Mutex<Shared>>) {
         // (each half second: about half of it forgotten in six minutes)
         line = (line * 0.999).max(total);
         // The line shared: the first one getting anything (those before it, getting nothing,
-        // too: they take nothing) gets 3/4 of it at least, the ones after it 1/4 together, and
-        // what one leaves the other gets: the others get what the first leaves (1/4 at least);
-        // the first is held to 3/4 only while the others use their part (half of it at least),
-        // and for half a minute each three minutes, to see whether they would (the first taking
-        // all, they cannot show it). Against the line known and a tenth more: a faster line is
-        // found out (all together going over it, it grows).
-        let now = Instant::now();
+        // too: they take nothing) goes as fast as it can, unlimited; the others together get
+        // only what it leaves of the line known, less a margin (15 % of it) for the first to go
+        // faster into (it does: theirs shrinks; it slows: theirs grows at once). Against the
+        // line known and a tenth more: a faster line is found out (all together going over it,
+        // it grows).
         let lead = ordered.iter().position(|x| x.1 > 0.0).unwrap_or(0);
         let lead_rate = ordered.get(lead).map_or(0.0, |x| x.1);
         let others = ordered.len().saturating_sub(lead + 1);
-        let others_rate: f64 = ordered.iter().skip(lead + 1).map(|x| x.1).sum();
         let budget = line * 1.1;
-        let share = (budget * 0.25).max(1e6);
-        // (nothing held before the line is known: a minute, 2 MB/s at least)
-        if others == 0 || started.elapsed() < Duration::from_secs(60) || line < 2e6 {
-            (competing, calm, probe) = (false, None, None);
-        } else {
-            if others_rate >= 0.5 * share {
-                (competing, calm) = (true, None);
-            } else if competing && now.duration_since(*calm.get_or_insert(now)) >= Duration::from_secs(60) {
-                (competing, calm, next_probe) = (false, None, now + Duration::from_secs(180));
-            }
-            if competing {
-                probe = None;
-            } else if probe.is_none() && now >= next_probe {
-                probe = Some(now + Duration::from_secs(30));
-            } else if probe.is_some_and(|t| now >= t) {
-                (probe, next_probe) = (None, now + Duration::from_secs(180));
-            }
+        let others_limit = (((budget - lead_rate - 0.15 * line).max(0.0)) / others.max(1) as f64).max(256_000.0) as i64;
+        // (the others using all they may: the line may be faster than known, found out slowly:
+        // its estimate up by 0.2 % each half second (the speeds are of the last 30 s: faster, it
+        // would overshoot); too much, they no longer use it all)
+        let others_rate: f64 = ordered.iter().skip(lead + 1).map(|x| x.1).sum();
+        if others > 0 && others_rate >= 0.9 * others_limit as f64 * others as f64 {
+            line *= 1.002;
         }
-        let held = competing || probe.is_some();
-        let lead_limit = if held { (budget - share).max(1e6) as i64 } else { 0 };
-        let others_limit = (((budget - lead_rate).max(share)) / others.max(1) as f64).max(1e6) as i64;
-        if (held, lead_limit / 1_000_000) != told && others > 0 {
-            told = (held, lead_limit / 1_000_000);
-            episodist::log(&format!(
-                "download: line {:.1} MB/s; the first {}; the others {:.1} MB/s (now {:.1}){}",
-                line / 1e6,
-                if held { format!("held to {:.1} MB/s", lead_limit as f64 / 1e6) } else { "not held".into() },
-                others_limit as f64 / 1e6,
-                others_rate / 1e6,
-                if probe.is_some() { ", a try whether they use it" } else { "" }
-            ));
+        if others > 0 && (others_limit / 1_000_000) != told {
+            told = others_limit / 1_000_000;
+            episodist::log(&format!("download: line {:.1} MB/s, the first {:.1}; the others {:.1} MB/s each at most (now {:.1} together)", line / 1e6, lead_rate / 1e6, others_limit as f64 / 1e6, others_rate / 1e6));
         }
         for (rank, (i, _)) in ordered.iter().enumerate() {
             let c = &running[*i].control;
             c.rank.store(rank as i64, std::sync::atomic::Ordering::Relaxed);
-            c.limit.store(if rank < lead { 0 } else if rank == lead { lead_limit } else { others_limit }, std::sync::atomic::Ordering::Relaxed);
+            c.limit.store(if rank <= lead { 0 } else { others_limit }, std::sync::atomic::Ordering::Relaxed);
         }
         if let Some((job, control)) = next_ready(shared) {
             {
