@@ -238,18 +238,11 @@ fn signed_group(name: &str) -> Option<String> {
 /// after it ("[MirCrewRelease] byMe7alh", "byMe7alh [MIRCrew]"), when a name (no tag of a release).
 fn signed(name: &str) -> Option<(String, Option<String>)> {
     static SIGNED: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?:^|[\s._\-\[\]()])[bB]y(?:[\s._-]+([A-Za-z0-9]+)|([A-Z0-9][A-Za-z0-9]*))(?:[\s._+-]+[A-Za-z0-9]+)?(?:\s*\[[^\]]*\])?(?:\.(?:mkv|mp4|avi))?\s*$").unwrap()
+        regex::Regex::new(r"(?:^|[\s._\-\[\]()])[bB]y(?:[\s._-]+([A-Za-z0-9]+(?:\+[A-Za-z0-9]+)*)|([A-Z0-9][A-Za-z0-9]*(?:\+[A-Za-z0-9]+)*))(?:[\s._-]+[A-Za-z0-9]+)?(?:\s*\[[^\]]*\])?(?:\.(?:mkv|mp4|avi))?\s*$").unwrap()
     });
     // (something of a release before it, else the end of a title: "Stand by Me")
-    // (underscores as spaces: "x264_by_Name"; what describes it said after the signature left
-    // out: "DLMux by Fratposa - Complete Season", "[COMPLETE SERIES]")
-    let mut name = name.replace('_', " ");
-    static DESCRIBED: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?i)\s*[-–]?\s*[\[(]?\s*(?:complete(?:\s+(?:season|series))?|(?:full\s+)?season(?:\s*\d{1,2})?|series|final|repack|proper)\s*[\])]?\s*$").unwrap()
-    });
-    while let Some(m) = DESCRIBED.find(&name).filter(|m| m.start() > 0) {
-        name.truncate(m.start());
-    }
+    // (underscores as spaces: "x264_by_Name")
+    let name = without_description(&name.replace('_', " "));
     let name = name.as_str();
     let c = SIGNED.captures(name.trim())?;
     let at = c.get(0)?.start();
@@ -268,6 +261,19 @@ fn signed(name: &str) -> Option<(String, Option<String>)> {
         // (one word, a name: not "[COMPLETE SERIES]", "[Final]")
         .filter(|c| !TECH.is_match(c) && !SITES.contains(&c.to_lowercase().as_str()) && !c.eq_ignore_ascii_case(&g) && !["complete", "final", "proper", "repack", "extended"].contains(&c.to_lowercase().as_str()));
     Some((g, community))
+}
+
+/// A name without what describes the release said at its end, after the group or who signed it
+/// ("by Fratposa - Complete Season", "x264-NTb [COMPLETE SERIES]", "-FLUX REPACK"): no group.
+fn without_description(name: &str) -> String {
+    static DESCRIBED: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\s*[-–]?\s*(?:\[\s*(?:WORDS)\s*\]|\(\s*(?:WORDS)\s*\)|(?:WORDS))\s*$".replace("WORDS", r"complete(?:\s+(?:season|series))?|(?:full\s+)?season(?:\s*\d{1,2})?|series|final|repack|proper|internal").as_str()).unwrap()
+    });
+    let mut name = name.trim().to_string();
+    while let Some(m) = DESCRIBED.find(&name).filter(|m| m.start() > 0) {
+        name.truncate(m.start());
+    }
+    name
 }
 
 /// Where who signed a release releases, when the group read is who signed it.
@@ -429,6 +435,7 @@ pub fn read_for(name: &str, show: Option<&str>, titles: &[String]) -> Info {
     // (a name cut off inside a bracket at its end: "x264-DEPTH [Season 4 Four Complete")
     static CUT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\s*[\[(][^\])]*$").unwrap());
     let whole = CUT.replace(name.trim(), "");
+    let whole = without_description(&whole);
     // what uploaders add after the group ("-NTb-Obfuscated", "-FLUX-postbot"), as Sonarr cuts it
     static JUNK: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"(?i)(-(RP|1|NZBGeek|Obfuscated|Scrambled|sample|Pre|postbot|xpost|Rakuv[a-z0-9]*|WhiteRev|BUYMORE|AsRequested|AlternativeToRequested|GEROV|Z0iDS3N|Chamele0n|4P|4Planet|AlteZachen|RePACKPOST))+(\s*(\[[^\]]*\]|\([^)]*\)))?(\.(mkv|mp4|avi))?\s*$").unwrap()
@@ -2110,7 +2117,8 @@ mod cut_names {
         assert_eq!(read("[DLMux 720p H264 Mp3 Ita] NCIS S11e07 - Il codice Jalaa.by.IperB.mkv").group.as_deref(), Some("IperB"));
         assert_eq!(read("Twin Peaks S03e04[Mux 1080p - H264 - Ita Eng Ac3 - Sub Ita Eng] WEBMux by Morpheus").group.as_deref(), Some("Morpheus"));
         assert_eq!(read("11 22 63 S01e04[Mux - 720p - H264 - Ita Eng Ac3 - Sub Ita Eng]by GiuseppeTnT Littlelinx").group.as_deref(), Some("GiuseppeTnT"));
-        assert_eq!(read("Orphan Black S02e04[BDmux - 720p - H264 - Ita Eng Ac3 - Sub Ita Eng]By IGM+GiuseppeTnT").group.as_deref(), Some("IGM"));
+        assert_eq!(read("Orphan Black S02e04[BDmux - 720p - H264 - Ita Eng Ac3 - Sub Ita Eng]By IGM+GiuseppeTnT").group.as_deref(), Some("IGM+GiuseppeTnT"));
+        assert_eq!(read("Show.S01E02.1080p.WEB.H264-FLUX REPACK").group.as_deref(), Some("FLUX"));
         assert_eq!(read("Lost.S05E05.sub.ita.by.ro579").group.as_deref(), Some("ro579"));
         // where who signed it releases, beside the signature (only shown)
         let i = read("Gomorra S05e03-04 [720p Ita 5 1 Sub Eng Spa][MirCrewRelease] byMe7alh");
