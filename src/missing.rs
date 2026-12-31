@@ -186,6 +186,9 @@ pub fn name_rest(name: &str) -> String {
         regex::Regex::new(r"(?i)\b(?:2160p|1440p|1080p|720p|576p|480p|4k|uhd|web[ ._-]?dl|webrip|web|bluray|blu[ ._-]?ray|bdrip|hdtv|dvdrip|[hx][ ._]?26[45]|hevc|avc|av1|xvid|10[ ._-]?bit|mkv|mp4|avi|eztvx?|ettv|rartv|tgx)\b").unwrap()
     });
     static SPACES: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"[ _]+").unwrap());
+    // (what stands for no group at its end left out: "-Anonymous", "-NoTag")
+    static NO_GROUP: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)[-\s.](?:anonymous|nogroup|notag|nogrp|ngrp|unknown|uploader|mixed)(?:\.(?:mkv|mp4|avi))?\s*$").unwrap());
+    let name = &*NO_GROUP.replace(name, "");
     let after = EPISODE.find(name).map_or(name, |m| &name[m.end()..]);
     // (dots as spaces, but in a number: "5.1")
     let chars: Vec<char> = after.chars().collect();
@@ -582,6 +585,7 @@ mod name_rest_tests {
         assert_eq!(name_rest("Tulsa King S04e10 Final Vostfr Web H264"), "Final Vostfr");
         assert_eq!(name_rest("Tulsa King S04E10 WEB-DL 1080p x264 DUAL 5.1"), "DUAL 5.1");
         assert_eq!(name_rest("Tulsa King S04E01 - E10"), "");
+        assert_eq!(name_rest("Gomorrah.S05E03.SUBFRENCH.1080p.WEB.DD5.1.H.264-Anonymous"), "SUBFRENCH DD5.1");
         assert_eq!(name_rest("Gomorra S05e03-04 [720p Ita 5 1 Sub Eng Spa][MirCrewRelease] byMe7alh"), "[Ita 5 1 Sub Eng Spa][MirCrewRelease] byMe7alh");
         assert_eq!(name_rest("Show S01 (1080p WEB-DL) [ x265 ]"), "");
         // (a space on both sides of the word: one of them kept)

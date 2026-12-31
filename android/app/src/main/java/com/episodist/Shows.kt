@@ -338,7 +338,8 @@ private fun OptionLines(o: Option, of: Int) {
     val grey = MaterialTheme.colorScheme.onSurfaceVariant
     val small = MaterialTheme.typography.bodyMedium
     val noGroup = o.group.startsWith("=")
-    val what = listOfNotNull(o.desc.ifEmpty { null }, if (noGroup) o.rest else null).joinToString(" – ")
+    // (without a group, what else its name says on a line of its own, no dash needed)
+    val what = listOfNotNull(o.desc.ifEmpty { null }, if (noGroup) o.rest?.ifEmpty { null } else null).joinToString("\n")
         .ifEmpty { if (noGroup) o.group.removePrefix("=") else "" }
     Column {
         // (the stars at the right of the first line, a column of them down the list; the lines
