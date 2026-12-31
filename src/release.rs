@@ -364,13 +364,15 @@ fn signed(name: &str) -> Option<(String, Option<String>)> {
 
 /// A name without what is said after the release itself, which is never its group: a note after
 /// " | " ("-Ralf | Lektor & Napisy PL"), ".torrent", an IMDb id ("{imdb-tt34675596}"), a site's
-/// tag in a bracket ("-RARBG-[rarbg]", "[eztv]").
+/// tag in a bracket or after a dash ("-RARBG-[rarbg]", "[eztv]", "-KILLERS-eztv").
 fn without_tags(name: &str) -> String {
     static TAIL: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?i)(?:\.torrent|\s*-?\s*[\[{(]\s*(?:(?:imdb|tmdb|tvdb)(?:id)?-?)?(?:tt)?\d{4,}\s*[\]})]|\s*-?\s*\[\s*(?:eztvx?(?:\.re|\.to)?|ettv|rartv|rarbg|tgx|cttv|publichd)\s*\])\s*$").unwrap()
+        regex::Regex::new(r"(?i)(?:\.torrent|\s*-?\s*[\[{(]\s*(?:(?:imdb|tmdb|tvdb)(?:id)?-?)?(?:tt)?\d{4,}\s*[\]})]|\s*-?\s*\[\s*(?:eztvx?(?:\.re|\.to)?|ettv|rartv|rarbg|tgx|cttv|publichd)\s*\]|-(?:eztvx?|ettv|rartv|tgx|cttv|publichd))\s*$").unwrap()
     });
     // (a name with underscores for spaces: "[Mazui]_Hyouka_-_03_[DF5E813A].mkv")
-    let mut name = if name.contains(' ') { name.trim().to_string() } else { name.trim().replace('_', " ") };
+    let name = if name.contains(' ') { name.trim().to_string() } else { name.trim().replace('_', " ") };
+    // (punctuation left at the end: "x264-KILLERS [rartv] !")
+    let mut name = name.trim_end_matches(['!', '?', '*', ' ']).to_string();
     if let Some(at) = name.find(" | ").filter(|at| *at > 0 && !name.trim_end().ends_with(']')) {
         name.truncate(at);
     }
@@ -445,12 +447,30 @@ const SITES: &[&str] = &["eztv", "eztvx", "ettv", "rartv", "rarbg", "vtv", "tgx"
 /// Groups known to release TV shows, as they write their names (to tell them in a name that lost
 /// its dash, wherever they stand in it; any case: the episode's title is cut out first).
 const KNOWN_GROUPS: &[&str] = &[
-    "NTb", "FLUX", "CAKES", "EDITH", "SMURF", "KiNGS", "SuccessfulCrab", "MeGusta", "ELiTE", "GalaxyTV", "ION10", "TEPES", "BLOOM",
-    "SYNCOPY", "HONE", "KOGi", "PECULATE", "NTG", "CasStudio", "RTN", "SiGMA", "PSA", "QxR", "DEPTH", "ROVERS", "DEMAND", "KILLERS", "FLEET",
-    "AVS", "SVA", "LOL", "DIMENSION", "FUM", "TBS", "KOMPOST", "playWEB", "GGEZ", "GGWP", "APEX", "MIXED", "CtrlHD", "EbP", "CRiSC", "TRiPS",
-    "CAFFEiNE", "DEFLATE", "TOMMY", "MZABI", "BAE", "STRiFE", "TiMELORDS", "HiQVE", "NAISU", "ViSUM", "DEFiNE", "AMIABLE", "SPARKS",
-    "SHORTBREHD", "REWARD", "W4F", "TURBO", "ETHEL", "JFF", "xlf", "RAWR", "NHTFS", "MiNX", "PHOENiX", "BATV", "AFG", "ASAP",
-    "IMMERSE", "FQM", "SKGTV", "SNEAkY", "TLA", "2HD", "FTP", "ORENJI", "EVO", "HDTVO", "Joy",
+    // (none a word a show's or an episode's name may have: those are in `SPELLINGS`, only written
+    // so when read in a group's place)
+    "NTb", "SuccessfulCrab", "MeGusta", "GalaxyTV", "ION10", "ION265", "KOGi", "NTG", "CasStudio", "RTN", "SiGMA", "PSA", "QxR", "AVS", "SVA",
+    "FUM", "TBS", "playWEB", "GGEZ", "GGWP", "CtrlHD", "EbP", "CRiSC", "MZABI", "HiQVE", "NAISU", "ViSUM", "SHORTBREHD", "W4F", "JFF", "xlf",
+    "NHTFS", "BATV", "AFG", "FQM", "SKGTV", "2HD", "HDTVO", "ORENJI", "TEPES", "AFO", "AJP69", "AKTEP", "AL3X", "AMB3R", "AMRAP", "AOC",
+    "B4ND1T69", "BeechyBoy", "BIGDOC", "BiOMA", "BlackBit", "BlackTV", "BTM", "BTT", "BULTOR", "BYOR", "CBFM", "CiELOS", "d3g", "DARKFLiX",
+    "dAV1nci", "DeeJayAhmed", "dem3nt3", "EDGE2020", "EniaHD", "EzzRips", "FCK", "FENiX", "Feranki1980", "FERVEX", "Fratposa", "Frqc",
+    "FTMVHD", "G66", "Gl0p", "GLHF", "heTOrico", "HHWEB", "HiggsBoson", "HODL", "i_c", "Justiso", "K83", "KPFR", "Lullozzo", "Master5",
+    "Me7alh", "MeM GP", "Mesc", "MRN", "mSD", "MUSHR00M", "NeoNoir", "PGW", "Pir8", "POOTLED", "R3MiX", "Ralf", "Rapta", "RAV1NE", "RMTeam",
+    "RUBiK", "RVKD", "SH0W", "SiCFoI", "SKGTV", "STARCKFILMES", "STC", "SYLiX", "T0PAZ", "TBK", "TFA", "TheBiscuitMan", "TheBlackKing",
+    "THESYNDiCATE", "threesixtyp", "TiPEX", "ToonsHub", "TURG", "TyHD", "UTR", "V3SP4EV3R", "VARYG", "Vodes", "Vyndros", "XEBEC", "XEN0N",
+    "YELLOWBiRD", "ZMNT", "ImE", "t3nzin", "Garshasp", "RCVR", "SAMPA", "r00t", "Celdra", "KRaLiMaRKo", "BluDragon", "DarQ", "KCRT", "TAoE",
+];
+
+/// Groups named as words a show's or an episode's name may have ("DEPTH", "GRACE", "Joy"): never
+/// looked for anywhere in a name, only written as they write themselves when read in a group's
+/// place ("elite": "ELiTE").
+const SPELLINGS: &[&str] = &[
+    "FLUX", "CAKES", "EDITH", "SMURF", "KiNGS", "ELiTE", "BLOOM", "SYNCOPY", "HONE", "PECULATE", "DEPTH", "ROVERS", "DEMAND", "KILLERS", "FLEET",
+    "LOL", "DIMENSION", "KOMPOST", "APEX", "TRiPS", "CAFFEiNE", "DEFLATE", "TOMMY", "BAE", "STRiFE", "TiMELORDS", "DEFiNE", "AMIABLE",
+    "SPARKS", "REWARD", "TURBO", "ETHEL", "RAWR", "MiNX", "PHOENiX", "ASAP", "IMMERSE", "SNEAkY", "TLA", "FTP", "EVO", "Joy", "AMBER", "Amen",
+    "BONE", "BRiNK", "BONBON", "CRiMSON", "DarK", "DiRT", "EMBER", "EXTREME", "FLAME", "FRATERNiTY", "FRESH", "GHOSTS", "GRACE", "Judas",
+    "KIN", "Kitsune", "KONTRAST", "ORGANiC", "PIX", "PROTON", "RiVER", "SPANK", "SUPPLY", "WEEDS", "Goki", "Morpheus", "FT", "FW", "RX",
+    "OFT", "RARBG", "Kappa", "Natty", "YOGI", "Fight-BB", "Vialle",
 ];
 
 /// A known group in a name, after its season or episode ("S04E02", "S04"; the show's and
@@ -602,7 +622,7 @@ pub fn read_for(name: &str, show: Option<&str>, titles: &[String]) -> Info {
         // (said in a group's place, yet none: "-Anonymous", "-NoGroup", "-Unknown"; a number)
         .filter(|g| g.eq_ignore_ascii_case("rarbg") || !not_a_group_after_dash(g))
         // written as the group writes itself, when known ("ntb", "NTB": "NTb")
-        .map(|g| KNOWN_GROUPS.iter().find(|k| k.eq_ignore_ascii_case(&g)).map_or(g, |k| k.to_string()));
+        .map(|g| KNOWN_GROUPS.iter().chain(SPELLINGS).find(|k| k.eq_ignore_ascii_case(&g)).map_or(g, |k| k.to_string()));
     let dubbed = has("dub") || has("dubbed") || has("dabing") || has("czdub") || has("dublado") || has("pldub");
     let mut languages: Vec<&'static str> = Vec::new();
     for (word, lang) in LANGUAGE_WORDS {
@@ -2192,7 +2212,9 @@ mod cut_names {
         let titles = vec!["The Bloom".to_string()];
         assert_eq!(read_titled("Show S01E02 The Bloom 1080p WEB H264", &titles).group, None);
         assert_eq!(read_titled("Show S01E02 The Bloom 1080p WEB H264 KILLERS", &titles).group.as_deref(), Some("KILLERS"));
-        assert_eq!(read("Show S01E02 The Bloom 1080p WEB H264").group.as_deref(), Some("BLOOM"));
+        // (a group named as a word is never looked for anywhere: "The Bloom" may be the episode's)
+        assert_eq!(read("Show S01E02 The Bloom 1080p WEB H264").group, None);
+        assert_eq!(read("Show S01E02 MeGusta 1080p WEB H264").group.as_deref(), Some("MeGusta"));
         let titles = vec!["Don't Bloom & Joy".to_string()];
         assert_eq!(read_titled("Show.S01E02.Dont.Bloom.and..Joy.1080p.WEB.H264", &titles).group, None);
         assert_eq!(read("Spider-Man S01E02 1080p WEB H264-FLUX").group.as_deref(), Some("FLUX"));
