@@ -17,6 +17,7 @@ use windows::core::{PCWSTR, w};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const OPEN: usize = 1;
+const QUIT: usize = 2;
 
 struct Tray {
     shared: Arc<Mutex<Shared>>,
@@ -182,6 +183,8 @@ unsafe fn menu(hwnd: HWND) {
         let Ok(m) = CreatePopupMenu() else { return };
         let w: Vec<u16> = tr("Otevřít Episodist", "Open Episodist").encode_utf16().chain(std::iter::once(0)).collect();
         let _ = AppendMenuW(m, MF_STRING | MF_DEFAULT, OPEN, PCWSTR(w.as_ptr()));
+        let q: Vec<u16> = tr("Ukončit stahování na pozadí", "Quit background downloads").encode_utf16().chain(std::iter::once(0)).collect();
+        let _ = AppendMenuW(m, MF_STRING, QUIT, PCWSTR(q.as_ptr()));
         let mut p = POINT::default();
         let _ = GetCursorPos(&mut p);
         // (the menu closes when clicked elsewhere only when its window is in front)
@@ -191,12 +194,29 @@ unsafe fn menu(hwnd: HWND) {
         if chosen == OPEN {
             open_window();
         }
+        // (the icon gone first: the state is saved for a few seconds)
+        if chosen == QUIT {
+            let d = data(hwnd);
+            let _ = Shell_NotifyIconW(NIM_DELETE, &d);
+            crate::agent::quit();
+        }
     }
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // the menu: its own loop of messages comes back here meanwhile (the timer), so the tray's
     // state is not held while it is open
+    // Windows ending (shut down, signed out): the torrents' state saved before it ends us
+    if msg == WM_QUERYENDSESSION {
+        return LRESULT(1);
+    }
+    if msg == WM_ENDSESSION {
+        if wparam.0 != 0 {
+            episodist::log("agent: Windows ends");
+            episodist::download::save_all();
+        }
+        return LRESULT(0);
+    }
     if msg == WM_TRAY && lparam.0 as u32 & 0xffff == WM_LBUTTONDBLCLK {
         open_window();
         return LRESULT(0);

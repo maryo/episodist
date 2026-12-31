@@ -900,6 +900,14 @@ fn serve(stream: std::net::TcpStream, shared: &Arc<Mutex<Shared>>, remote: bool)
         write!(out, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len())?;
         return out.flush();
     }
+    // asked to end (an update, the tray's menu): the torrents' state saved first, then it ends;
+    // the next start goes on where they were
+    if method == "POST" && path == "/local/quit" {
+        let mut out = stream;
+        write!(out, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}")?;
+        out.flush()?;
+        quit();
+    }
     if method == "POST" && path == "/local/remote" {
         remote_listen(shared);
         let mut out = stream;
@@ -907,6 +915,14 @@ fn serve(stream: std::net::TcpStream, shared: &Arc<Mutex<Shared>>, remote: bool)
         return out.flush();
     }
     serve_request(stream, shared, &method, &full, &body)
+}
+
+/// Ends the agent as it should: each torrent's state saved (its blocks in memory written first),
+/// so the next start goes on at once, nothing downloaded or checked again.
+pub(crate) fn quit() -> ! {
+    episodist::log("agent: ending");
+    episodist::download::save_all();
+    std::process::exit(0)
 }
 
 /// What the windows and the phones both ask.

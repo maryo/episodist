@@ -388,6 +388,7 @@ fn session() -> Result<&'static SessionManager> {
             m.add_listener(std::sync::Arc::new(PortLog));
             m.add_listener(std::sync::Arc::new(ResumeSaver));
             m.add_listener(std::sync::Arc::new(DropLog::default()));
+            m.add_listener(std::sync::Arc::new(DiskLog::default()));
             Ok(m)
         };
         start().map_err(|e| format!("{e:#}"))
@@ -406,8 +407,40 @@ fn resume_file(hash: &str) -> Option<PathBuf> {
 /// stopped).
 struct ResumeSaver;
 
+/// Resume data written (or failed) so far: `save_all` waits for each torrent's
+static RESUME_ANSWERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Before the agent ends, as qBittorrent does: the session paused (libtorrent writes the blocks
+/// it keeps in memory, of pieces not whole yet, to the disk: ended without it, they come again),
+/// then each torrent's resume data, waited for (30 s at most since the last came).
+pub fn save_all() {
+    let Ok(manager) = session() else { return };
+    let _ = manager.session().pause();
+    let torrents = manager.session().torrents();
+    let before = RESUME_ANSWERS.load(std::sync::atomic::Ordering::SeqCst);
+    let asked = torrents.iter().filter(|h| h.save_resume_data(ResumeDataFlags::SAVE_INFO_DICT).is_ok()).count();
+    let mut seen = before;
+    let mut until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let now = RESUME_ANSWERS.load(std::sync::atomic::Ordering::SeqCst);
+        if now >= before + asked || Instant::now() >= until {
+            break;
+        }
+        if now != seen {
+            seen = now;
+            until = Instant::now() + Duration::from_secs(30);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    crate::log(&format!("download: resume data of {asked} torrents saved before the end ({} answered)", RESUME_ANSWERS.load(std::sync::atomic::Ordering::SeqCst) - before));
+}
+
 impl rlibtorrent::AlertListener for ResumeSaver {
     fn alert(&self, a: &rlibtorrent::Alert) {
+        // (failed: answered too; type 38 save_resume_data_failed)
+        if a.type_id == 38 {
+            RESUME_ANSWERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         if let rlibtorrent::AlertKind::SaveResumeData { params } = &a.kind
             && let (Some(to), Ok(bytes)) = (resume_file(&params.info_hash().to_hex()), params.write_resume_data())
         {
@@ -417,7 +450,45 @@ impl rlibtorrent::AlertListener for ResumeSaver {
             if std::fs::write(&aside, bytes).is_ok() {
                 let _ = std::fs::rename(&aside, &to);
             }
+            RESUME_ANSWERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
+    }
+}
+
+/// Logs each minute how libtorrent's disk keeps up (pieces that came wait there to be written
+/// and hashed, before they count as there): its counters, gauges as they are, the rest by the
+/// minute.
+#[derive(Default)]
+struct DiskLog {
+    last: std::sync::Mutex<Option<(Instant, Vec<i64>)>>,
+}
+
+impl rlibtorrent::AlertListener for DiskLog {
+    fn alert(&self, a: &rlibtorrent::Alert) {
+        let rlibtorrent::AlertKind::SessionStats { counters } = &a.kind else { return };
+        let mut last = self.last.lock().unwrap();
+        if last.as_ref().is_some_and(|(t, _)| t.elapsed() < Duration::from_secs(60)) {
+            return;
+        }
+        let get = |c: &[i64], n: &str| rlibtorrent::stats::find_idx(n).and_then(|i| c.get(i).copied()).unwrap_or(0);
+        if let Some((t, before)) = last.as_ref() {
+            let secs = t.elapsed().as_secs_f64().max(1.0);
+            let by = |n: &str| ((get(counters, n) - get(before, n)) as f64 / secs) as i64;
+            crate::log(&format!(
+                "download: disk: {} jobs queued ({} blocked, {} running), {} MB waiting to be written, {} blocks not hashed; a second: {} blocks written, {} hashed, {} read back; ms a second writing {}, hashing {}",
+                get(counters, "disk.queued_disk_jobs"),
+                get(counters, "disk.blocked_disk_jobs"),
+                get(counters, "disk.num_running_disk_jobs"),
+                get(counters, "disk.queued_write_bytes") / 1_000_000,
+                get(counters, "disk.num_unhashed"),
+                by("disk.num_blocks_written"),
+                by("disk.num_blocks_hashed"),
+                by("disk.num_read_back"),
+                by("disk.disk_write_time") / 1000,
+                by("disk.disk_hash_time") / 1000,
+            ));
+        }
+        *last = Some((Instant::now(), counters.clone()));
     }
 }
 
@@ -1152,10 +1223,11 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
     let mut grew: std::collections::VecDeque<(Instant, i64)> = std::collections::VecDeque::new();
     let mut resume_saved = Instant::now();
     loop {
-        // (its resume data each minute: a restart goes on from at most a minute back)
+        // (its resume data each minute when something changed, as qBittorrent does each hour; the
+        // blocks in memory are written when the agent ends, see save_all)
         if resume_saved.elapsed() >= Duration::from_secs(60) {
             resume_saved = Instant::now();
-            let _ = handle.save_resume_data(ResumeDataFlags::SAVE_INFO_DICT);
+            let _ = handle.save_resume_data(ResumeDataFlags::SAVE_INFO_DICT | ResumeDataFlags::ONLY_IF_MODIFIED);
             let checking = handle.status().is_ok_and(|s| format!("{:?}", s.state).starts_with("Checking"));
             if !checking
                 && let (Some(f), Ok(have)) = (resume_file(&hash), handle.file_progress(false))
