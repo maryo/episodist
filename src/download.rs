@@ -1109,6 +1109,10 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
         let early = !part_of(to).exists() && to.exists() && playable_kept(to);
         if early {
             playable.push(to.clone());
+            // (it played before: it plays now too, till a check finds a gap)
+            if is_video(to) {
+                plays_now.push(to.clone());
+            }
         }
         handle.rename_file(*i, &if early { to.clone() } else { part_of(to) }.to_string_lossy())?;
     }
@@ -1434,6 +1438,11 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
         // it can be played (a player or DMS reads what is there; what is not there yet would
         // play as broken, so it must not be got to). Whether it plays now told as it goes (its
         // rest coming slower, it may not any more: told so, its name kept)
+        // (playable once: stays so till it is known not to be, its start's growth measured (20 s)
+        // and nothing being checked: started anew, or libtorrent checking what is there, it
+        // stays as it was)
+        let measured = !handle.status().is_ok_and(|s| format!("{:?}", s.state).starts_with("Checking"))
+            && matches!((grew.front(), grew.back()), (Some((t0, _)), Some((t1, _))) if t1.duration_since(*t0) >= Duration::from_secs(20));
         for (i, to) in &picked {
             if !is_video(to) || unchecked.iter().any(|(j, _)| j == i) {
                 continue;
@@ -1452,7 +1461,9 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
             let (first, last) = ((f.offset / piece) as i32, ((f.offset + f.size - 1) / piece) as i32);
             let ends = (first..(first + 8).min(last + 1)).chain(last.saturating_sub(3).max(first)..=last);
             if !ends.into_iter().all(|p| handle.have_piece(p).unwrap_or(false)) {
-                plays_now.retain(|p| p != to);
+                if measured {
+                    plays_now.retain(|p| p != to);
+                }
                 continue;
             }
             // what is there from its start on, without a gap
@@ -1478,7 +1489,7 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
                 if !plays_now.contains(to) {
                     plays_now.push(to.clone());
                 }
-            } else {
+            } else if measured {
                 plays_now.retain(|p| p != to);
             }
             if in_time && !playable.contains(to) && !to.exists() && handle.rename_file(*i, &to.to_string_lossy()).is_ok() {
