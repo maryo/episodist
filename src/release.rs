@@ -161,14 +161,14 @@ fn words(name: &str) -> Vec<String> {
 /// A group in a bracket at the end ("… [QxR]"); not a site's tag ("[eztv]") nor a quality or
 /// other mark ("[1080p]").
 fn bracket_group(name: &str) -> Option<String> {
-    static END: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\[([A-Za-z0-9]+)\]\s*(?:\.(?:mkv|mp4|avi))?\s*$").unwrap());
+    static END: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\[([\p{L}\p{N}][\p{L}\p{N}_-]*)\]\s*(?:\.(?:mkv|mp4|avi))?\s*$").unwrap());
     let g = END.captures(name.trim())?[1].to_string();
     (!not_a_group(&g)).then_some(g)
 }
 
 /// Words of what a release is (not of a title): a quality, a codec, a source, its sound, its
 /// language and subtitles.
-const TECH_WORDS: &str = r"\d{3,4}[pi]|4k|uhd|[hx][ .]?26[45]|hevc|avc|av1|xvid|divx|web|web-?dl|webrip|(?:web|dl|bd|dvd)?mux|(?:web-?)?(?:dl|bd|br|dvd|hd|hdtv|tv|sat|cam|ts|vhs)?rip|bluray|blu-ray|hdtv|dvd|[a-z]?subs?|multi-?subs?|ita|eng|multi|dual|dub|aac\w*|e?ac3|dts\w*|ddp?(?:\d[\d.]*)?|dd\+|truehd|atmos|flac|mp3|opus|\d{1,2}[- ]?bits?|hdr\w*|dv|sdr|vost\w*|subfrench|lektor|napisy\w*|dubb?pl";
+const TECH_WORDS: &str = r"\d{3,4}[pi]|4k|uhd|[hx][ .]?26[45]|hevc|avc|av1|xvid|divx|web|web-?dl|webrip|(?:web|dl|bd|dvd)?mux|(?:web-?)?(?:dl|bd|br|dvd|hd|hdtv|tv|sat|cam|ts|vhs)?rip|bluray|blu-ray|hdtv|dvd|[a-z]?subs?|multi-?subs?|ita|eng|multi|dual|dub|aac\w*|e?ac3|dts\w*|ddp?(?:\d[\d.]*)?|dd\+|truehd|atmos|flac|mp3|opus|\d{1,2}[- ]?bits?|hdr(?:10(?:\+|plus)?)?|\d(?:[.,]\d)?ch|bits?|(?:ukr|rus|eng|ita|ger|fre|fra|spa|esp|pol|cze|jap|jpn|kor|chi|hin|tur|ara)+|re-?enc(?:ode)?|handmade|dvd\d{1,2}|dvdr|bd\d{2}|aud|hvec|[mda]vo|dv[ .]?p\d|p[5-8]|dv|sdr|vost\w*|subfrench|lektor|napisy\w*|dubb?pl";
 
 /// Something of a release in a name (not of a title): one of its words, or a bracket.
 static TECH: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(&format!(r"(?i)\b(?:{TECH_WORDS})\b|[\[\]]")).unwrap());
@@ -179,7 +179,10 @@ static TECH: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(&format
 /// that belongs to the one before ("WEB-DL", "DTS-HD", "AAC-EN"), what stands for no group
 /// ("Anonymous"), an extension.
 fn not_a_group(g: &str) -> bool {
-    tech_word(g) || tech_word(g.split(' ').next().unwrap_or(g)) || not_a_group_after_dash(g)
+    tech_word(g)
+        || tech_word(g.split(' ').next().unwrap_or(g))
+        || g.contains('-') && g.split('-').all(|w| tech_word(w) || not_a_group_after_dash(w))
+        || not_a_group_after_dash(g)
 }
 
 /// A word of what a release is ("1080p", "HEVC", "MultiSubs").
@@ -196,7 +199,7 @@ fn not_a_group_after_dash(g: &str) -> bool {
     // what stands for no group)
     const OTHERS: &[&str] = &[
         "dl", "hd", "sd", "fhd", "ma", "x", "es", "en", "cat", "ger", "fra", "fre", "pl", "ru", "bit", "rip", "audio", "mkv", "mp4", "avi", "the", "anonymous", "nogroup", "notag", "nogrp", "ngrp", "unknown", "uploader",
-        "castellano", "latino", "espanol", "español", "dubbed", "netflix", "amazon", "amzn", "nf", "dsnp", "disney", "hmax", "hbo", "atvp", "appletv", "hulu",
+        "fiona9", "alusia", "toalien", "original", "castellano", "latino", "espanol", "español", "dubbed", "netflix", "amazon", "amzn", "nf", "dsnp", "disney", "hmax", "hbo", "atvp", "appletv", "hulu",
         "crunchyroll", "skyshowtime", "paramount", "peacock",
     ];
     let lower = g.to_lowercase();
@@ -223,11 +226,14 @@ fn not_a_group_after_dash(g: &str) -> bool {
 /// A group after a dash with spaces, at the end ("… 1080p BrRip H264 - YIFY"), after something
 /// of a release (not an episode's title: "S01E01 - Pilot").
 fn spaced_group(name: &str) -> Option<String> {
-    static SPACED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\s-\s+([A-Za-z0-9]+)\s*(?:\.(?:mkv|mp4|avi))?\s*$").unwrap());
+    static SPACED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\s[-~]\s*([\p{L}\p{N}]+(?:[_-][\p{L}\p{N}]+)?)\s*(?:\.(?:mkv|mp4|avi))?\s*$").unwrap());
     let c = SPACED.captures(name.trim())?;
     let at = c.get(0)?.start();
     // (a word of a release, a bracket not enough: "[KH] Show - 14.5 - Debriefing")
-    TECH.find_iter(&name.trim()[..at]).any(|m| !m.as_str().starts_with(['[', ']'])).then_some(())?;
+    static SEASON_SAID: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\b(?:season|s\d{1,2})\b").unwrap());
+    let before = &name.trim()[..at];
+    // (or a season said, no episode: "Season 1 2 3 4 - threesixtyp", "Season 1 Complete - ChameE")
+    (TECH.find_iter(before).any(|m| !m.as_str().starts_with(['[', ']'])) || SEASON_SAID.is_match(before) && !EPISODE_SAID.is_match(before)).then_some(())?;
     let g = c[1].to_string();
     (!not_a_group(&g)).then_some(g)
 }
@@ -236,23 +242,87 @@ fn spaced_group(name: &str) -> Option<String> {
 static EPISODE_SAID: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)(?:^|[^a-z])(?:s?\d{0,2}e\d{1,4}|\d{1,2}x\d{2,3}|episodes?|ep|d[ií]l|odcinek|folge|cap)(?:[^a-z]|$)").unwrap());
 
 /// An episode's or a season's mark ("S02E05", "E05", "S02").
-static EPISODE_MARK: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)^(?:s\d{1,4}(?:e\d{1,4})?|e\d{1,4})$").unwrap());
+static EPISODE_MARK: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)^(?:s\d{1,2}(?:e\d{1,4})?|e\d{1,4})$").unwrap());
 
 /// A group after a dash at the end of what a bracket says ("[POLISH 1080p WEB H264-FLAME]",
 /// "[…DDP5.1-K83] [Lektor PL] [mkv] [FIONA9]": K83, the last one an uploader's tag), the last such.
 fn inner_dash_group(name: &str) -> Option<String> {
     static INNER: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\[[^\]]*[ .][^\] ]*-([A-Za-z0-9]+)\]").unwrap());
     // (more than a name in the bracket: not "[Erai-raws]")
-    INNER.captures_iter(name).map(|c| c[1].to_string()).filter(|g| !not_a_group(g)).last()
+    static SHORT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\[([^\]\s-]+)-([\p{L}\p{N}]+)\]").unwrap());
+    let long = INNER.captures_iter(name).map(|c| (c.get(0).map_or(0, |m| m.start()), c[1].to_string()));
+    let short = SHORT.captures_iter(name).filter(|c| tech_word(&c[1]) || TECH.is_match(&c[1])).map(|c| (c.get(0).map_or(0, |m| m.start()), c[2].to_string()));
+    let mut all: Vec<(usize, String)> = long.chain(short).filter(|(_, g)| !not_a_group(g)).collect();
+    all.sort_by_key(|(at, _)| *at);
+    all.pop().map(|(_, g)| g)
+}
+
+/// A group Sonarr knows to name its releases otherwise than "-Group" (its lists): an encoder or a
+/// team said before ")" or "]", the last one ("(… 10bit AAC 5.1 Joy) [UTR]": UTR; QxR and TAoE
+/// added, teams too, so their encoder is not taken: "(… RCVR) [QxR]"), or a group
+/// written so that no rule reads it ("-BEN.THE.MEN", "QxR" anywhere).
+fn listed_group(name: &str) -> Option<String> {
+    static CLOSING: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(?:^|[._ \[(])(Joy|ImE|UTR|QxR|TAoE|t3nzin|Anime Time|Project Angel|Hakata Ramen|HONE|Vyndros|SEV|Garshasp|Kappa|Natty|RCVR|SAMPA|YOGI|r00t|EDGE2020|Celdra)[\])]").unwrap()
+    });
+    static ANYWHERE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(Fight-BB|VARYG|E\.N\.D|KRaLiMaRKo|BluDragon|DarQ|KCRT|BEN[_. ]THE[_. ]MEN|TAoE|QxR|Vialle)\b").unwrap()
+    });
+    let last = |re: &regex::Regex| re.captures_iter(name).last().map(|c| c[1].to_string());
+    last(&CLOSING).or_else(|| last(&ANYWHERE).map(|g| g.replace(['.', '_'], " ")))
+}
+
+/// A word after what a release is, no dash before it ("1080p WEBRip EzzRips", "x265 5.1 BONE",
+/// "AC3 ITA ENG G66", "(… DDP 5 1 - Goki)", "H.264 AL3X [R68]", "[…H265.DarK] [Lektor PL]"): the
+/// last word of the name, of its last parenthesis, or of one of its brackets at the end, after a
+/// word of what a release is (or a number after one: "5.1").
+fn word_after_tech(name: &str) -> Option<String> {
+    static BRACKET_END: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\s*\[([^\[\]]*)\]\s*$").unwrap());
+    static PAREN_END: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\(([^()]*)\)\s*$").unwrap());
+    static NUMBER: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^\d{1,2}(?:[.,]\d)?$").unwrap());
+    let from = |scope: &str| -> Option<String> {
+        let words: Vec<&str> = scope.split([' ', '.', '_']).filter(|w| !w.is_empty() && *w != "-" && *w != "~").collect();
+        let (&last, before) = words.split_last()?;
+        let last = last.trim_start_matches('-');
+        let tech_at = |i: usize| -> bool {
+            tech_word(before[i]) || i > 0 && tech_word(&format!("{}.{}", before[i - 1], before[i])) || before[i].contains('-') && before[i].split('-').all(tech_word)
+        };
+        let n = before.len();
+        let after_tech = n > 0 && (tech_at(n - 1) || NUMBER.is_match(before[n - 1]) && (n.saturating_sub(4)..n - 1).any(tech_at));
+        // (not after a voice-over's mark, a dubbing studio's name follows it: "MVO IdeaFilm"; three
+        // characters at least: a name cut off, "1080p.WE", is none)
+        let voice_over = n > 0 && ["mvo", "dvo", "avo"].contains(&before[n - 1].to_lowercase().as_str());
+        (after_tech && !voice_over && last.chars().count() >= 3 && last.chars().all(|c| c.is_alphanumeric() || c == '_') && !last.chars().all(|c| c.is_ascii_digit()) && !not_a_group(last))
+            .then(|| last.to_string())
+    };
+    // the brackets at the end, the last first, then what is before them
+    static EXTENSION: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\.(?:mkv|mp4|avi)\s*$|\.\s*$").unwrap());
+    let mut rest = EXTENSION.replace(name.trim(), "").trim().to_string();
+    let mut brackets: Vec<String> = Vec::new();
+    while let Some(c) = BRACKET_END.captures(&rest) {
+        brackets.push(c[1].to_string());
+        let at = c.get(0).map_or(0, |m| m.start());
+        rest.truncate(at);
+    }
+    for b in &brackets {
+        if let Some(g) = from(b) {
+            return Some(g);
+        }
+    }
+    let rest = rest.trim();
+    match PAREN_END.captures(rest) {
+        Some(c) => from(&c[1]),
+        None => from(rest),
+    }
 }
 
 /// A group in square brackets at the start ("[SubsPlease] One Piece - 1111 (480p)", as anime
 /// fansubs write it): one word (dashes in it), no site ("[www.site.com]", "[eztv]") nor what a
 /// release is ("[1080p]", "[DLMux 720p H264]").
 fn leading_group(name: &str) -> Option<String> {
-    static LEADING: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^\[([A-Za-z0-9][A-Za-z0-9_-]*)\]").unwrap());
+    static LEADING: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^\[([\p{L}\p{N}][\p{L}\p{N}_-]*(?: [\p{L}\p{N}][\p{L}\p{N}_-]*){0,2})\]").unwrap());
     let g = LEADING.captures(name.trim())?[1].to_string();
-    (!not_a_group(&g)).then_some(g)
+    (!g.split(' ').any(|w| not_a_group(w) || TECH.is_match(w))).then_some(g)
 }
 
 /// Who signed a release at the end of its name, as many do (Italian ones most): "by Morpheus",
@@ -290,6 +360,59 @@ fn signed(name: &str) -> Option<(String, Option<String>)> {
         // (one word, a name: not "[COMPLETE SERIES]", "[Final]")
         .filter(|c| !not_a_group(c) && !c.eq_ignore_ascii_case(&g));
     Some((g, community))
+}
+
+/// A name without what is said after the release itself, which is never its group: a note after
+/// " | " ("-Ralf | Lektor & Napisy PL"), ".torrent", an IMDb id ("{imdb-tt34675596}"), a site's
+/// tag in a bracket ("-RARBG-[rarbg]", "[eztv]").
+fn without_tags(name: &str) -> String {
+    static TAIL: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(?:\.torrent|\s*-?\s*[\[{(]\s*(?:(?:imdb|tmdb|tvdb)(?:id)?-?)?(?:tt)?\d{4,}\s*[\]})]|\s*-?\s*\[\s*(?:eztvx?(?:\.re|\.to)?|ettv|rartv|rarbg|tgx|cttv|publichd)\s*\])\s*$").unwrap()
+    });
+    // (a name with underscores for spaces: "[Mazui]_Hyouka_-_03_[DF5E813A].mkv")
+    let mut name = if name.contains(' ') { name.trim().to_string() } else { name.trim().replace('_', " ") };
+    if let Some(at) = name.find(" | ").filter(|at| *at > 0 && !name.trim_end().ends_with(']')) {
+        name.truncate(at);
+    }
+    // (" / Serial PL [ToAlien]": a note of a few words after what a release is; not the parts of
+    // a tracker's name, "Show / Season: 1 / Episodes: 1-8 of 8 [2023, USA, …]")
+    if let Some(at) = name.rfind(" / ").filter(|at| *at > 0) {
+        let after = &name[at + 3..];
+        let words = after.split(['[', ']']).step_by(2).flat_map(|p| p.split_whitespace()).count();
+        // (what is before it said of a release: not two names of the show, "Lasuch / Sweet Tooth […]")
+        if words <= 3 && !after.contains(':') && !after.contains(',') && TECH.find_iter(&name[..at]).any(|m| !m.as_str().starts_with(['[', ']'])) {
+            name.truncate(at);
+        }
+    }
+    while let Some(m) = TAIL.find(&name).filter(|m| m.start() > 0) {
+        name.truncate(m.start());
+    }
+    name.trim().to_string()
+}
+
+/// The group after the last dash ("-NTb", "-MeM.GP" as "MeM GP", "-Tsundere-Raws"), when one.
+fn dash_group(c: &regex::Captures, whole: &str) -> Option<String> {
+    static RAWS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"[\s-]([\p{L}\p{N}]+)$").unwrap());
+    // (anime's "-Tsundere-Raws": two words)
+    if c[1].eq_ignore_ascii_case("raws")
+        && let Some(before) = RAWS.captures(&whole[..c.get(0).map_or(0, |m| m.start())])
+    {
+        return Some(format!("{}-{}", &before[1], &c[1]));
+    }
+    // ("MeM.GP" as "MeM GP"; an extension in capitals no word of it: "-NTb.MKV"; a known group with
+    // its uploader after "_": "-playWEB_Morgann23")
+    let g = c[1].replace('.', " ");
+    let g = match g.split_once('_') {
+        Some((known, _)) if KNOWN_GROUPS.iter().any(|k| k.eq_ignore_ascii_case(known)) => known.to_string(),
+        _ => g,
+    };
+    let g = match g.rsplit_once(' ') {
+        Some((first, ext)) if ["MKV", "AVI", "MP4"].contains(&ext) => first.to_string(),
+        _ => g,
+    };
+    // (nothing that is no group, "WEB-DL", "S01E01-S02E05"; but RARBG, a site's tag: it released
+    // its own x265 encodes as a group, "x265-RARBG"; and groups named as words of a release, "HEVC")
+    (g.eq_ignore_ascii_case("rarbg") || !not_a_group_after_dash(&g) && (!tech_word(&g) || g.eq_ignore_ascii_case("hevc"))).then_some(g)
 }
 
 /// What describes a release, said at the end of its name after its group ("REPACK", "Final"):
@@ -357,26 +480,6 @@ fn known_group(name: &str, titles: &[String]) -> Option<String> {
     }
     // (any case: the group as it writes itself)
     rest.iter().rev().flatten().find_map(|w| KNOWN_GROUPS.iter().find(|g| g.to_lowercase() == *w)).map(|g| g.to_string())
-}
-
-/// The group of a name that lost its dash (a source that turned its dots, dash and brackets
-/// into spaces: "Show S04E02 720p HDTV x264 KILLERS eztv mkv"): the extension and the sites' tags
-/// cut off its end, the word right after the codec.
-fn group_without_dash(name: &str) -> Option<String> {
-    const ENDINGS: &[&str] = &["mkv", "mp4", "avi"];
-    const CODECS: &[&str] = &["x264", "x265", "h264", "h265", "hevc", "avc", "av1", "xvid", "divx", "264", "265"];
-    let mut words: Vec<&str> = name.split([' ', '.', '_']).filter(|w| !w.is_empty()).collect();
-    while words.last().is_some_and(|w| ENDINGS.contains(&w.to_lowercase().as_str()) || SITES.contains(&w.to_lowercase().as_str())) {
-        words.pop();
-    }
-    let (last, before) = (words.last()?, words.get(words.len().checked_sub(2)?)?);
-    let lower = last.to_lowercase();
-    (CODECS.contains(&before.to_lowercase().as_str())
-        && !CODECS.contains(&lower.as_str())
-        && !not_a_group(last)
-        && !["dd"].contains(&lower.as_str())
-        && last.chars().all(|c| c.is_ascii_alphanumeric()))
-    .then(|| last.to_string())
 }
 
 /// Reads a release's name.
@@ -461,10 +564,11 @@ pub fn read_for(name: &str, show: Option<&str>, titles: &[String]) -> Info {
         None
     };
     // (a group of two words, the second short and in capitals: "MeM GP")
-    static GROUP: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"-([A-Za-z0-9]+(?:[ .][A-Z]{1,3})?)(?:\s*(?:\[[^\]]*\]|\([^)]*\)))*\s*(?:\.(?:mkv|mp4|avi))?\s*$").unwrap());
+    static GROUP: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"[-~]([\p{L}\p{N}]+(?:_[\p{L}\p{N}]+)*(?:[ .][A-Z]{1,3})?)\.?(?:\.(?:mkv|mp4|avi))?(?:\s*(?:\[[^\]]*\]|\([^)]*\)))*\s*(?:\.(?:mkv|mp4|avi))?\s*$").unwrap());
     // (a name cut off inside a bracket at its end: "x264-DEPTH [Season 4 Four Complete")
     static CUT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\s*[\[(][^\])]*$").unwrap());
-    let whole = CUT.replace(name.trim(), "");
+    let whole = without_tags(name);
+    let whole = CUT.replace(whole.trim(), "");
     let whole = without_description(&whole);
     // what uploaders add after the group ("-NTb-Obfuscated", "-FLUX-postbot"), as Sonarr cuts it
     static JUNK: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -485,36 +589,16 @@ pub fn read_for(name: &str, show: Option<&str>, titles: &[String]) -> Info {
             break;
         }
     }
-    static RAWS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"[\s-]([A-Za-z0-9]+)$").unwrap());
     let whole = whole.trim().to_string();
-    let group = GROUP
-        .captures(&whole)
-        // ("MeM.GP" as "MeM GP"; an extension in capitals no word of it: "-NTb.MKV"; anime's
-        // "-Tsundere-Raws" two words)
-        .map(|c| {
-            if c[1].eq_ignore_ascii_case("raws")
-                && let Some(before) = RAWS.captures(&whole[..c.get(0).map_or(0, |m| m.start())])
-            {
-                return format!("{}-{}", &before[1], &c[1]);
-            }
-            let g = c[1].replace('.', " ");
-            match g.rsplit_once(' ') {
-                Some((first, ext)) if ["MKV", "AVI", "MP4"].contains(&ext) => first.to_string(),
-                _ => g,
-            }
-        })
-        // (nothing that is no group, "WEB-DL", "S01E01-S02E05"; but RARBG, a site's tag: it
-        // released its own x265 encodes as a group, "x265-RARBG")
-        .filter(|g| g.eq_ignore_ascii_case("rarbg") || !not_a_group_after_dash(g) && (!tech_word(g) || ["hevc"].contains(&g.to_lowercase().as_str())))
-        // (a known group is sure; a bracket at the end may be some site's or uploader's tag)
+    let group = listed_group(&whole)
+        .or_else(|| GROUP.captures(&whole).and_then(|c| dash_group(&c, &whole)))
         .or_else(|| known_group(&whole, titles))
         .or_else(|| signed_group(&whole))
         .or_else(|| spaced_group(&whole))
-        // (a fansub's at the start before a bracket at the end, its tags: "[MultiSub]")
         .or_else(|| inner_dash_group(&whole))
         .or_else(|| leading_group(&whole))
+        .or_else(|| word_after_tech(&whole))
         .or_else(|| bracket_group(&whole))
-        .or_else(|| group_without_dash(&whole))
         // (said in a group's place, yet none: "-Anonymous", "-NoGroup", "-Unknown"; a number)
         .filter(|g| g.eq_ignore_ascii_case("rarbg") || !not_a_group_after_dash(g))
         // written as the group writes itself, when known ("ntb", "NTB": "NTb")
@@ -2128,6 +2212,22 @@ mod cut_names {
         assert_eq!(read("Show.S01E02.1080p.WEB.H264-NTb.MKV").group.as_deref(), Some("NTb"));
         assert_eq!(read("The.Agency.2024 S01E01-S02E05").group, None);
         assert_eq!(read("Fauda.S05E01-E09.RUS").group, None);
+        // checked against 8,198 names labelled by hand: a word after what a release is, the team
+        // of an encoder (as Sonarr), a short bracket with a dash, notes and tags after the group
+        assert_eq!(read("Yellowstone (2018) Season 5 S05 (1080p AMZN WEB-DL x265 HEVC 10bit DDP5.1 Vyndros)").group.as_deref(), Some("Vyndros"));
+        assert_eq!(read("The Mandalorian (2019) Season 01 S01 (1080p WEBRip x265 HEVC 10bit AAC 5 1 Joy) [UTR]").group.as_deref(), Some("UTR"));
+        assert_eq!(read("Devs Season 1 Episode 2 H265 1080p WEBRip EzzRips").group.as_deref(), Some("EzzRips"));
+        assert_eq!(read("Drelich S01E07 PL 1080p WEB-DL H.264 AL3X [R68].mp4").group.as_deref(), Some("AL3X"));
+        assert_eq!(read("Drelich (2025) S01E07 [POLISH.720p.edition-WEB-DL.H265.DarK] [Lektor PL] [mkv] [FIONA9]").group.as_deref(), Some("DarK"));
+        assert_eq!(read("Krew z krwi (2025) [S03E09] [540p] [WEB-DL] [H264-RX] [Serial polski]").group.as_deref(), Some("RX"));
+        assert_eq!(read("Yellowstone (2022) S5B MULTi.1080p.AMZN.WEB-DL.DDP2.0.H264-Ralf | Lektor & Napisy PL").group.as_deref(), Some("Ralf"));
+        assert_eq!(read("Morfeusz (2026) [S01E01-04] PL.720p.SKST.WEB-DL.DD5.1.XviD-H3Q / Serial PL [ToAlien]").group.as_deref(), Some("H3Q"));
+        assert_eq!(read("Lasuch / Sweet Tooth [S03E06] [MULTi] [1080p] [NF] [WEB-DL] [H264] [DDP5 1-K83] [Lektor PL i Napisy PL]").group.as_deref(), Some("K83"));
+        assert_eq!(read("Reacher 2022 Season 4 Complete 1080p WEB x264 [i_c]").group.as_deref(), Some("i_c"));
+        assert_eq!(read("Cape Fear S01E01-E09 1080p ATVP WEB-DL DD5.1 Atmos H264-playWEB_Morgann23").group.as_deref(), Some("playWEB"));
+        assert_eq!(read("Nathan for You Season 1 2 3 4 - threesixtyp").group.as_deref(), Some("threesixtyp"));
+        assert_eq!(read("Fallout (2024) [tmdbid-106379]").group, None);
+        assert_eq!(read("Show Season 1 [Lektor PL] [FIONA9]").group, None);
         assert_eq!(read("Gomorrah.S05E03.SUBFRENCH.1080p.WEB.DD5.1.H.264-Anonymous").group, None);
         assert_eq!(read("[WEB] The Furious Yama - Seasons 1 + 2 [1080P][HEVC][x265][10-bit][HFR][AAC]").group, None);
         assert_eq!(read("Furious.S01E01-E07.HD1080p.WEBRip.Rus").quality, Some("1080p"));
@@ -2232,3 +2332,4 @@ mod corpus {
         std::fs::write(output, out).unwrap();
     }
 }
+
