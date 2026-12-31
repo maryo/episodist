@@ -159,14 +159,31 @@ fn words(name: &str) -> Vec<String> {
 /// other mark ("[1080p]").
 fn bracket_group(name: &str) -> Option<String> {
     static END: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\[([A-Za-z0-9]+)\]\s*(?:\.(?:mkv|mp4|avi))?\s*$").unwrap());
-    // (an uploader signed after it: "[MirCrewRelease] byMe7alh")
-    static BY: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\s+by[A-Z0-9][A-Za-z0-9]*\s*$").unwrap());
-    let name = BY.replace(name.trim(), "");
     let g = END.captures(name.trim())?[1].to_string();
     let lower = g.to_lowercase();
     let mark = lower.ends_with('p') && lower[..lower.len() - 1].chars().all(|c| c.is_ascii_digit())
         || ["x264", "x265", "hevc", "h264", "h265", "web", "webrip", "webdl", "hdtv", "bluray", "multi", "eng", "subs", "4k", "uhd", "hdr"].contains(&lower.as_str());
     (!SITES.contains(&lower.as_str()) && !mark && !g.chars().all(|c| c.is_ascii_digit())).then_some(g)
+}
+
+/// Who signed a release at the end of its name, as many do (Italian ones most): "by Morpheus",
+/// "by.IperB.mkv", "byMe7alh [MIRCrew]", "[…]By GiuseppeTnT Littlelinx", "By IGM+GiuseppeTnT"
+/// (the first). After it at most a word, a bracket and the extension; "by" so written (not
+/// "-BYOR", a group), and not in the middle of an episode's title ("Blinded by Blue Lights").
+fn signed_group(name: &str) -> Option<String> {
+    static SIGNED: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?:^|[\s.\[\]()])[bB]y(?:[\s.]+([A-Za-z0-9]+)|([A-Z0-9][A-Za-z0-9]*))(?:[\s.+]+[A-Za-z0-9]+)?(?:\s*\[[^\]]*\])?(?:\.(?:mkv|mp4|avi))?\s*$").unwrap()
+    });
+    // (something of a release before it: a quality, a codec, a source, its language, a bracket;
+    // else the end of a title: "Stand by Me")
+    static TECH: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:\d{3,4}p|[hx][ .]?26[45]|hevc|xvid|web\w*|\w*mux|dvdrip|bdrip|bluray|hdtv|sub|subs|ita|eng|multi|dub)\b|[\[\]]").unwrap()
+    });
+    let c = SIGNED.captures(name.trim())?;
+    let at = c.get(0)?.start();
+    TECH.is_match(&name.trim()[..at + 1]).then_some(())?;
+    let g = c.get(1).or(c.get(2))?.as_str().to_string();
+    (!g.chars().all(|c| c.is_ascii_digit())).then_some(g)
 }
 
 /// Sites that put their tag in names ("[eztv]", "rarbg"): no group.
@@ -338,6 +355,7 @@ pub fn read_for(name: &str, show: Option<&str>, titles: &[String]) -> Info {
         })
         // (a known group is sure; a bracket at the end may be some site's or uploader's tag)
         .or_else(|| known_group(&whole, titles))
+        .or_else(|| signed_group(&whole))
         .or_else(|| bracket_group(&whole))
         .or_else(|| group_without_dash(&whole))
         .filter(|g| !g.chars().all(|c| c.is_ascii_digit()))
@@ -1873,8 +1891,18 @@ mod cut_names {
         assert_eq!(read("Orphan Black (2013) Season 4 S04 + Extras (1080p BluRay x265 HEVC 10bit AAC 5 1 English+German RCVR) [QxR]").group.as_deref(), Some("QxR"));
         assert_eq!(read("Show S01E02 1080p WEB H264 [eztv]").group, None);
         assert_eq!(read("Show S01E02 WEB H264 [1080p]").group, None);
-        // an uploader signed after the bracket
-        assert_eq!(read("Gomorra S05e03-04 [720p Ita 5 1 Sub Eng Spa][MirCrewRelease] byMe7alh").group.as_deref(), Some("MirCrewRelease"));
+        // who signed it, however written (the same one before a group's bracket or after it)
+        assert_eq!(read("Gomorra S05e03-04 [720p Ita 5 1 Sub Eng Spa][MirCrewRelease] byMe7alh").group.as_deref(), Some("Me7alh"));
+        assert_eq!(read("House Of The Dragon S03e07 [1080p Ita Eng Spa 5.1 HEVC10 SubS] byMe7alh [MIRCrew]").group.as_deref(), Some("Me7alh"));
+        assert_eq!(read("[DLMux 720p H264 Mp3 Ita] NCIS S11e07 - Il codice Jalaa.by.IperB.mkv").group.as_deref(), Some("IperB"));
+        assert_eq!(read("Twin Peaks S03e04[Mux 1080p - H264 - Ita Eng Ac3 - Sub Ita Eng] WEBMux by Morpheus").group.as_deref(), Some("Morpheus"));
+        assert_eq!(read("11 22 63 S01e04[Mux - 720p - H264 - Ita Eng Ac3 - Sub Ita Eng]by GiuseppeTnT Littlelinx").group.as_deref(), Some("GiuseppeTnT"));
+        assert_eq!(read("Orphan Black S02e04[BDmux - 720p - H264 - Ita Eng Ac3 - Sub Ita Eng]By IGM+GiuseppeTnT").group.as_deref(), Some("IGM"));
+        assert_eq!(read("Lost.S05E05.sub.ita.by.ro579").group.as_deref(), Some("ro579"));
+        // not a signature: a group after a dash, an episode's title
+        assert_eq!(read("House.Of.The.Dragon.S03E07.MULTi.1080p.HMAX.WEB.SDR.H265-BYOR").group.as_deref(), Some("BYOR"));
+        assert_eq!(read("Orphan Black S02E04 Governed as It Were by Chance 1080p NF WEB-DL DD 5 1 H 264-playWEB").group.as_deref(), Some("playWEB"));
+        assert_eq!(read("Show S01E02 Stand by Me").group, None);
         // a known group before a bracket at the end (that may be anyone's tag)
         assert_eq!(read("Show S01E02 1080p WEB H264 KILLERS [someuploader]").group.as_deref(), Some("KILLERS"));
         // after a dash, yet no group
