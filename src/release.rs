@@ -165,6 +165,9 @@ fn bracket_group(name: &str) -> Option<String> {
     if g.len() == 8 && g.chars().all(|c| c.is_ascii_hexdigit()) && g.chars().any(|c| c.is_ascii_digit()) {
         return None;
     }
+    if TECH.is_match(&g) {
+        return None;
+    }
     let mark = lower.ends_with('p') && lower[..lower.len() - 1].chars().all(|c| c.is_ascii_digit())
         || ["x264", "x265", "hevc", "h264", "h265", "web", "webrip", "webdl", "hdtv", "bluray", "multi", "multisub", "multisubs", "eng", "subs", "4k", "uhd", "hdr"].contains(&lower.as_str());
     (!SITES.contains(&lower.as_str()) && !mark && !g.chars().all(|c| c.is_ascii_digit())).then_some(g)
@@ -172,7 +175,7 @@ fn bracket_group(name: &str) -> Option<String> {
 
 /// Something of a release (not of a title): a quality, a codec, a source, its language, a bracket.
 static TECH: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"(?i)\b(?:\d{3,4}p|[hx][ .]?26[45]|hevc|avc|xvid|web\w*|\w*mux|\w*rip|bluray|hdtv|sub|subs|ita|eng|multi|dub|aac\w*|ac3|dts\w*|ddp?\w*)\b|[\[\]]").unwrap()
+    regex::Regex::new(r"(?i)\b(?:\d{3,4}p|[hx][ .]?26[45]|hevc|avc|xvid|web\w*|\w*mux|\w*rip|bluray|hdtv|sub|subs|ita|eng|multi|dub|aac\w*|ac3|dts\w*|ddp?\w*|flac|opus|vost\w*|subfrench|lektor|napisy\w*|dubb?pl)\b|[\[\]]").unwrap()
 });
 
 /// A group after a dash with spaces, at the end ("… 1080p BrRip H264 - YIFY"), after something
@@ -186,6 +189,28 @@ fn spaced_group(name: &str) -> Option<String> {
     let g = c[1].to_string();
     let lower = g.to_lowercase();
     (!g.chars().all(|c| c.is_ascii_digit()) && !SITES.contains(&lower.as_str()) && !["mkv", "mp4", "avi", "complete", "final", "proper", "repack"].contains(&lower.as_str())).then_some(g)
+}
+
+/// An episode said in a name ("E05", "S01E05", "1x05", "Episode 5", "Ep 5", "Díl 5").
+static EPISODE_SAID: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)(?:^|[^a-z])(?:s?\d{0,2}e\d{1,4}|\d{1,2}x\d{2,3}|episodes?|ep|d[ií]l|odcinek|folge|cap)(?:[^a-z]|$)").unwrap());
+
+/// An episode's or a season's mark ("S02E05", "E05", "S02").
+static EPISODE_MARK: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)^(?:s\d{1,4}(?:e\d{1,4})?|e\d{1,4})$").unwrap());
+
+/// A group after a dash at the end of what a bracket says ("[POLISH 1080p WEB H264-FLAME]",
+/// "[…DDP5.1-K83] [Lektor PL] [mkv] [FIONA9]": K83, the last one an uploader's tag), the last such.
+fn inner_dash_group(name: &str) -> Option<String> {
+    static INNER: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\[[^\]]*[ .][^\] ]*-([A-Za-z0-9]+)\]").unwrap());
+    // (more than a name in the bracket: not "[Erai-raws]")
+    const NOT: &[&str] = &["dl", "hd", "ma", "x", "es", "en", "rip", "dts", "aac", "ac3", "bit", "pl", "sub", "subs", "audio"];
+    INNER
+        .captures_iter(name)
+        .map(|c| c[1].to_string())
+        .filter(|g| {
+            let l = g.to_lowercase();
+            !NOT.contains(&l.as_str()) && !SITES.contains(&l.as_str()) && !TECH.is_match(g) && !EPISODE_MARK.is_match(g) && !g.chars().all(|c| c.is_ascii_digit())
+        })
+        .last()
 }
 
 /// A group in square brackets at the start ("[SubsPlease] One Piece - 1111 (480p)", as anime
@@ -317,7 +342,8 @@ fn english(name: &str) -> std::borrow::Cow<'_, str> {
 pub fn read_for(name: &str, show: Option<&str>, titles: &[String]) -> Info {
     let name = &*english(name);
     let w = words(name);
-    let has = |x: &str| w.iter().any(|y| y == x);
+    // (a resolution glued to letters before it counts too: "HD1080p", "BD1080p")
+    let has = |x: &str| w.iter().any(|y| y == x || x.ends_with('p') && x.len() >= 4 && y.ends_with(x) && y[..y.len() - x.len()].chars().all(|c| c.is_ascii_alphabetic()));
     let pair = |a: &str, b: &str| w.windows(2).any(|p| p[0] == a && p[1] == b);
     // (a resolution said beats "4K" and "UHD", which are also said of a source: "4K Remastered
     // BluRay 1080p", "4k to 1080p")
@@ -365,7 +391,7 @@ pub fn read_for(name: &str, show: Option<&str>, titles: &[String]) -> Info {
         None
     };
     // (a group of two words, the second short and in capitals: "MeM GP")
-    static GROUP: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"-([A-Za-z0-9]+(?: [A-Z]{1,3})?)\s*(?:\[[^\]]*\]|\([^)]*\))?\s*(?:\.(?:mkv|mp4|avi))?\s*$").unwrap());
+    static GROUP: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"-([A-Za-z0-9]+(?:[ .][A-Z]{1,3})?)\s*(?:\[[^\]]*\]|\([^)]*\))?\s*(?:\.(?:mkv|mp4|avi))?\s*$").unwrap());
     // (a name cut off inside a bracket at its end: "x264-DEPTH [Season 4 Four Complete")
     static CUT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\s*[\[(][^\])]*$").unwrap());
     let whole = CUT.replace(name.trim(), "");
@@ -392,7 +418,16 @@ pub fn read_for(name: &str, show: Option<&str>, titles: &[String]) -> Info {
     const NOT_AFTER_DASH: &[&str] = &["dl", "hd", "ma", "x", "es", "en", "cat", "ger", "fra", "fre", "ita", "bit", "rip", "dts", "aac", "ac3", "mkv"];
     let group = GROUP
         .captures(whole.trim())
-        .map(|c| c[1].to_string())
+        // ("MeM.GP" as "MeM GP"; an extension in capitals no word of it: "-NTb.MKV")
+        .map(|c| {
+            let g = c[1].replace('.', " ");
+            match g.rsplit_once(' ') {
+                Some((first, ext)) if ["MKV", "AVI", "MP4"].contains(&ext) => first.to_string(),
+                _ => g,
+            }
+        })
+        // (no episode's mark: "S01E01-S02E05")
+        .filter(|g| !EPISODE_MARK.is_match(g.split(' ').next().unwrap_or(g)))
         // (sites' tags neither, but RARBG: it released its own x265 encodes as a group, "x265-RARBG")
         .filter(|g| {
             let l = g.to_lowercase();
@@ -403,6 +438,7 @@ pub fn read_for(name: &str, show: Option<&str>, titles: &[String]) -> Info {
         .or_else(|| signed_group(&whole))
         .or_else(|| spaced_group(&whole))
         // (a fansub's at the start before a bracket at the end, its tags: "[MultiSub]")
+        .or_else(|| inner_dash_group(&whole))
         .or_else(|| leading_group(&whole))
         .or_else(|| bracket_group(&whole))
         .or_else(|| group_without_dash(&whole))
@@ -576,7 +612,7 @@ fn numbers(rest: &str, whole: bool) -> (Option<u32>, Option<(u32, u32)>, Vec<u32
         regex::Regex::new(r"(?i)(?:^|[^a-z])(?:complete[ .-]*series|full[ .-]*series|entire[ .-]*series|the[ .-]*complete[ .-]*collection|all[ .-]*seasons|int[ée]grale|kompletn[ií][ .-]*seri[aá]l|complete[ .-]*box[ .-]*set)(?:[^a-z]|$)").unwrap()
     });
     static RANGE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?i)(?:^|[^a-z0-9])(?:s(?P<s>\d{1,2}) ?)?e(?P<a>\d{1,3}) ?- ?e?(?P<b>\d{1,3})(?:[^0-9a-z]|$)").unwrap()
+        regex::Regex::new(r"(?i)(?:^|[^a-z0-9])(?:s(?P<s>\d{1,2}) ?)?e(?P<a>\d{1,3})(?P<rest>(?: ?[-+] ?(?:s\d{1,2})?e?\d{1,3})+)(?:[^0-9a-z]|$)").unwrap()
     });
     static SEASON: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"(?i)(?:^|[^a-z0-9])(?:s|season|series|s[ée]rie|[řr]ada|staffel|saison|temporada|stagione|sezona|sez[óo]na|sezon):? ?0*(?P<s>\d{1,3})(?:[^0-9a-z]|$)|(?:^|[^a-z0-9])0*(?P<t>\d{1,2})(?:st|nd|rd|th|\.)? (?:season|s[ée]rie|[řr]ada|staffel)(?:[^a-z]|$)").unwrap()
@@ -641,6 +677,14 @@ fn numbers(rest: &str, whole: bool) -> (Option<u32>, Option<(u32, u32)>, Vec<u32
             return (Some(a), Some((a, b)), Vec::new());
         }
     }
+    // "S01-05E01-50": seasons from-to, their episodes from-to (a whole series)
+    static SEASONS_EPISODES: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)(?:^|[^a-z0-9])s0*(?P<a>\d{1,2}) ?- ?s?0*(?P<b>\d{1,2}) ?e\d{1,3} ?- ?e?\d{1,3}(?:[^0-9a-z]|$)").unwrap());
+    if let Some(c) = SEASONS_EPISODES.captures(&n) {
+        let (a, b): (u32, u32) = (c["a"].parse().unwrap_or(0), c["b"].parse().unwrap_or(0));
+        if b > a {
+            return (Some(a), Some((a, b)), Vec::new());
+        }
+    }
     // "(1-8 сезон)": the numbers before the word
     static SEASONS_BEFORE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)(?:^|[^0-9a-z])0*(?P<a>\d{1,2}) ?- ?0*(?P<b>\d{1,2}) seasons?(?:[^a-z]|$)").unwrap());
     if let Some(c) = SEASONS_BEFORE.captures(&n) {
@@ -677,9 +721,22 @@ fn numbers(rest: &str, whole: bool) -> (Option<u32>, Option<(u32, u32)>, Vec<u32
         }
     }
     // episodes from–to ("S01E01-08", "E01-E08")
+    // (to the last one said: "E01-02-03"; "S1E1-S1E6" of one season; "E01+02" those listed)
+    static EACH_IN: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)([-+]) ?(?:s(\d{1,2}))?e?(\d{1,3})").unwrap());
     if let Some(c) = RANGE.captures(&n) {
-        let (a, b): (u32, u32) = (c["a"].parse().unwrap_or(0), c["b"].parse().unwrap_or(0));
-        if b > a && b - a < 100 {
+        let a: u32 = c["a"].parse().unwrap_or(0);
+        let parts: Vec<(bool, Option<u32>, u32)> = EACH_IN.captures_iter(&c["rest"]).map(|p| (&p[1] == "+", p.get(2).and_then(|s| s.as_str().parse().ok()), p[3].parse().unwrap_or(0))).collect();
+        let season_said = c.name("s").and_then(|s| s.as_str().parse::<u32>().ok());
+        let one_season = parts.iter().all(|(_, s, _)| s.is_none() || *s == season_said);
+        let b = parts.last().map_or(a, |p| p.2);
+        if one_season && parts.iter().all(|(plus, _, _)| *plus) {
+            let mut listed: Vec<u32> = std::iter::once(a).chain(parts.iter().map(|p| p.2)).collect();
+            listed.sort_unstable();
+            listed.dedup();
+            let season = season_said.or_else(|| SEASON.captures(&n).and_then(|c| c.name("s").or(c.name("t"))).and_then(|s| s.as_str().parse().ok()));
+            return (season, None, listed);
+        }
+        if one_season && b > a && b - a < 100 {
             let season = c.name("s").and_then(|s| s.as_str().parse().ok()).or_else(|| SEASON.captures(&n).and_then(|c| c.name("s").or(c.name("t"))).and_then(|s| s.as_str().parse().ok()));
             return (season, None, (a..=b).collect());
         }
@@ -698,6 +755,12 @@ fn numbers(rest: &str, whole: bool) -> (Option<u32>, Option<(u32, u32)>, Vec<u32
         if episodes.len() > 1 {
             return (Some(each[0].0), None, episodes);
         }
+    }
+    // ("1 série", "2. serie", "3rd Season": a season, no episode)
+    if let Some(t) = SEASON.captures(&n).and_then(|c| c.name("t")).and_then(|t| t.as_str().parse::<u32>().ok())
+        && !EPISODE_SAID.is_match(&n)
+    {
+        return (Some(t), None, Vec::new());
     }
     if let Some(e) = rules.parse_episode(&n, None, None).filter(|e| !whole || e.season.is_some()) {
         // (an episode alone: its season said elsewhere, "Season 2 Episode 5" read above, "[S2] - 05")
@@ -1708,6 +1771,13 @@ mod cut_names {
             ("Черное зеркало / Black Mirror / Сезон 4 / Серии 1-6 (6) [2017, США, WEBRip 1080p] MVO + Eng Sub", "Black Mirror", true, Some(4), None, &[]),
             ("Черное зеркало / Black Mirror / Сезон 4 / Серии 1-3 (6) [2017, США, WEBRip 1080p]", "Black Mirror", true, Some(4), None, &[1, 2, 3]),
             ("The Wheel of Time (2021) Season 01 EP(01-08) [720p HQ HDRip]", "The Wheel of Time", true, Some(1), None, &[1, 2, 3, 4, 5, 6, 7, 8]),
+            ("Morfeusz S01E01+02 2160p CZ SKST WEB-DL DD 5 1 H 265", "Morfeusz", true, Some(1), None, &[1, 2]),
+            ("Do posledního samuraje / Ikusagami (2025) S1E1-S1E6 [1080p][WEB-DL][x264][DDP5.1]", "Ikusagami", true, Some(1), None, &[1, 2, 3, 4, 5, 6]),
+            ("Reacher.S04E01-02-03.1080p.WEB-DL.x264.DUAL.5.1", "Reacher", true, Some(4), None, &[1, 2, 3]),
+            ("Blade Runner 2099 1 série (2026)(CZ/EN)[2160p][HDR10/DV][HEVC]", "Blade Runner 2099", true, Some(1), None, &[]),
+            ("Gentlemani / The Gentlemen 2. serie (CZ/EN)[1080p][WEB-DL]", "The Gentlemen", true, Some(2), None, &[]),
+            ("Orphan Black S01-05E01-50 [Ita 1080p] [COMPLETE SERIES]", "Orphan Black", true, Some(1), Some((1, 5)), &[]),
+            ("THE AGENCY S01E01-S02E10", "The Agency", true, Some(1), Some((1, 2)), &[]),
             ("1883 [HDTV 720p][Cap.104]", "1883", true, Some(1), None, &[4]),
             ("Slow Horses [HDTV 1080p][Cap.602]", "Slow Horses", true, Some(6), None, &[2]),
             ("1923 / 1923 / Season: 2 / Episodes: 1-7 of 7 [2025, USA, drama, western, WEB-DLRip]", "1923", true, Some(2), None, &[]),
@@ -1972,6 +2042,15 @@ mod cut_names {
         // a checksum is no group; a group after a dash with spaces, or with a dash after it
         assert_eq!(read("Show S01E02 1080p HDTVRip x264 AAC 5.1 [2.2GB] - QRips").group.as_deref(), Some("QRips"));
         assert_eq!(read("Show S01E02 - Pilot").group, None);
+        // a group after a dash in a bracket beats an uploader's tag after it; dotted; no episode
+        assert_eq!(read("Krew z krwi (2012) S03E06 [PL.1080p.WEB-DL.x264-BRX] [Lektor PL] [mp4] [FIONA9]").group.as_deref(), Some("BRX"));
+        assert_eq!(read("Sweet Tooth [S03] [POLISH 1080p WEB H264-FLAME] [Lektor i napisy PL]").group.as_deref(), Some("FLAME"));
+        assert_eq!(read("The.Acolyte.S01E05.Notte.ITA.ENG.1080p.DSNP.WEB-DL.DDP5.1.H.264-MeM.GP.mkv").group.as_deref(), Some("MeM GP"));
+        assert_eq!(read("Show.S01E02.1080p.WEB.H264-NTb.MKV").group.as_deref(), Some("NTb"));
+        assert_eq!(read("The.Agency.2024 S01E01-S02E05").group, None);
+        assert_eq!(read("Fauda.S05E01-E09.RUS").group, None);
+        assert_eq!(read("[WEB] The Furious Yama - Seasons 1 + 2 [1080P][HEVC][x265][10-bit][HFR][AAC]").group, None);
+        assert_eq!(read("Furious.S01E01-E07.HD1080p.WEBRip.Rus").quality, Some("1080p"));
         assert_eq!(read("[KH] Sword Art Online II - 14.5 - Debriefing.mkv").group.as_deref(), Some("KH"));
         // a group in brackets at the start (fansubs), not a site's nor what a release is
         assert_eq!(read("[SubsPlease] One Piece - 1111 (480p) [2E05E658].mkv").group.as_deref(), Some("SubsPlease"));
