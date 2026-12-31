@@ -59,7 +59,7 @@ pub struct Wanted {
 }
 
 /// How a download is going (for the window or a terminal).
-/// A piece the start of an episode waits for: watched, or told in the log as held up (when).
+/// A piece the start of an episode waits for: watched, or given a deadline (when).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Hold {
     Watched,
@@ -378,6 +378,9 @@ fn session() -> Result<&'static SessionManager> {
             let mut pack = SettingsPack::new();
             pack.set_bool(settings::bools::ENABLE_DHT, true)?;
             pack.set_int(settings::ints::ACTIVE_DOWNLOADS, 5)?;
+            // a block (16 kB) not come from a peer in 20 s asked of another (libtorrent waits 60 s:
+            // a slow peer held a hole that long)
+            pack.set_int(settings::ints::REQUEST_TIMEOUT, 20)?;
             pack.set_bool(settings::bools::DONT_COUNT_SLOW_TORRENTS, true)?;
             // (what the router says of the port, the port listened on: in the log)
             pack.set_int(settings::ints::ALERT_MASK, (rlibtorrent::AlertCategory::ERROR | rlibtorrent::AlertCategory::PORT_MAPPING | rlibtorrent::AlertCategory::STATUS | rlibtorrent::AlertCategory::PEER | rlibtorrent::AlertCategory::STORAGE).bits() as i64)?;
@@ -1487,22 +1490,30 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
             // (pieces there now, or no longer waited for: back to as they were)
             stuck.retain(|p, (_, hold, _)| {
                 let keep = waiting.contains(p);
-                let _ = hold;
+                if !keep && *hold != Hold::Watched {
+                    let _ = handle.reset_piece_deadline(*p);
+                }
                 keep
             });
             for p in waiting {
                 let entry = stuck.entry(p).or_insert((Instant::now(), Hold::Watched, come));
                 let (since, hold, then) = *entry;
                 let held = since.elapsed();
-                // (only told: deadlines and the top level for it threw libtorrent off, seeds went;
-                // in order only over the current episode, its pieces come first by themselves)
+                // as players over libtorrent do (Stremio, Popcorn Time): a deadline for it, so asked
+                // of the fastest peers, and asked of others too when late (libtorrent's time-critical
+                // pieces; a deadline sets the top level itself); still not there 20 s on, asked anew,
+                // as peerflix drops a slow peer's request. Only for the piece held up: the first
+                // deadline cancels every request going (to give it way)
                 let next = match hold {
                     Hold::Watched if held >= Duration::from_secs(30) || come - then >= 100_000_000 => {
-                        crate::log(&format!("download: piece {p} held up ({} s, {} MB came past it)", held.as_secs(), (come - then) / 1_000_000));
+                        crate::log(&format!("download: piece {p} held up ({} s, {} MB came past it): a deadline", held.as_secs(), (come - then) / 1_000_000));
+                        let _ = handle.set_piece_deadline(p, 0, false);
                         Some(Hold::Told(Instant::now()))
                     }
-                    Hold::Told(at) if at.elapsed() >= Duration::from_secs(60) => {
-                        crate::log(&format!("download: piece {p} still held up ({} s)", held.as_secs()));
+                    Hold::Told(at) if at.elapsed() >= Duration::from_secs(20) => {
+                        crate::log(&format!("download: piece {p} still held up ({} s): asked anew", held.as_secs()));
+                        let _ = handle.reset_piece_deadline(p);
+                        let _ = handle.set_piece_deadline(p, 0, false);
                         Some(Hold::Told(Instant::now()))
                     }
                     _ => None,
