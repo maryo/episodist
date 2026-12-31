@@ -938,6 +938,9 @@ impl Picture {
     }
 }
 
+/// A WEB-DL's stream as sent in full, from this part of the ideal bit rate (5 Mb/s of 1080p's 9).
+const FULL_STREAM: f64 = 5.0 / 9.0;
+
 impl Candidate {
     /// Its picture's bit rate, as H.264 would need for the same (H.265 about 1.5 times fewer
     /// bits, 1.65 when 10-bit, AV1 about 1.8 times; XviD's 0.6 of them), Mb/s: its size an episode over the episode's length, less what
@@ -967,19 +970,19 @@ impl Candidate {
     }
 
     /// The bit rate (as H.264, Mb/s) at which its resolution looks as good as it gets: more
-    /// takes room and shows little (2.7 GB for 45 minutes of 1080p).
+    /// takes room and shows little (3 GB for 45 minutes of 1080p, a good BluRay encode's).
     pub fn ideal_mbps(&self) -> f64 {
         match self.info.quality {
             Some("2160p") => 25.0,
             Some("1440p") => 14.0,
             Some("720p") => 4.0,
             Some("576p") | Some("480p") => 2.0,
-            _ => 8.0,
+            _ => 9.0,
         }
     }
 
     /// Its picture's bit rate over the ideal one (None: its size not known). A WEB-DL, the
-    /// service's own stream, as sent in full (a 1080p one from 5 Mb/s, 0.625 of the ideal): at
+    /// service's own stream, as sent in full (a 1080p one from 5 Mb/s, 5/9 of the ideal): at
     /// least very good (0.7), as good as the service gives; better only by its own bit rate (a
     /// BluRay with more bits still beats it). A WEBRip, a stream encoded again: very good at most.
     pub fn picture_ratio(&self, runtime: Option<u32>) -> Option<f64> {
@@ -987,7 +990,7 @@ impl Candidate {
         Some(match self.info.source {
             // (encoded by its group, "x265": no stream as it came, judged by its bit rate; a
             // "WEB" one with the stream's own codec, "H264", is one)
-            Some("WEB-DL") | Some("WEB") if !self.info.encoded => r.max(0.7 * (r / 0.625).min(1.0)),
+            Some("WEB-DL") | Some("WEB") if !self.info.encoded => r.max(0.7 * (r / FULL_STREAM).min(1.0)),
             // (a stream encoded again: never better than what it was made of, very good at most)
             Some("WEBRip") => r.min(0.89),
             _ => r,
