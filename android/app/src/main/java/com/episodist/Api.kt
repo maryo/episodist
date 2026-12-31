@@ -280,6 +280,12 @@ object Api {
         return JSONObject(call(pc, "POST", "/api/download", body.toString(), readTimeout = 180_000)).optInt("episodes")
     }
 
+    /** An option chosen by hand: the PC asks who shares all its releases (told by the events). */
+    suspend fun picked(pc: Pc, id: Long, season: Int, o: Option) {
+        val body = JSONObject().put("id", id).put("season", season).put("group", o.group).put("quality", o.quality)
+        call(pc, "POST", "/api/picked", body.toString())
+    }
+
     /** The library's shows missing aired episodes; whether the PC is still looking. */
     suspend fun missing(pc: Pc, refresh: Boolean): Pair<Boolean, List<Missing>> {
         val o = JSONObject(call(pc, "GET", "/api/missing" + if (refresh) "?refresh=1" else ""))

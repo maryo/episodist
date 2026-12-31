@@ -264,26 +264,84 @@ fn answered(r: &Release) -> bool {
     !matches!(known(r), Some(Swarm::Asking) | Some(Swarm::Met { done: false, .. }) | None)
 }
 
-/// Asks who shares the options' releases (each option its releases in the episodes' order), in
-/// the background: of each only those whose source's number may not be believed (old, few); the
-/// options' first ones all at once (their trackers answer in seconds), then of those that can be
-/// had the rest, a few at once; one with none ends its option (it cannot be had whole: nothing
-/// more asked of it). Waits `wait` at most for most of them. `inside`: releases whose files are
-/// read too (a pack with fewer files than its episodes: which ones it holds), asked whatever
-/// their source says.
-pub fn ask_options(options: Vec<Vec<Release>>, inside: Vec<Release>, wait: Duration) {
+/// The releases of an option worth asking about (whose source's number may not be believed, or
+/// whose files are to be read), each once.
+fn to_ask(releases: Vec<Release>, inside: &[Release]) -> Vec<Release> {
+    let mut todo: Vec<Release> = Vec::new();
+    for r in releases {
+        let read = inside.iter().any(|x| key(x) == key(&r)) && holds(&r).is_none();
+        if r.protocol != "http" && (!believed(&r) || read) && !todo.iter().any(|x| key(x) == key(&r)) {
+            todo.push(r);
+        }
+    }
+    todo
+}
+
+/// Of an option's releases the one likeliest to have none: the fewest seeders its source says
+/// (none said: none), of those the oldest.
+fn weakest(todo: &[Release]) -> Option<Release> {
+    todo.iter().min_by(|a, b| a.seeders.unwrap_or(0).cmp(&b.seeders.unwrap_or(0)).then_with(|| a.publish_date.cmp(&b.publish_date))).cloned()
+}
+
+/// Asks who shares an option's releases (in the calling thread): the first, then, if it can be
+/// had, the rest a few at once, until one has none (it cannot be had whole).
+fn ask_option(todo: Vec<Release>, inside: &std::collections::HashSet<String>) {
     use std::sync::atomic::{AtomicBool, Ordering};
+    if todo.is_empty() {
+        return;
+    }
+    let dead = AtomicBool::new(false);
+    let ask = |r: &Release, dead: &AtomicBool| {
+        if claim(r) || inside.contains(&key(r)) && holds(r).is_none() && !reading(r) {
+            ask_one(r, inside.contains(&key(r)));
+        } else {
+            // (asked by another option or search now: its answer waited for)
+            let start = Instant::now();
+            while !answered(r) && start.elapsed() < SLOW + Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+        if known(r).and_then(|s| s.seeds()).is_some_and(|n| n <= 0) {
+            dead.store(true, Ordering::Relaxed);
+        }
+    };
+    ask(&todo[0], &dead);
+    if known(&todo[0]).and_then(|s| s.seeds()).is_some_and(|n| n > 0) {
+        let rest = Mutex::new(std::collections::VecDeque::from(todo[1..].to_vec()));
+        std::thread::scope(|scope| {
+            for _ in 0..PER_OPTION {
+                scope.spawn(|| {
+                    while !dead.load(Ordering::Relaxed) {
+                        let Some(r) = rest.lock().unwrap().pop_front() else { break };
+                        ask(&r, &dead);
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// Asks who shares the options' releases (each option its releases in the episodes' order), in
+/// the background: of each only those whose source's number may not be believed (old, few). The
+/// first option (the one chosen at first) whole: its weakest, then the rest a few at once until
+/// one has none; of the others only the weakest (the fewest seeders said, of those the oldest),
+/// so that few are asked: an option is asked whole when chosen (`ask_whole`). All options' first
+/// asks at once (their trackers answer in seconds). Waits `wait` at most for most of them.
+/// `inside`: releases whose files are read too (a pack with fewer files than its episodes: which
+/// ones it holds), asked whatever their source says.
+pub fn ask_options(options: Vec<Vec<Release>>, inside: Vec<Release>, wait: Duration) {
     let options: Vec<Vec<Release>> = options
         .into_iter()
-        .map(|releases| {
-            let mut todo: Vec<Release> = Vec::new();
-            for r in releases {
-                let read = inside.iter().any(|x| key(x) == key(&r)) && holds(&r).is_none();
-                if r.protocol != "http" && (!believed(&r) || read) && !todo.iter().any(|x| key(x) == key(&r)) {
-                    todo.push(r);
-                }
+        .enumerate()
+        .map(|(i, releases)| {
+            let todo = to_ask(releases, &inside);
+            let Some(w) = weakest(&todo) else { return todo };
+            // (the weakest first: a gate; the first option all of them after)
+            let mut out = vec![w.clone()];
+            if i == 0 {
+                out.extend(todo.into_iter().filter(|r| key(r) != key(&w)));
             }
-            todo
+            out
         })
         .collect();
     let firsts: Vec<Release> = options.iter().filter_map(|o| o.first().cloned()).collect();
@@ -291,45 +349,11 @@ pub fn ask_options(options: Vec<Vec<Release>>, inside: Vec<Release>, wait: Durat
     let inside: std::collections::HashSet<String> = inside.iter().map(key).collect();
     let inside = std::sync::Arc::new(inside);
     // every option side by side (its first alone: a dozen trackers asked at once, answering in
-    // seconds); the rest of those that can be had then
+    // seconds); the rest of the first option then
     std::thread::spawn(move || {
         for todo in options {
-            if todo.is_empty() {
-                continue;
-            }
             let inside = inside.clone();
-            std::thread::spawn(move || {
-                let dead = AtomicBool::new(false);
-                let ask = |r: &Release, dead: &AtomicBool| {
-                    if claim(r) || inside.contains(&key(r)) && holds(r).is_none() && !reading(r) {
-                        ask_one(r, inside.contains(&key(r)));
-                    } else {
-                        // (asked by another option or search now: its answer waited for)
-                        let start = Instant::now();
-                        while !answered(r) && start.elapsed() < SLOW + Duration::from_secs(5) {
-                            std::thread::sleep(Duration::from_millis(500));
-                        }
-                    }
-                    if known(r).and_then(|s| s.seeds()).is_some_and(|n| n <= 0) {
-                        dead.store(true, Ordering::Relaxed);
-                    }
-                };
-                ask(&todo[0], &dead);
-                if known(&todo[0]).and_then(|s| s.seeds()).is_some_and(|n| n > 0) {
-                    // the rest, a few at once, until one has none
-                    let rest = Mutex::new(std::collections::VecDeque::from(todo[1..].to_vec()));
-                    std::thread::scope(|scope| {
-                        for _ in 0..PER_OPTION {
-                            scope.spawn(|| {
-                                while !dead.load(Ordering::Relaxed) {
-                                    let Some(r) = rest.lock().unwrap().pop_front() else { break };
-                                    ask(&r, &dead);
-                                }
-                            });
-                        }
-                    });
-                }
-            });
+            std::thread::spawn(move || ask_option(todo, &inside));
         }
     });
     // most of them waited for (`wait` at most: the ones no tracker answers go on in the
@@ -347,6 +371,16 @@ pub fn ask_options(options: Vec<Vec<Release>>, inside: Vec<Release>, wait: Durat
         }
         std::thread::sleep(Duration::from_millis(250));
     }
+}
+
+/// Asks who shares all of a chosen option's releases, in the background (those asked already,
+/// or believed, not again): its weakest first, then the rest a few at once until one has none.
+pub fn ask_whole(releases: Vec<Release>) {
+    let todo = to_ask(releases, &[]);
+    let Some(w) = weakest(&todo) else { return };
+    let mut order = vec![w.clone()];
+    order.extend(todo.into_iter().filter(|r| key(r) != key(&w)));
+    std::thread::spawn(move || ask_option(order, &std::collections::HashSet::new()));
 }
 
 #[cfg(test)]

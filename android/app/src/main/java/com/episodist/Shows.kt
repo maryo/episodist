@@ -200,7 +200,7 @@ fun ShowScreen(pc: Pc, show: Show, checkedAtFirst: Set<Int>, snackbar: SnackbarH
                             colors = rowColors(),
                             modifier = Modifier.toggleable(on, enabled = enabled, role = Role.Checkbox) { toggle(s.number) },
                         )
-                        if (on) Release(show.id, s.number, options[s.number], picked[s.number], { picked[s.number] = it; byHand[s.number] = true }, { look(s.number) })
+                        if (on) Release(show.id, s.number, options[s.number], picked[s.number], { picked[s.number] = it; byHand[s.number] = true; scope.launch { runCatching { Api.picked(pc, show.id, s.number, it) } } }, { look(s.number) })
                     }
                 }
             }

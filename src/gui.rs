@@ -6927,6 +6927,24 @@ impl Component for RenameWindow {
                 if let Some(n) = &mut self.new_show {
                     n.pick.insert(season, (group, quality));
                 }
+                // (all its releases asked who shares them: in the list only its weakest was)
+                if let Some(n) = &self.new_show
+                    && let Some(hunt) = n.hunts.get(&season)
+                {
+                    let (options, ranked) = season_options(hunt, season, &self.config.torrents.prefs);
+                    if let Some(option) = season_option(hunt, &options, n.pick.get(&season)) {
+                        let releases: Vec<episodist::prowlarr::Release> = option_releases(hunt, &ranked, &option).into_iter().map(|(_, c)| c.release).collect();
+                        episodist::swarm::ask_whole(releases.clone());
+                        let report = context.completion();
+                        std::thread::spawn(move || {
+                            // (begun in the background: a moment for it to be marked asked)
+                            std::thread::sleep(Duration::from_millis(200));
+                            redraw_while_asked(&releases, &|| {
+                                let _ = report.clone().complete(Msg::Nothing);
+                            });
+                        });
+                    }
+                }
                 self.look_brought(context);
             }
             Msg::NewShowHunted(id, slot) => {

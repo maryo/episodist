@@ -177,6 +177,24 @@ pub fn answer(method: &str, path: &str, body: &[u8], queued: &[(u64, u32, u32)])
         })(),
         // the chosen seasons' episodes downloaded (each its option: group and quality)
         ("POST", "/api/download") => return Some(download(&c, body)),
+        // an option chosen by hand: all its releases asked who shares them (in the list only
+        // its weakest was); what is learned told as the season's options anew
+        ("POST", "/api/picked") => (|| {
+            #[derive(serde::Deserialize)]
+            struct Picked {
+                id: u64,
+                season: u32,
+                group: String,
+                quality: String,
+            }
+            let p: Picked = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+            let searches = SEARCHES.lock().unwrap().clone().unwrap_or_default();
+            let search = searches.get(&(p.id, p.season)).ok_or("not searched")?;
+            let (options, ranked) = season_options(search, p.season, &c.torrents.prefs);
+            let option = season_option(search, &options, Some(&(p.group, p.quality))).ok_or("no such option")?;
+            episodist::swarm::ask_whole(option_releases(search, &ranked, &option).into_iter().map(|(_, c)| c.release).collect());
+            Ok(serde_json::json!({}))
+        })(),
         // the library's shows missing aired episodes (looked at in the background; `refresh`
         // looks again)
         ("GET", "/api/missing") => {
