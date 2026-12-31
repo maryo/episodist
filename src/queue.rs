@@ -98,6 +98,17 @@ pub fn save(jobs: &[Job]) {
     let _ = std::fs::write(f, serde_json::to_string(jobs).unwrap_or_default());
 }
 
+/// The seasons' order dragged in a list: (show's id, season), first goes first.
+pub fn load_order() -> Vec<(u64, u32)> {
+    dir().map(|d| d.join("order.json")).and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+pub fn save_order(order: &[(u64, u32)]) {
+    let Some(d) = dir() else { return };
+    let _ = std::fs::create_dir_all(&d);
+    let _ = std::fs::write(d.join("order.json"), serde_json::to_string(order).unwrap_or_default());
+}
+
 fn port_file() -> Option<PathBuf> {
     dir().map(|d| d.join("agent.port"))
 }
@@ -180,6 +191,11 @@ pub fn add(jobs: &[Job]) -> Result<()> {
 /// Pauses (true) or goes on with the jobs of these episodes.
 pub fn pause(keys: &[Key], on: bool) -> Result<()> {
     post("/pause", serde_json::json!({ "keys": keys, "on": on }))
+}
+
+/// The seasons' order dragged in a list (show's id, season), first goes first.
+pub fn order(order: &[(u64, u32)]) -> Result<()> {
+    post("/order", serde_json::json!(order))
 }
 
 /// Tries the failed jobs of these episodes again.

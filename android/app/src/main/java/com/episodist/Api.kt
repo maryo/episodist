@@ -214,6 +214,11 @@ object Api {
         call(pc, "POST", "/cancel", JSONObject().put("keys", JSONArray(keys.map { it.json() })).toString())
     }
 
+    /** The seasons' order (show's id, season), dragged: first goes first. */
+    suspend fun order(pc: Pc, order: List<Pair<Long, Int>>) {
+        call(pc, "POST", "/order", JSONArray(order.map { JSONArray().put(it.first).put(it.second) }).toString())
+    }
+
     suspend fun retry(pc: Pc, keys: List<Key>) {
         call(pc, "POST", "/retry", JSONObject().put("keys", JSONArray(keys.map { it.json() })).toString())
     }

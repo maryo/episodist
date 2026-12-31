@@ -32,6 +32,9 @@ pub(crate) struct Shared {
     /// Downloads asked for whose torrents are still read (their files to plan): shown at once,
     /// as their torrent's content being found out, till they are queued
     preparing: Vec<JobState>,
+    /// The order of the seasons (show's id, season) as dragged in a list (the window's, a
+    /// phone's): who goes first; empty: the show first queued, its lowest season first
+    order: Vec<(u64, u32)>,
 }
 
 impl Shared {
@@ -46,7 +49,22 @@ impl Shared {
             v
         });
         all.sort_by_key(|j| (shows.iter().position(|s| *s == j.show), j.keys.iter().map(|k| (k.1, k.2)).min()));
+        // (then as dragged: stable, so the rest keeps that order)
+        all.sort_by_key(|j| self.dragged(&j.keys));
         all
+    }
+
+    /// Where a job's season stands in the order dragged: its place; not in it, right after the
+    /// last of its show's seasons there (a season added later), else after them all.
+    fn dragged(&self, keys: &[Key]) -> (usize, u8) {
+        let Some(k) = keys.iter().min_by_key(|k| (k.1, k.2)) else { return (usize::MAX, 0) };
+        if let Some(i) = self.order.iter().position(|g| *g == (k.0, k.1)) {
+            return (i, 0);
+        }
+        match self.order.iter().rposition(|g| g.0 == k.0) {
+            Some(i) => (i, 1),
+            None => (usize::MAX, 0),
+        }
     }
 
     fn add(&mut self, job: Job) {
@@ -229,6 +247,7 @@ pub(crate) fn run() -> anyhow::Result<()> {
     let shared = Arc::new(Mutex::new(Shared::default()));
     {
         let mut s = shared.lock().unwrap();
+        s.order = queue::load_order();
         for job in queue::load() {
             let done = job.done;
             s.add(job);
@@ -483,7 +502,7 @@ fn work(shared: &Arc<Mutex<Shared>>) {
         // the running ones in the episodes' order, with their speeds
         let ordered: Vec<(usize, f64)> = {
             let s = shared.lock().unwrap();
-            let mut v: Vec<(usize, (usize, u32, u32), f64)> = running
+            let mut v: Vec<(usize, Order, f64)> = running
                 .iter()
                 .enumerate()
                 .map(|(i, r)| {
@@ -492,7 +511,7 @@ fn work(shared: &Arc<Mutex<Shared>>) {
                         Some(Status::Going(g)) => g.rate.max(0) as f64,
                         _ => 0.0,
                     };
-                    (i, e.map_or((usize::MAX, u32::MAX, u32::MAX), |e| order_of(&s, &e.job)), rate)
+                    (i, e.map_or(((usize::MAX, 0), usize::MAX, u32::MAX, u32::MAX), |e| order_of(&s, &e.job)), rate)
                 })
                 .collect();
             v.sort_by_key(|x| x.1);
@@ -535,10 +554,13 @@ fn work(shared: &Arc<Mutex<Shared>>) {
 
 /// Where a job goes in the episodes' order: its show's place (the first queued first), then its
 /// lowest season and episode.
-fn order_of(s: &Shared, job: &Job) -> (usize, u32, u32) {
+/// A job's place in the downloads' order: as dragged, then its show's (first queued), season, episode.
+type Order = ((usize, u8), usize, u32, u32);
+
+fn order_of(s: &Shared, job: &Job) -> Order {
     let show = s.entries.iter().position(|e| e.job.show == job.show).unwrap_or(usize::MAX);
     let (season, episode) = job.keys.iter().map(|k| (k.1, k.2)).min().unwrap_or((u32::MAX, u32::MAX));
-    (show, season, episode)
+    (s.dragged(&job.keys), show, season, episode)
 }
 
 /// The next job to start: of the ready ones, the show first queued, and of its jobs the
@@ -575,15 +597,8 @@ fn next_ready(shared: &Arc<Mutex<Shared>>) -> Option<(Job, Arc<Control>)> {
         // of the ready ones: the show first queued, and of its jobs the lowest season and
         // episode (an episode further on waits for those before it, whenever it was sent)
         let ready = |e: &Entry| matches!(e.state.status, Status::Waiting) || matches!(e.state.status, Status::Retrying { .. }) && e.retry_at.is_none_or(|t| t <= now);
-        let first = s.entries.iter().find(|e| ready(e)).map(|e| e.job.show.clone());
-        first
-            .and_then(|show| {
-                s.entries
-                    .iter()
-                    .filter(|e| ready(e) && e.job.show == show)
-                    .min_by_key(|e| e.job.keys.iter().map(|k| (k.1, k.2)).min().unwrap_or((u32::MAX, u32::MAX)))
-            })
-            .map(|e| (e.job.clone(), e.control.clone()))
+        // (as dragged, when it was)
+        s.entries.iter().filter(|e| ready(e)).min_by_key(|e| order_of(&s, &e.job)).map(|e| (e.job.clone(), e.control.clone()))
     }
 }
 
@@ -999,6 +1014,15 @@ fn serve_request(stream: std::net::TcpStream, shared: &Arc<Mutex<Shared>>, metho
         let mut s = shared.lock().unwrap();
         match (method.as_str(), path.as_str()) {
             ("GET", "/state") => Ok(serde_json::to_string(&s.states()).unwrap_or_default()),
+            // the seasons' order, dragged in a list: [[show's id, season], …], first goes first
+            ("POST", "/order") => {
+                let order: Vec<(u64, u32)> = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+                s.order = order;
+                queue::save_order(&s.order);
+                drop(s);
+                changed();
+                Ok("{}".into())
+            }
             ("POST", "/add") => {
                 let jobs: Vec<Job> = serde_json::from_slice(body).map_err(|e| e.to_string())?;
                 for j in jobs {

@@ -1905,6 +1905,8 @@ enum Msg {
     Download,
     /// Pause (true) or go on with these episodes' downloads
     DownloadPause(Vec<(u64, u32, u32)>, bool),
+    /// The seasons' bars dragged: their new order (show's id, season)
+    DownloadOrder(Vec<(u64, u32)>),
     /// Cancel these episodes' downloads (what came of them goes)
     DownloadCancel(Vec<(u64, u32, u32)>),
     /// Failed downloads of these episodes tried again
@@ -2105,6 +2107,8 @@ struct RenameWindow {
     job_shows: HashMap<u64, String>,
     /// Episodes whose downloads are paused
     download_paused: HashSet<(u64, u32, u32)>,
+    /// The seasons downloading (show's id, season) in the agent's order: who goes first
+    download_order: Vec<(u64, u32)>,
     /// Season folders opened from a downloads' bar, and their show (their section is there
     /// before any episode is)
     download_dirs: HashMap<PathBuf, episodist::tvmaze::Show>,
@@ -5707,6 +5711,7 @@ impl Component for RenameWindow {
             agent_watch: None,
             job_shows: HashMap::new(),
             download_paused: HashSet::new(),
+            download_order: Vec::new(),
             download_info: HashMap::new(),
             download_names: HashMap::new(),
             download_dirs: HashMap::new(),
@@ -6473,6 +6478,13 @@ impl Component for RenameWindow {
                 self.start_downloads(context);
                 self.start_torrent_downloads(None, context);
             }
+            Msg::DownloadOrder(order) => {
+                // (shown so at once; the agent tells it back)
+                self.download_order = order.clone();
+                std::thread::spawn(move || {
+                    let _ = episodist::queue::order(&order);
+                });
+            }
             Msg::DownloadPause(keys, on) => {
                 // shown at once (the process's next answer says it too)
                 for k in &keys {
@@ -6634,6 +6646,14 @@ impl Component for RenameWindow {
                 // the episodes' downloads as the process tells them (the latest job of each)
                 let before = std::mem::take(&mut self.downloads);
                 self.download_paused.clear();
+                self.download_order.clear();
+                for j in &jobs {
+                    if let Some(k) = j.keys.iter().min_by_key(|k| (k.1, k.2))
+                        && !self.download_order.contains(&(k.0, k.1))
+                    {
+                        self.download_order.push((k.0, k.1));
+                    }
+                }
                 self.download_info.clear();
                 for j in &jobs {
                     self.job_shows.insert(j.keys[0].0, j.show.clone());
@@ -8757,12 +8777,17 @@ impl Component for RenameWindow {
             // how the downloads go: a bar a show (rows of seasons open here show them too, as
             // with subtitles)
             let hidden: Vec<((u64, u32, u32), &Downloading)> = self.downloads.iter().filter(|(_, d)| d.is_running()).map(|(k, d)| (*k, d)).collect();
-            // one bar a show (its seasons together)
-            let mut shows: Vec<u64> = hidden.iter().map(|(k, _)| k.0).collect();
-            shows.sort_unstable();
-            shows.dedup();
-            for show in shows {
-                let mine: Vec<&((u64, u32, u32), &Downloading)> = hidden.iter().filter(|(k, _)| k.0 == show).collect();
+            // one bar a season, in the downloads' order (the agent's): dragged, the order changes
+            // (who goes first gets the line first)
+            let mut groups: Vec<(u64, u32)> = self.download_order.iter().copied().filter(|g| hidden.iter().any(|(k, _)| (k.0, k.1) == *g)).collect();
+            for (k, _) in &hidden {
+                if !groups.contains(&(k.0, k.1)) {
+                    groups.push((k.0, k.1));
+                }
+            }
+            let mut rows: Vec<DataItem> = Vec::new();
+            for (show, season) in groups {
+                let mine: Vec<&((u64, u32, u32), &Downloading)> = hidden.iter().filter(|(k, _)| k.0 == show && k.1 == season).collect();
                 let (done, total) = mine.iter().fold((0i64, 0i64), |(a, b), (_, d)| match d {
                     Downloading::Going(g) => (a + g.done, b + g.total),
                     _ => (a, b),
@@ -8794,6 +8819,7 @@ impl Component for RenameWindow {
                 // the show (bold) and its seasons on the left; how many and how far on the right,
                 // over the bar's end
                 let seasons_text = seasons_label(&seasons, false, self.season_folders());
+                let item_text = format!("{name} {seasons_text}");
                 let offline = mine.iter().all(|(_, d)| matches!(d, Downloading::Retrying { .. }));
                 let far = match (paused, total > 0) {
                     _ if offline => tr("čeká na spojení", "waiting for a connection").to_string(),
@@ -8851,7 +8877,7 @@ impl Component for RenameWindow {
                 } else {
                     (ThemeBrush::CardBackground.into(), ThemeBrush::PrimaryText.into())
                 };
-                bars.push(
+                rows.push(DataItem::new(format!("{show}:{season}"), item_text).content(
                     Border::new()
                         .background(background)
                         .border_brush(ThemeBrush::CardStroke)
@@ -8863,7 +8889,16 @@ impl Component for RenameWindow {
                                 .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto, GridLength::Auto])
                                 .column_spacing(10.0)
                                 .children((
-                                    glyph_text("\u{E896}", 16.0, icon).opacity(if paused || coming { 1.0 } else { 0.6 }).vertical_alignment(VerticalAlignment::Center),
+                                    // (a grip: the bar can be dragged up or down)
+                                    StackPanel::new()
+                                        .orientation(Orientation::Horizontal)
+                                        .spacing(6.0)
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .children(vec![
+                                            FontIcon::new().glyph("\u{E76F}").font_size(12.0).opacity(0.5).vertical_alignment(VerticalAlignment::Center).into(),
+                                            glyph_text("\u{E896}", 16.0, icon).opacity(if paused || coming { 1.0 } else { 0.6 }).vertical_alignment(VerticalAlignment::Center).into(),
+                                        ] as Vec<View>)
+                                        .tip(tr("Přetažením změníte pořadí stahování (co je výš, stahuje se přednostně)", "Drag to change the downloads' order (the higher, the sooner)")),
                                     StackPanel::new()
                                         .grid_column(1)
                                         .spacing(4.0)
@@ -8891,7 +8926,24 @@ impl Component for RenameWindow {
                                         .on_click(context.callback(move |()| Msg::DownloadCancel(cancel_keys.clone())))
                                         .tip(tr("Zrušit stahování (co se stáhlo, se smaže)", "Cancel the downloads (what came is removed)")),
                                 )),
-                        )
+                        ),
+                ));
+            }
+            if !rows.is_empty() {
+                bars.push(
+                    ListView::new()
+                        .selection_mode(ListViewSelectionMode::None)
+                        .can_drag_items(true)
+                        .allow_drop(true)
+                        .can_reorder_items(true)
+                        .items(rows)
+                        .on_reordered(context.callback(|keys: Vec<Key>| {
+                            Msg::DownloadOrder(
+                                keys.iter()
+                                    .filter_map(|k| k.as_str()?.split_once(':').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))))
+                                    .collect(),
+                            )
+                        }))
                         .into(),
                 );
             }
