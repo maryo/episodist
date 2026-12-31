@@ -343,12 +343,16 @@ private fun OptionLines(o: Option, of: Int) {
     Column {
         // (the stars at the right of the first line, a column of them down the list; the lines
         // under it the whole width. A long name without a group: two lines, the rest on its page)
-        Row(verticalAlignment = Alignment.Top) {
-            if (noGroup) Text(what, Modifier.weight(1f), style = small, color = grey, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            else Text(o.group, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
+        // (without a group, the name's first line beside the stars, the rest under them the whole
+        // width: where the first line ends known once it is laid out)
+        var cut by remember(what) { mutableStateOf<Int?>(null) }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (noGroup) Text(what, Modifier.weight(1f), style = small, color = grey, maxLines = 1, onTextLayout = { cut = it.getLineEnd(0, visibleEnd = true) })
+            else Text(o.group, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
             PictureStars(o.picture)
         }
-        if (!noGroup && what.isNotEmpty()) Text(what, style = small, color = grey, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        val rest = if (noGroup) cut?.let { what.substring(it.coerceAtMost(what.length)).trimStart() } ?: "" else what
+        if (rest.isNotEmpty()) Text(rest, style = small, color = grey, maxLines = 2, overflow = TextOverflow.Ellipsis)
         Text(optionFacts(o, of), style = small, color = grey)
     }
 }
@@ -405,7 +409,7 @@ private fun PictureStars(picture: String?) {
     }
     val description = stringResource(said)
     Row(
-        Modifier.padding(start = 8.dp, top = 4.dp).semantics(mergeDescendants = true) { contentDescription = description },
+        Modifier.padding(start = 8.dp).semantics(mergeDescendants = true) { contentDescription = description },
         verticalAlignment = Alignment.CenterVertically,
     ) {
         repeat(5) { i ->
