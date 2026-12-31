@@ -341,15 +341,14 @@ private fun OptionLines(o: Option, of: Int) {
     val what = listOfNotNull(o.desc.ifEmpty { null }, if (noGroup) o.rest else null).joinToString(" – ")
         .ifEmpty { if (noGroup) o.group.removePrefix("=") else "" }
     Column {
-        // (the stars at the right of the first line, a column of them down the list)
+        // (the stars at the right of the first line, a column of them down the list; the lines
+        // under it the whole width. A long name without a group: two lines, the rest on its page)
         Row(verticalAlignment = Alignment.Top) {
-            Column(Modifier.weight(1f)) {
-                if (!noGroup) Text(o.group, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
-                // (a long name without a group: two lines, the rest on its page)
-                if (what.isNotEmpty()) Text(what, style = small, color = grey, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            }
+            if (noGroup) Text(what, Modifier.weight(1f), style = small, color = grey, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            else Text(o.group, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
             PictureStars(o.picture)
         }
+        if (!noGroup && what.isNotEmpty()) Text(what, style = small, color = grey, maxLines = 2, overflow = TextOverflow.Ellipsis)
         Text(optionFacts(o, of), style = small, color = grey)
     }
 }
