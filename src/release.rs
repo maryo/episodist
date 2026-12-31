@@ -32,8 +32,6 @@ pub struct Info {
     pub seasons: Option<(u32, u32)>,
     /// Its episodes (empty: a whole season)
     pub episodes: Vec<u32>,
-    /// Recorded in a cinema (CAM, TS…): never taken
-    pub cam: bool,
     /// Dubbed (an original sound track is preferred)
     pub dubbed: bool,
     /// The languages its name says its sound is in ("german", "czech"; none said: none)
@@ -342,7 +340,6 @@ pub fn read_for(name: &str, show: Option<&str>, titles: &[String]) -> Info {
         .filter(|g| !g.chars().all(|c| c.is_ascii_digit()))
         // written as the group writes itself, when known ("ntb", "NTB": "NTb")
         .map(|g| KNOWN_GROUPS.iter().find(|k| k.eq_ignore_ascii_case(&g)).map_or(g, |k| k.to_string()));
-    let cam = ["cam", "camrip", "hdcam", "ts", "hdts", "telesync", "tc", "telecine"].iter().any(|x| has(x));
     let dubbed = has("dub") || has("dubbed") || has("dabing") || has("czdub") || has("dublado") || has("pldub");
     let mut languages: Vec<&'static str> = Vec::new();
     for (word, lang) in LANGUAGE_WORDS {
@@ -363,7 +360,7 @@ pub fn read_for(name: &str, show: Option<&str>, titles: &[String]) -> Info {
         let dolby_vision = has("dv") || has("dovi") || has("dolbyvision") || pair("dolby", "vision");
         let hdr10 = has("hdr") || w.iter().any(|y| y.starts_with("hdr10"));
         let show = show.map(str::to_string);
-        return Info { quality, source, codec, group, show, season, seasons, episodes, cam, dubbed, languages, multi, ten_bit, dolby_vision, hdr10, encoded };
+        return Info { quality, source, codec, group, show, season, seasons, episodes, dubbed, languages, multi, ten_bit, dolby_vision, hdr10, encoded };
     }
     // (an episode without a season read in a season's name is a number of the show's name:
     // "12.12.12.S01.1080p" is the season, not episode 12)
@@ -387,7 +384,7 @@ pub fn read_for(name: &str, show: Option<&str>, titles: &[String]) -> Info {
     let dolby_vision = has("dv") || has("dovi") || has("dolbyvision") || pair("dolby", "vision");
     let hdr10 = has("hdr") || w.iter().any(|y| y.starts_with("hdr10"));
     let seasons = None;
-    Info { quality, source, codec, group, show, season, seasons, episodes, cam, dubbed, languages, multi, ten_bit, dolby_vision, hdr10, encoded }
+    Info { quality, source, codec, group, show, season, seasons, episodes, dubbed, languages, multi, ten_bit, dolby_vision, hdr10, encoded }
 }
 
 /// What follows the show's name at a name's start (a site's or group's tag before it left out:
@@ -966,8 +963,7 @@ fn year_in(name: &str) -> Option<i32> {
 }
 
 /// The releases that are this show's season (one of `wanted`, or the whole season), in an
-/// allowed quality, not avoided: the rest left out (another show, another season, a cinema
-/// recording, no seeders, too small to be real).
+/// allowed quality, not avoided: the rest left out (another show, another season, no seeders, too small to be real).
 /// `original`: the show's original language (TVmaze's, "English"): a release without it is
 /// never taken (more than its quality).
 pub fn candidates(found: &[Release], show: &str, original: Option<&str>, season: u32, wanted: &[u32], prefs: &Prefs) -> Vec<Candidate> {
@@ -995,7 +991,6 @@ pub fn candidates(found: &[Release], show: &str, original: Option<&str>, season:
                 && info.sound_rank(&prefs.sounds, original).is_some()
                 && info.has_season(season)
                 && episodes_ok
-                && !info.cam
                 // (none known by asking its torrent: kept, its option told dead, ranked last; a
                 // source's none: left out)
                 && (r.seeders.is_none_or(|s| s > 0) || r.checked.is_some_and(|s| s.seeds().is_some()))
@@ -1033,9 +1028,6 @@ pub fn why_not(r: &Release, show: &str, original: Option<&str>, season: u32, wan
     }
     if info.sound_rank(&prefs.sounds, original).is_none() {
         return Some("sound not allowed".into());
-    }
-    if info.cam {
-        return Some("cam".into());
     }
     if r.seeders.is_some_and(|s| s <= 0) {
         return Some("no seeders".into());
@@ -1328,7 +1320,6 @@ mod tests {
         assert_eq!((p.quality, p.source, p.codec), (Some("2160p"), Some("WEB"), Some("H.265")));
         let s = read("The Beverly Hillbillies - Season 1 (Complete)");
         assert_eq!((s.season, s.is_season_pack()), (Some(1), true));
-        assert!(read("Movie 2026 HDCAM x264").cam);
     }
 
     #[test]
@@ -1737,6 +1728,14 @@ mod cut_names {
         // S01-S03: 24 episodes
         let r = rel("Show.S01-S03.1080p.WEB.H264-NTb", 30, None);
         assert_eq!(episode_count(&r, &read_release(&r, "Show", 1, &prefs), &[1], &prefs), 24);
+    }
+
+    #[test]
+    fn a_title_like_a_cinema_recording_taken() {
+        // ".tc" of the episode's title, not a telecine
+        let prefs = Prefs { qualities: vec!["1080p".into()], ..Prefs::default() };
+        let r = Release { title: "Mr.Robot.S02E02.eps2.0.unm4sk-pt2.tc.1080p.HEVC.x265-MeGusta".into(), size: 1_000_000_000, seeders: Some(50), ..Default::default() };
+        assert_eq!(candidates(&[r], "Mr Robot", None, 2, &[2], &prefs).len(), 1);
     }
 
     #[test]
