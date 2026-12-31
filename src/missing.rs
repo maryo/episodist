@@ -183,7 +183,9 @@ pub fn name_rest(name: &str) -> String {
     use std::sync::LazyLock;
     static EPISODE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bS\d{1,2}(?:[ ._-]?E\d{1,3}(?:[ ._-]*E?\d{1,3})*)?\b").unwrap());
     static KNOWN: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?i)\b(?:2160p|1440p|1080p|720p|576p|480p|4k|uhd|web[ ._-]?dl|webrip|web|bluray|blu[ ._-]?ray|bdrip|hdtv|dvdrip|[hx][ ._]?26[45]|hevc|avc|av1|xvid|10[ ._-]?bit|mkv|mp4|avi|eztvx?|ettv|rartv|tgx)\b").unwrap()
+        // (what a release is, its sound and picture and the service it came from: known otherwise;
+        // its languages, subtitles and a repack kept, they tell releases apart)
+        regex::Regex::new(r"(?i)\b(?:2160p|1440p|1080p|720p|576p|480p|4k|uhd|web[ ._-]?dl|webrip|web|bluray|blu[ ._-]?ray|bdrip|hdtv|dvdrip|[hx][ ._]?26[45]|hevc|avc|av1|xvid|10[ ._-]?bit|mkv|mp4|avi|eztvx?|ettv|rartv|tgx|e?ac3|aac(?:\d(?:\.\d)?)?|ddp?\+?(?:\d(?:\.\d)?)?|dts(?:-hd)?|truehd|atmos|opus|flac|\d\.\d|hdr(?:10(?:\+|plus)?)?|dv|dovi|sdr|hmax|max|amzn|nf|dsnp|atvp|hulu|pcok|pmtp|skyst|skysho)\b").unwrap()
     });
     static SPACES: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"[ _]+").unwrap());
     // (what stands for no group at its end left out: "-Anonymous", "-NoTag")
@@ -583,9 +585,10 @@ mod name_rest_tests {
     fn what_is_left() {
         assert_eq!(name_rest("Tulsa King S04E10 1080p CHS&ENG"), "CHS&ENG");
         assert_eq!(name_rest("Tulsa King S04e10 Final Vostfr Web H264"), "Final Vostfr");
-        assert_eq!(name_rest("Tulsa King S04E10 WEB-DL 1080p x264 DUAL 5.1"), "DUAL 5.1");
+        assert_eq!(name_rest("Tulsa King S04E10 WEB-DL 1080p x264 DUAL 5.1"), "DUAL");
         assert_eq!(name_rest("Tulsa King S04E01 - E10"), "");
-        assert_eq!(name_rest("Gomorrah.S05E03.SUBFRENCH.1080p.WEB.DD5.1.H.264-Anonymous"), "SUBFRENCH DD5.1");
+        assert_eq!(name_rest("Gomorrah.S05E03.SUBFRENCH.1080p.WEB.DD5.1.H.264-Anonymous"), "SUBFRENCH");
+        assert_eq!(name_rest("Gomorrah.S05E03.REPACK.SUBFRENCH.1080p.HMAX.WEB-DL.DD5.1.H.264-Anonymous"), "REPACK SUBFRENCH");
         assert_eq!(name_rest("Gomorra S05e03-04 [720p Ita 5 1 Sub Eng Spa][MirCrewRelease] byMe7alh"), "[Ita 5 1 Sub Eng Spa][MirCrewRelease] byMe7alh");
         assert_eq!(name_rest("Show S01 (1080p WEB-DL) [ x265 ]"), "");
         // (a space on both sides of the word: one of them kept)
