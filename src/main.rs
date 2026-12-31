@@ -55,7 +55,7 @@ enum TorrentsAction {
         #[arg(short, long)]
         season: u32,
     },
-    /// Who shares a torrent now (its trackers asked, else the peers DHT finds)
+    /// Who shares a torrent now (its trackers asked, else the peers DHT finds), and its files
     Swarm {
         /// A magnet link, or a link to its .torrent
         link: String,
@@ -477,7 +477,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     let print = |v: &serde_json::Value| {
                         for o in v["options"].as_array().into_iter().flatten() {
                             println!(
-                                "  {} {:<12} {:<26} {:>2} eps  seeders {:>4} {:<8} said {:>4}  {:>6} MB/ep  {}{}",
+                                "  {} {:<12} {:<26} {:>2} eps  seeders {:>4} {:<8} said {:>4}  {:>6} MB/ep  {}{}{}",
                                 if o["chosen"].as_bool() == Some(true) { "*" } else { " " },
                                 o["group"].as_str().unwrap_or("").chars().take(12).collect::<String>(),
                                 o["desc"].as_str().unwrap_or(""),
@@ -488,6 +488,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                                 o["per_episode"].as_i64().map_or(0, |b| b / 1_000_000),
                                 o["picture"].as_str().unwrap_or("-"),
                                 if o["same"].as_bool() == Some(true) { "  (library's)" } else { "" },
+                                o["short"].as_array().map_or(String::new(), |f| format!("  (only {} files for {} episodes)", f[0], f[1])),
                             );
                         }
                     };
@@ -507,7 +508,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     let start = std::time::Instant::now();
                     episodist::download::swarm_now(&source, std::time::Duration::from_secs(30), &|seeds, peers, tracker, done| {
                         println!("{:5.1} s: {seeds} seeds, {peers} peers{}{}", start.elapsed().as_secs_f64(), if tracker { " (tracker)" } else { " (met)" }, if done { ", done" } else { "" });
-                    })?;
+                    }, Some(&|files| {
+                        println!("{:5.1} s: {} files", start.elapsed().as_secs_f64(), files.len());
+                        for (path, size) in files {
+                            println!("        {path} ({} MB)", size / 1_000_000);
+                        }
+                    }))?;
                 }
                 TorrentsAction::Prowlarr => {
                     println!("libtorrent {}", rlibtorrent::libtorrent_version());

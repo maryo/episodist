@@ -352,8 +352,9 @@ private fun optionFacts(o: Option, of: Int): String {
     val parts = mutableListOf<String>()
     // (the group the season's episodes came from)
     if (o.same) parts += stringResource(R.string.same_as_yours)
-    // (what it has said only when it lacks some)
-    if (o.count < of) parts += stringResource(R.string.has_missing_of, o.count, of)
+    // (a pack that may hold only some: as many files as said; else what it has, when it lacks some)
+    if (o.short != null) parts += pluralStringResource(R.plurals.only_files_n, o.short.first, o.short.first) + " " + pluralStringResource(R.plurals.for_episodes_n, o.short.second, o.short.second)
+    else if (o.count < of) parts += stringResource(R.string.has_missing_of, o.count, of)
     // seeders as learned now; the source's only when it may be believed (young, or many)
     when {
         o.seeders != null -> {

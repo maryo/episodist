@@ -5287,8 +5287,17 @@ impl RenameWindow {
                                 if n.groups.get(&season).is_some_and(|g| episodist::missing::same_as_library(o, g)) {
                                     parts.push(tr("stejné jako vaše díly", "same as your episodes").to_string());
                                 }
+                                // (a pack that may hold only some: as many files as said)
+                                if let Some((files, episodes)) = o.short {
+                                    let few = |n: i64, two: &str, five: &str| if (2..=4).contains(&n) { two.to_string() } else { five.to_string() };
+                                    parts.push(if czech() {
+                                        format!("jen {files} {} na {episodes} {} – možná neúplné", few(files, "soubory", "souborů"), few(episodes, "díly", "dílů"))
+                                    } else {
+                                        format!("only {files} files for {episodes} episodes – may be incomplete")
+                                    });
+                                }
                                 // (what it has said only when it lacks some)
-                                if o.count < missing.len() {
+                                else if o.count < missing.len() {
                                     parts.push(if czech() { format!("obsahuje {} z {} chybějících", o.count, missing.len()) } else { format!("has {} of the {} missing", o.count, missing.len()) });
                                 }
                                 // seeders as learned now; the source's only when it may be believed

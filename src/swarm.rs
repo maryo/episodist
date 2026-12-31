@@ -51,6 +51,11 @@ const SLOW: Duration = Duration::from_secs(30);
 const PER_OPTION: usize = 4;
 
 static KNOWN: LazyLock<Mutex<HashMap<String, (Instant, Swarm)>>> = LazyLock::new(Default::default);
+/// The episodes a release's torrent holds, its files' names read (season, episode); being read
+/// (None), or read.
+static INSIDE: LazyLock<Mutex<HashMap<String, (Instant, Held)>>> = LazyLock::new(Default::default);
+/// The episodes a torrent holds (season, episode); None: being read.
+type Held = Option<Vec<(u32, u32)>>;
 /// Each time something is learned (counted), and a wake-up for those waiting for it.
 static LEARNED: Mutex<u64> = Mutex::new(0);
 static LEARNT: std::sync::Condvar = std::sync::Condvar::new();
@@ -95,6 +100,40 @@ fn key(r: &Release) -> String {
 /// What is known of a release now (None: not asked, or long ago).
 pub fn known(r: &Release) -> Option<Swarm> {
     KNOWN.lock().unwrap().get(&key(r)).filter(|(t, _)| t.elapsed() < KEPT).map(|(_, s)| *s)
+}
+
+/// The episodes a release's torrent holds (season, episode), its files' names read (None: not
+/// read, or not yet; empty: its files' names say none).
+pub fn holds(r: &Release) -> Option<Vec<(u32, u32)>> {
+    INSIDE.lock().unwrap().get(&key(r)).filter(|(t, _)| t.elapsed() < KEPT).and_then(|(_, h)| h.clone())
+}
+
+/// Whether a release's files are being read now.
+fn reading(r: &Release) -> bool {
+    INSIDE.lock().unwrap().get(&key(r)).is_some_and(|(_, h)| h.is_none())
+}
+
+/// The episodes files' names say (season, episode): videos only, a file's name read, else its
+/// folders' too ("Season 3/E01.mkv").
+pub fn episodes_in(files: &[(String, i64)]) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for (path, _) in files {
+        let lower = path.to_lowercase();
+        if !crate::download::VIDEO.iter().any(|v| lower.ends_with(&format!(".{v}"))) || lower.contains("sample") {
+            continue;
+        }
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        let mut info = crate::release::read(name);
+        if info.season.is_none() || info.episodes.is_empty() {
+            info = crate::release::read(&path.replace(['/', '\\'], " "));
+        }
+        if let Some(season) = info.season {
+            out.extend(info.episodes.iter().map(|e| (season, *e)));
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// How many seeders a source may say for its number to be believed though old: so many are
@@ -142,6 +181,7 @@ pub fn apply(found: &[Release]) -> Vec<Release> {
             let s = known(&r);
             r.checked = s;
             r.said = r.said.or(r.seeders);
+            r.holds = holds(&r);
             r.seeders = match s.and_then(|s| s.seeds()) {
                 Some(n) => Some(n),
                 None if believed(&r) => r.seeders,
@@ -174,8 +214,9 @@ fn claim(r: &Release) -> bool {
     true
 }
 
-/// Asks one release's torrent who shares it (claimed), what is learned kept as it comes.
-fn ask_one(r: &Release) {
+/// Asks one release's torrent who shares it (claimed), what is learned kept as it comes;
+/// `list`: its files read too (the episodes they are).
+fn ask_one(r: &Release, list: bool) {
     let k = key(r);
     let set = |s: Swarm| {
         let changed = KNOWN.lock().unwrap().insert(k.clone(), (Instant::now(), s)).map(|(_, old)| old) != Some(s);
@@ -187,9 +228,28 @@ fn ask_one(r: &Release) {
         set(Swarm::Failed);
         return;
     };
-    let asked = crate::download::swarm_now(&source, SLOW, &|seeds, peers, tracker, done| {
-        set(if tracker { Swarm::Tracker { seeds, peers } } else { Swarm::Met { seeds, peers, done } });
-    });
+    if list {
+        INSIDE.lock().unwrap().insert(k.clone(), (Instant::now(), None));
+    }
+    let listed = |files: Vec<(String, i64)>| {
+        let episodes = episodes_in(&files);
+        crate::log(&format!("swarm: {}: {} files, episodes {episodes:?}", r.title, files.len()));
+        INSIDE.lock().unwrap().insert(k.clone(), (Instant::now(), Some(episodes)));
+        learned();
+    };
+    let asked = crate::download::swarm_now(
+        &source,
+        SLOW,
+        &|seeds, peers, tracker, done| {
+            set(if tracker { Swarm::Tracker { seeds, peers } } else { Swarm::Met { seeds, peers, done } });
+        },
+        if list { Some(&listed) } else { None },
+    );
+    // (its files not come: not known, asked again another time)
+    if list && reading(r) {
+        INSIDE.lock().unwrap().remove(&k);
+        learned();
+    }
     match asked {
         Ok(()) => crate::log(&format!("swarm: {}: {:?}", r.title, known(r))),
         Err(e) => {
@@ -208,15 +268,18 @@ fn answered(r: &Release) -> bool {
 /// the background: of each only those whose source's number may not be believed (old, few); the
 /// options' first ones all at once (their trackers answer in seconds), then of those that can be
 /// had the rest, a few at once; one with none ends its option (it cannot be had whole: nothing
-/// more asked of it). Waits `wait` at most for most of them.
-pub fn ask_options(options: Vec<Vec<Release>>, wait: Duration) {
+/// more asked of it). Waits `wait` at most for most of them. `inside`: releases whose files are
+/// read too (a pack with fewer files than its episodes: which ones it holds), asked whatever
+/// their source says.
+pub fn ask_options(options: Vec<Vec<Release>>, inside: Vec<Release>, wait: Duration) {
     use std::sync::atomic::{AtomicBool, Ordering};
     let options: Vec<Vec<Release>> = options
         .into_iter()
         .map(|releases| {
             let mut todo: Vec<Release> = Vec::new();
             for r in releases {
-                if r.protocol != "http" && !believed(&r) && !todo.iter().any(|x| key(x) == key(&r)) {
+                let read = inside.iter().any(|x| key(x) == key(&r)) && holds(&r).is_none();
+                if r.protocol != "http" && (!believed(&r) || read) && !todo.iter().any(|x| key(x) == key(&r)) {
                     todo.push(r);
                 }
             }
@@ -225,6 +288,8 @@ pub fn ask_options(options: Vec<Vec<Release>>, wait: Duration) {
         .collect();
     let firsts: Vec<Release> = options.iter().filter_map(|o| o.first().cloned()).collect();
     let all: Vec<Release> = options.iter().flatten().cloned().collect();
+    let inside: std::collections::HashSet<String> = inside.iter().map(key).collect();
+    let inside = std::sync::Arc::new(inside);
     // every option side by side (its first alone: a dozen trackers asked at once, answering in
     // seconds); the rest of those that can be had then
     std::thread::spawn(move || {
@@ -232,11 +297,12 @@ pub fn ask_options(options: Vec<Vec<Release>>, wait: Duration) {
             if todo.is_empty() {
                 continue;
             }
+            let inside = inside.clone();
             std::thread::spawn(move || {
-                let dead = std::sync::Arc::new(AtomicBool::new(false));
+                let dead = AtomicBool::new(false);
                 let ask = |r: &Release, dead: &AtomicBool| {
-                    if claim(r) {
-                        ask_one(r);
+                    if claim(r) || inside.contains(&key(r)) && holds(r).is_none() && !reading(r) {
+                        ask_one(r, inside.contains(&key(r)));
                     } else {
                         // (asked by another option or search now: its answer waited for)
                         let start = Instant::now();
@@ -251,21 +317,17 @@ pub fn ask_options(options: Vec<Vec<Release>>, wait: Duration) {
                 ask(&todo[0], &dead);
                 if known(&todo[0]).and_then(|s| s.seeds()).is_some_and(|n| n > 0) {
                     // the rest, a few at once, until one has none
-                    let rest = std::sync::Arc::new(Mutex::new(std::collections::VecDeque::from(todo[1..].to_vec())));
-                    let workers: Vec<_> = (0..PER_OPTION)
-                        .map(|_| {
-                            let (rest, dead) = (rest.clone(), dead.clone());
-                            std::thread::spawn(move || {
+                    let rest = Mutex::new(std::collections::VecDeque::from(todo[1..].to_vec()));
+                    std::thread::scope(|scope| {
+                        for _ in 0..PER_OPTION {
+                            scope.spawn(|| {
                                 while !dead.load(Ordering::Relaxed) {
                                     let Some(r) = rest.lock().unwrap().pop_front() else { break };
                                     ask(&r, &dead);
                                 }
-                            })
-                        })
-                        .collect();
-                    for w in workers {
-                        let _ = w.join();
-                    }
+                            });
+                        }
+                    });
                 }
             });
         }
@@ -275,7 +337,7 @@ pub fn ask_options(options: Vec<Vec<Release>>, wait: Duration) {
     let start = Instant::now();
     let mut quiet_since: Option<Instant> = None;
     while start.elapsed() < wait {
-        let busy = !firsts.iter().all(answered) || all.iter().any(|r| matches!(known(r), Some(Swarm::Asking) | Some(Swarm::Met { done: false, .. })));
+        let busy = !firsts.iter().all(answered) || all.iter().any(|r| matches!(known(r), Some(Swarm::Asking) | Some(Swarm::Met { done: false, .. })) || reading(r));
         // (none asked for a moment: the next ones begin then, or all is done)
         match (busy, quiet_since) {
             (true, _) => quiet_since = None,
@@ -284,5 +346,24 @@ pub fn ask_options(options: Vec<Vec<Release>>, wait: Duration) {
             _ => {}
         }
         std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn episodes_of_files_names() {
+        let files: Vec<(String, i64)> = [
+            "Rust Valley Restorers S03E01 In Rust We Trust.mkv",
+            "Rust Valley Restorers S04E10 No Reserve.mkv",
+            "Show/Season 2/Show - 2x05 - Name.mp4",
+            "Show/Sample/show.s02e05.sample.mkv",
+            "Show/Show.S02E05.en.srt",
+            "Show/Show.S02E06-E07.mkv",
+        ]
+        .iter()
+        .map(|p| (p.to_string(), 1))
+        .collect();
+        assert_eq!(super::episodes_in(&files), vec![(2, 5), (2, 6), (2, 7), (3, 1), (4, 10)]);
     }
 }

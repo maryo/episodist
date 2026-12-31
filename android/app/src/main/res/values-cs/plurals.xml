@@ -48,4 +48,16 @@
         <item quantity="many">%1$d torrentu</item>
         <item quantity="other">%1$d torrentů</item>
     </plurals>
+    <plurals name="only_files_n">
+        <item quantity="one">jen %1$d soubor</item>
+        <item quantity="few">jen %1$d soubory</item>
+        <item quantity="many">jen %1$d souboru</item>
+        <item quantity="other">jen %1$d souborů</item>
+    </plurals>
+    <plurals name="for_episodes_n">
+        <item quantity="one">na %1$d díl – možná neúplné</item>
+        <item quantity="few">na %1$d díly – možná neúplné</item>
+        <item quantity="many">na %1$d dílu – možná neúplné</item>
+        <item quantity="other">na %1$d dílů – možná neúplné</item>
+    </plurals>
 </resources>

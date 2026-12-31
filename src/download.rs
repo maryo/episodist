@@ -199,7 +199,7 @@ pub fn work_dir() -> Option<PathBuf> {
     Some(if cfg!(windows) { cache.parent()?.join("downloads") } else { cache.join("downloads") })
 }
 
-const VIDEO: &[&str] = &["mkv", "mp4", "avi", "m4v", "ts", "mov", "wmv"];
+pub const VIDEO: &[&str] = &["mkv", "mp4", "avi", "m4v", "ts", "mov", "wmv"];
 const SUBTITLES: &[&str] = &["srt", "ass", "ssa", "sub", "vtt", "idx", "sup"];
 
 /// The torrent's files that are wanted: (file index, its final path). Videos of the episodes
@@ -584,11 +584,15 @@ pub fn files_and_hash_of(source: &Source, wait: Duration, stop: &dyn Fn() -> boo
 }
 
 
+/// Told a torrent's files (path in it, size).
+pub type Listed<'a> = &'a dyn Fn(Vec<(String, i64)>);
+
 /// Who shares a torrent now: as its trackers say (asked at once, a second or two), else, none
 /// answering in `slow`, as the peers met through DHT show (the seeds among them). `seen`
 /// (seeds, peers, by a tracker, the last word) told whenever known better, the last word once.
-/// Nothing downloaded but its list of files.
-pub fn swarm_now(source: &Source, slow: Duration, seen: &dyn Fn(i64, i64, bool, bool)) -> Result<()> {
+/// Nothing downloaded but its list of files. `files`: given its list of files (path, size) too,
+/// asked till they come (`slow` at most, or it is known nobody shares it).
+pub fn swarm_now(source: &Source, slow: Duration, seen: &dyn Fn(i64, i64, bool, bool), files: Option<Listed>) -> Result<()> {
     let dir = work_dir().context("no folder for downloads")?.join("look");
     std::fs::create_dir_all(&dir)?;
     let mut fetched = None;
@@ -615,7 +619,16 @@ pub fn swarm_now(source: &Source, slow: Duration, seen: &dyn Fn(i64, i64, bool, 
     let mut answered: Option<Instant> = None;
     let mut tracker = (-1i64, -1i64);
     let mut met = (0i64, 0i64);
+    let mut listed = files.is_none();
     loop {
+        if !listed
+            && let Ok(Some(info)) = handle.torrent_info()
+        {
+            listed = true;
+            if let Some(f) = files {
+                f(info.files().into_iter().map(|f| (f.path, f.size)).collect());
+            }
+        }
         if let Ok(st) = handle.status() {
             if st.num_complete >= 0 {
                 let now = (i64::from(st.num_complete), i64::from(st.num_incomplete.max(0)));
@@ -638,7 +651,7 @@ pub fn swarm_now(source: &Source, slow: Duration, seen: &dyn Fn(i64, i64, bool, 
         // (a tracker that knows none: DHT's peers fifteen seconds more, no longer: in practice they
         // have never had a seed when the trackers knew none; no tracker answering: all of `slow`)
         let known_none = answered.is_some_and(|t| t.elapsed() >= Duration::from_secs(15)) && tracker.0 <= 0 && met.0 == 0;
-        if answered.is_some_and(|t| t.elapsed() >= Duration::from_millis(1500)) && tracker.0 > 0 || known_none || start.elapsed() >= slow {
+        if answered.is_some_and(|t| t.elapsed() >= Duration::from_millis(1500)) && tracker.0 > 0 && listed || known_none || start.elapsed() >= slow {
             break;
         }
         std::thread::sleep(Duration::from_millis(500));

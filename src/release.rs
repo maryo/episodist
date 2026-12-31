@@ -725,6 +725,11 @@ pub struct Candidate {
     pub info: Info,
     /// Its size an episode (bytes; 0: not known)
     pub per_episode: i64,
+    /// The season looked for
+    pub season: u32,
+    /// A pack with fewer files than its seasons' episodes, which ones it holds not read from its
+    /// files: (its files, the episodes): it may not be whole
+    pub short: Option<(i64, i64)>,
 }
 
 /// How good a picture likely is, by its bit rate against the ideal for its resolution (the
@@ -945,11 +950,18 @@ fn before_airing(r: &Release, info: &Info, prefs: &Prefs) -> Option<String> {
 }
 
 /// Whether a torrent has fewer files than the episodes of its seasons (said by the source), one in
-/// ten spared: no whole season then. (More files say nothing: subtitles, samples, pictures go with the episodes.)
-fn too_few_files(r: &Release, episodes: i64) -> bool {
+/// ten spared: it may not be whole. (More files say nothing: subtitles, samples, pictures go with
+/// the episodes; one file: a source's number not to be believed.)
+pub fn too_few_files(r: &Release, episodes: i64) -> bool {
     // (a file may hold two episodes, "E01-E02" a pilot: one in ten may be missing)
     let spare = (episodes / 10).max(1);
-    r.files.is_some_and(|f| f > 0 && f + spare < episodes.max(2))
+    r.files.is_some_and(|f| f > 1 && f + spare < episodes.max(2))
+}
+
+/// Whether a pack's files were read and hold none of the season's episodes (they are of
+/// others: another numbering's season, the other seasons of several).
+fn holds_none_of(r: &Release, season: u32) -> bool {
+    r.holds.as_ref().is_some_and(|h| !h.is_empty() && !h.iter().any(|(s, _)| *s == season))
 }
 
 /// The year a name says of its show: in brackets ("Show (2005) S01", "Show [2017-2020]") or right
@@ -985,7 +997,8 @@ pub fn candidates(found: &[Release], show: &str, original: Option<&str>, season:
                 s == show_n || s.trim_start_matches("the ") == show_n.trim_start_matches("the ")
             });
             let count = episode_count(r, &info, wanted, prefs);
-            let episodes_ok = (info.is_season_pack() && !too_few_files(r, count)) || info.episodes.iter().any(|e| wanted.contains(e));
+            let episodes_ok = (info.is_season_pack() && !holds_none_of(r, season)) || info.episodes.iter().any(|e| wanted.contains(e));
+            let short = (info.is_season_pack() && too_few_files(r, count) && r.holds.as_ref().is_none_or(Vec::is_empty)).then(|| (r.files.unwrap_or(0), count));
             let real_size = r.size <= 0 || r.size / 1_000_000 >= least_mb(quality) * count;
             (same_show
                 && info.sound_rank(&prefs.sounds, original).is_some()
@@ -997,7 +1010,16 @@ pub fn candidates(found: &[Release], show: &str, original: Option<&str>, season:
                 && real_size
                 && before_airing(r, &info, prefs).is_none()
                 && prefs.qualities.iter().any(|q| q == quality))
-            .then_some(Candidate { per_episode: if r.size > 0 && info.season_count().is_some() { r.size / count } else { 0 }, release: r.clone(), info })
+            .then(|| {
+                // (a pack's size over the episodes it holds, when its files were read)
+                let held = r.holds.as_ref().map_or(0, |h| h.len() as i64);
+                let per_episode = match () {
+                    _ if r.size <= 0 || info.season_count().is_none() => 0,
+                    _ if held > 0 => r.size / held,
+                    _ => r.size / short.map_or(count, |(f, _)| f.max(1)),
+                };
+                Candidate { per_episode, release: r.clone(), info, season, short }
+            })
         })
         .collect()
 }
@@ -1020,8 +1042,8 @@ pub fn why_not(r: &Release, show: &str, original: Option<&str>, season: u32, wan
     if let Some(first) = before_airing(r, &info, prefs) {
         return Some(format!("published {}, before its season aired ({first}): another numbering", published(r).unwrap_or("?")));
     }
-    if info.is_season_pack() && too_few_files(r, episode_count(r, &info, wanted, prefs)) {
-        return Some(format!("{} files: no whole season", r.files.unwrap_or(0)));
+    if info.is_season_pack() && holds_none_of(r, season) {
+        return Some(format!("its files hold none of season {season}: {:?}", r.holds.as_deref().unwrap_or_default()));
     }
     if !(info.is_season_pack() || info.episodes.iter().any(|e| wanted.contains(e))) {
         return Some(format!("episodes {:?} not wanted", info.episodes));
@@ -1719,12 +1741,23 @@ mod cut_names {
         let i = read_release(&r, "Show", 1, &prefs);
         assert_eq!(i.seasons, Some((1, 2)));
         assert_eq!(episode_count(&r, &i, &[1, 2], &prefs), 18);
-        // S02 of 6 files: no whole season (10 episodes); of 9: may be (two episodes in a file); of 12: may be
-        assert!(candidates(&[rel("Show.S02.1080p.WEB.H264-NTb", 6, None)], "Show", None, 2, &[1, 2], &prefs).is_empty());
-        assert_eq!(candidates(&[rel("Show.S02.1080p.WEB.H264-NTb", 9, None)], "Show", None, 2, &[1, 2], &prefs).len(), 1);
+        // S02 of 6 files: may not be whole (10 episodes), kept, said short, its size over its files;
+        // of 9: may be (two episodes in a file); of 12: may be
+        let c = candidates(&[rel("Show.S02.1080p.WEB.H264-NTb", 6, None)], "Show", None, 2, &[1, 2], &prefs);
+        assert_eq!((c.len(), c[0].short, c[0].per_episode), (1, Some((6, 10)), 4_000_000_000));
+        let c = candidates(&[rel("Show.S02.1080p.WEB.H264-NTb", 9, None)], "Show", None, 2, &[1, 2], &prefs);
+        assert_eq!((c.len(), c[0].short), (1, None));
         let c = candidates(&[rel("Show.S02.1080p.WEB.H264-NTb", 12, None)], "Show", None, 2, &[1, 2], &prefs);
-        assert_eq!(c.len(), 1);
+        assert_eq!((c.len(), c[0].short), (1, None));
         assert_eq!(c[0].per_episode, 2_400_000_000);
+        // its files read: those of season 2 (its size over them), not short; none of season 2: out
+        let mut r = rel("Show.S02.1080p.WEB.H264-NTb", 6, None);
+        r.holds = Some((1..=6).map(|e| (2, e)).collect());
+        let c = candidates(std::slice::from_ref(&r), "Show", None, 2, &[1, 2], &prefs);
+        assert_eq!((c.len(), c[0].short, c[0].per_episode), (1, None, 4_000_000_000));
+        r.holds = Some((7..=12).map(|e| (1, e)).collect());
+        assert!(candidates(std::slice::from_ref(&r), "Show", None, 2, &[1, 2], &prefs).is_empty());
+        assert!(why_not(&r, "Show", None, 2, &[1, 2], &prefs).unwrap().contains("hold none of season 2"));
         // S01-S03: 24 episodes
         let r = rel("Show.S01-S03.1080p.WEB.H264-NTb", 30, None);
         assert_eq!(episode_count(&r, &read_release(&r, "Show", 1, &prefs), &[1], &prefs), 24);
@@ -1786,11 +1819,12 @@ mod cut_names {
         let c = candidates(std::slice::from_ref(&r), "12 12 12", None, 1, &[1, 2], &prefs);
         assert_eq!(c.len(), 1);
         assert!(c[0].info.is_season_pack());
-        // of fewer files than the episodes wanted (one spared): no whole season; more: may be
+        // of fewer files than the episodes wanted (one spared): may not be whole (one file: a
+        // source's number not believed); more: may be
         r.files = Some(1);
-        assert!(candidates(std::slice::from_ref(&r), "12 12 12", None, 1, &[1, 2, 3], &prefs).is_empty());
+        assert_eq!(candidates(std::slice::from_ref(&r), "12 12 12", None, 1, &[1, 2, 3], &prefs)[0].short, None);
         r.files = Some(6);
-        assert!(candidates(std::slice::from_ref(&r), "12 12 12", None, 1, &[1, 2, 3, 4, 5, 6, 7, 8], &prefs).is_empty());
+        assert_eq!(candidates(std::slice::from_ref(&r), "12 12 12", None, 1, &[1, 2, 3, 4, 5, 6, 7, 8], &prefs)[0].short, Some((6, 8)));
         r.files = Some(20);
         assert_eq!(candidates(std::slice::from_ref(&r), "12 12 12", None, 1, &[1, 2, 3, 4, 5, 6, 7, 8], &prefs).len(), 1);
     }

@@ -47,6 +47,9 @@ pub struct SeasonOption {
     pub known_of: (usize, usize),
     /// The fewest seeders its source said (told when not known now: an old torrent's)
     pub said: Option<i64>,
+    /// A pack with fewer files than its seasons' episodes, which ones not known: (its files, the
+    /// episodes); it may hold only some of them
+    pub short: Option<(i64, i64)>,
 }
 
 
@@ -118,7 +121,8 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
         // how good its picture is: its releases' bit rates against the ideal one, on average
         let rates: Vec<f64> = taken.iter().filter_map(|t| t.picture_ratio(prefs.runtime)).collect();
         let picture = (!rates.is_empty() && rates.len() == taken.len()).then(|| crate::release::Picture::of(rates.iter().sum::<f64>() / rates.len() as f64).capped(c.info.quality));
-        out.push(SeasonOption { group: g, quality: kind, desc, count, per_episode, picture, seeders, several: taken.len() > 1, seeders_by, known_of, said });
+        let short = taken.iter().find_map(|t| t.short);
+        out.push(SeasonOption { group: g, quality: kind, desc, count, per_episode, picture, seeders, several: taken.len() > 1, seeders_by, known_of, said, short });
     }
     // the order (the first one is the one chosen), each step deciding only between those alike in
     // the ones before: one known not to be had whole (a release nobody shares) last; the
@@ -154,7 +158,12 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
         };
         let codec = first.map_or(i64::MIN, |c| crate::release::codec_rank(&prefs.codecs, &c.info));
         let picture = if stars >= 4 { (0, -codec, -stars) } else { (1, -stars, -codec) };
-        (dead, !ours, std::cmp::Reverse(o.count), enough, resolution, picture, place(o).unwrap_or(usize::MAX))
+        // (a pack that may not be whole: as many episodes as its files, likely)
+        let count = match o.short {
+            Some((files, episodes)) if episodes > 0 => (o.count as i64 * files / episodes).max(1) as usize,
+            _ => o.count,
+        };
+        (dead, !ours, std::cmp::Reverse(count), enough, resolution, picture, place(o).unwrap_or(usize::MAX))
     };
     out.sort_by_key(|o| key(o));
     (out, ranked)
@@ -199,8 +208,13 @@ pub fn kind_of(c: &crate::release::Candidate) -> String {
     format!("{}|{}|{}|{}", c.info.quality.unwrap_or(""), c.info.source.unwrap_or(""), c.info.codec.unwrap_or(""), c.info.picture_kind().unwrap_or(""))
 }
 
+/// Whether a candidate has an episode of the season looked for: a pack all of them, unless its
+/// files read say which.
 pub fn option_has(c: &crate::release::Candidate, episode: u32) -> bool {
-    c.info.is_season_pack() || c.info.episodes.contains(&episode)
+    if c.info.is_season_pack() {
+        return c.release.holds.as_ref().filter(|h| !h.is_empty()).is_none_or(|h| h.contains(&(c.season, episode)));
+    }
+    c.info.episodes.contains(&episode)
 }
 
 /// The option taken for a season: chosen by hand, else what the choice took (its group and
@@ -337,9 +351,17 @@ pub fn search_seasons(
                         group: groups.get(&season).cloned(),
                     };
                     let (options, ranked) = season_options(&looked, season, prefs);
-                    let ask: Vec<Vec<crate::prowlarr::Release>> = options.iter().take(20).map(|o| option_releases(&looked, &ranked, o).into_iter().map(|(_, c)| c.release).collect()).collect();
+                    let taken: Vec<Vec<crate::release::Candidate>> = options.iter().take(20).map(|o| option_releases(&looked, &ranked, o).into_iter().map(|(_, c)| c).collect()).collect();
+                    // (of a pack that may not be whole, its files read too: which episodes it holds)
+                    let mut inside: Vec<crate::prowlarr::Release> = Vec::new();
+                    for c in taken.iter().flatten().filter(|c| c.short.is_some()) {
+                        if !inside.iter().any(|r| r.title == c.release.title && r.size == c.release.size) {
+                            inside.push(c.release.clone());
+                        }
+                    }
+                    let ask: Vec<Vec<crate::prowlarr::Release>> = taken.into_iter().map(|o| o.into_iter().map(|c| c.release).collect()).collect();
                     set_phase((show.id, season), Some("checking"));
-                    crate::swarm::ask_options(ask, std::time::Duration::from_secs(10));
+                    crate::swarm::ask_options(ask, inside, std::time::Duration::from_secs(10));
                     set_phase((show.id, season), None);
                     let found_now = crate::swarm::apply(&found);
                     let mut choice = crate::release::choose(&found_now, &show.name, show.language.as_deref(), season, &numbers, prefs, groups.get(&season).map(String::as_str));
@@ -404,7 +426,7 @@ pub struct MissingEpisode {
 /// about 43 played): a whole slot (30, 60, 90 minutes) of a channel's show counted as 3/4 of it.
 /// (A streaming service's say what plays.)
 pub fn played(show: &crate::tvmaze::Show, minutes: u32) -> u32 {
-    if show.network.is_some() && show.web_channel.is_none() && minutes >= 30 && minutes % 30 == 0 {
+    if show.network.is_some() && show.web_channel.is_none() && minutes >= 30 && minutes.is_multiple_of(30) {
         minutes * 3 / 4
     } else {
         minutes

@@ -32,4 +32,12 @@
         <item quantity="one">%1$d torrent</item>
         <item quantity="other">%1$d torrents</item>
     </plurals>
+    <plurals name="only_files_n">
+        <item quantity="one">only %1$d file</item>
+        <item quantity="other">only %1$d files</item>
+    </plurals>
+    <plurals name="for_episodes_n">
+        <item quantity="one">for %1$d episode – may be incomplete</item>
+        <item quantity="other">for %1$d episodes – may be incomplete</item>
+    </plurals>
 </resources>

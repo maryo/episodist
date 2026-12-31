@@ -63,6 +63,10 @@ pub struct Release {
     /// The source said it is the wanted show (by its ID): it is, whatever its name
     #[serde(default)]
     pub of_show: bool,
+    /// The episodes its torrent holds, its files' names read (season, episode; see `swarm`;
+    /// None: not read)
+    #[serde(default)]
+    pub holds: Option<Vec<(u32, u32)>>,
 }
 
 /// What to look for: a show's episode (or a whole season: `episode` None), by its name and,
