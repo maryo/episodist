@@ -10,7 +10,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use anyhow::{Context, Result, bail};
-use rlibtorrent::{AddTorrentParams, RemoveFlags, SessionManager, SettingsPack, TorrentFlags, settings};
+use rlibtorrent::{AddTorrentParams, RemoveFlags, ResumeDataFlags, SessionManager, SettingsPack, TorrentFlags, settings};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -384,14 +384,41 @@ fn session() -> Result<&'static SessionManager> {
             pack.set_int(settings::ints::ACTIVE_DOWNLOADS, 5)?;
             pack.set_bool(settings::bools::DONT_COUNT_SLOW_TORRENTS, true)?;
             // (what the router says of the port, the port listened on: in the log)
-            pack.set_int(settings::ints::ALERT_MASK, (rlibtorrent::AlertCategory::ERROR | rlibtorrent::AlertCategory::PORT_MAPPING | rlibtorrent::AlertCategory::STATUS | rlibtorrent::AlertCategory::PEER).bits() as i64)?;
+            pack.set_int(settings::ints::ALERT_MASK, (rlibtorrent::AlertCategory::ERROR | rlibtorrent::AlertCategory::PORT_MAPPING | rlibtorrent::AlertCategory::STATUS | rlibtorrent::AlertCategory::PEER | rlibtorrent::AlertCategory::STORAGE).bits() as i64)?;
             let m = SessionManager::start(&pack)?;
             m.add_listener(std::sync::Arc::new(PortLog));
+            m.add_listener(std::sync::Arc::new(ResumeSaver));
             Ok(m)
         };
         start().map_err(|e| format!("{e:#}"))
     });
     s.as_ref().map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// Where a torrent's resume data is kept (by its info hash): which pieces it has, its files'
+/// names and levels, so that started again (the agent restarted) it goes on at once, nothing read
+/// again from the disk to be checked.
+fn resume_file(hash: &str) -> Option<PathBuf> {
+    work_dir().map(|w| w.join("resume").join(format!("{hash}.resume")))
+}
+
+/// Writes each torrent's resume data as libtorrent gives it (asked for each minute and when
+/// stopped).
+struct ResumeSaver;
+
+impl rlibtorrent::AlertListener for ResumeSaver {
+    fn alert(&self, a: &rlibtorrent::Alert) {
+        if let rlibtorrent::AlertKind::SaveResumeData { params } = &a.kind
+            && let (Some(to), Ok(bytes)) = (resume_file(&params.info_hash().to_hex()), params.write_resume_data())
+        {
+            // (whole or not at all: written aside, then put in place)
+            let _ = to.parent().map(std::fs::create_dir_all);
+            let aside = to.with_extension("resume.new");
+            if std::fs::write(&aside, bytes).is_ok() {
+                let _ = std::fs::rename(&aside, &to);
+            }
+        }
+    }
 }
 
 /// Logs where the downloads listen and whether the router lets peers in: libtorrent opens the
@@ -893,13 +920,26 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
         Source::Url(u) => fetch_torrent(u)?,
         s => s.clone(),
     };
-    let mut params = match &source {
+    let params = match &source {
         Source::Magnet(m) => AddTorrentParams::from_magnet(m)?,
         Source::File(file) => AddTorrentParams::from_file(file)?,
         Source::Url(u) | Source::Direct(u) => bail!("not a torrent: {u}"),
     };
-    // nothing downloaded until the wanted files are chosen; in the session's queue
-    params.set_flags(params.flags() | TorrentFlags::DEFAULT_DONT_DOWNLOAD | TorrentFlags::AUTO_MANAGED);
+    // its resume data kept (stopped before): from it, going on at once (its pieces known, nothing
+    // checked again); else nothing downloaded until the wanted files are chosen; in the session's
+    // queue either way
+    let hash = params.info_hash().to_hex();
+    let resumed = resume_file(&hash).and_then(|f| std::fs::read(f).ok()).and_then(|b| AddTorrentParams::from_resume_data(&b).ok());
+    let resumed_from_data = resumed.is_some();
+    let mut params = match resumed {
+        Some(r) => {
+            crate::log(&format!("download: {release}: going on from its resume data"));
+            r
+        }
+        None => params,
+    };
+    let extra = if resumed_from_data { TorrentFlags::AUTO_MANAGED } else { TorrentFlags::DEFAULT_DONT_DOWNLOAD | TorrentFlags::AUTO_MANAGED };
+    params.set_flags(params.flags() | extra);
     let handle = manager.download(&params, &work)?;
 
     let info = loop {
@@ -954,7 +994,7 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
     }
     std::thread::sleep(Duration::from_millis(500));
     // what is there already (a download stopped before) is checked and kept: it goes on from there
-    if picked.iter().any(|(_, to)| part_of(to).exists()) || !playable.is_empty() {
+    if !resumed_from_data && (picked.iter().any(|(_, to)| part_of(to).exists()) || !playable.is_empty()) {
         handle.force_recheck()?;
     }
     // three levels, moving on as episodes are done: the lowest episode not done yet highest (in
@@ -1018,9 +1058,23 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
     // torrent added with nothing wanted (as here) has them closed, and wanting pieces later does
     // not open them again, so it then picks in any order. Turning in order off sets the cursors
     // again (from the first piece wanted and not there), so: off, then on
-    let resequence = || {
+    //
+    // In order only the current episode (the one at level 6): libtorrent picks every piece of its
+    // range in index order, the levels 1–6 not looked at (src/piece_picker.cpp, pick_pieces), so
+    // with the whole torrent in range, the current episode's pieces all asked of someone (slow
+    // peers among them), the fast peers went on to later episodes. Out of the range pieces are
+    // picked by level: the next episode first.
+    let resequence = |levels: &[u8]| {
         let _ = handle.unset_flags(TorrentFlags::SEQUENTIAL_DOWNLOAD);
-        if let Err(e) = handle.set_flags(TorrentFlags::SEQUENTIAL_DOWNLOAD) {
+        let current = picked.iter().map(|(i, _)| *i).find(|i| videos.contains(i) && levels.get(*i as usize) == Some(&6));
+        let set = match current {
+            Some(i) => {
+                let f = &entries[i as usize];
+                handle.set_sequential_range((f.offset / piece) as i32, ((f.offset + f.size - 1) / piece) as i32)
+            }
+            None => handle.set_flags(TorrentFlags::SEQUENTIAL_DOWNLOAD),
+        };
+        if let Err(e) = set {
             crate::log(&format!("download: in order not set: {e:#}"));
         }
     };
@@ -1058,11 +1112,26 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
     let mut logged = Instant::now();
     // how far the current episode was whole from its start, when (the last minute)
     let mut grew: std::collections::VecDeque<(Instant, i64)> = std::collections::VecDeque::new();
+    let mut resume_saved = Instant::now();
     loop {
+        // (its resume data each minute: a restart goes on from at most a minute back)
+        if resume_saved.elapsed() >= Duration::from_secs(60) {
+            resume_saved = Instant::now();
+            let _ = handle.save_resume_data(ResumeDataFlags::SAVE_INFO_DICT);
+        }
         if control.ends() {
+            // (stopped: its resume data once more, a moment for it to be written)
+            if !Control::get(&control.cancel) {
+                let _ = handle.save_resume_data(ResumeDataFlags::SAVE_INFO_DICT | ResumeDataFlags::FLUSH_DISK_CACHE);
+                std::thread::sleep(Duration::from_millis(1500));
+            }
             let _ = manager.session().remove_torrent(&handle, RemoveFlags::DELETE_PARTFILE);
-            // cancelled: what came goes too (stopped: kept, the next time goes on from it)
+            // cancelled: what came goes too, its resume data with it (stopped: kept, the next time
+            // goes on from it)
             if Control::get(&control.cancel) {
+                if let Some(f) = resume_file(&hash) {
+                    let _ = std::fs::remove_file(f);
+                }
                 let mut gone: Vec<PathBuf> = Vec::new();
                 for (_, to) in &picked {
                     gone.push(part_of(to));
@@ -1202,7 +1271,7 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
                 let _ = handle.post_piece_availability();
                 // (in order, from the first piece not there: its cursors set again)
                 let in_order = st.as_ref().is_some_and(|s| s.flags.contains(TorrentFlags::SEQUENTIAL_DOWNLOAD));
-                resequence();
+                resequence(&priorities);
                 crate::log(&format!(
                     "download: {}: {} MB whole from its start, {} of {} MB come; {} seeds, {} peers, {:.1} MB/s, pieces {} kB; sent to others {} MB, {:.1} MB/s; in order: {}",
                     to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
@@ -1366,7 +1435,7 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
         }
         if reseq.is_some_and(|at| Instant::now() >= at) {
             reseq = None;
-            resequence();
+            resequence(&priorities);
         }
         // the piece the current and the next episodes' starts wait for, held up by a slow peer
         // (in order, the rest goes on past it, the start stays: not playable, the next episode not
@@ -1463,8 +1532,12 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
         }
         std::thread::sleep(Duration::from_millis(300));
     }
-    // all there: no seeding; the torrent and its own files go, the episodes get their names
+    // all there: no seeding; the torrent and its own files go, the episodes get their names (its
+    // resume data too)
     manager.session().remove_torrent(&handle, RemoveFlags::DELETE_PARTFILE)?;
+    if let Some(f) = resume_file(&hash) {
+        let _ = std::fs::remove_file(f);
+    }
     std::thread::sleep(Duration::from_millis(1000));
     // what came into the work folder (neighbours let in above) goes: only the torrent's own
     // paths there, never the episodes (they were moved out to their places)

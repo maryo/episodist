@@ -51,3 +51,7 @@ exclude = ["tools/torrent-pilot", "vendor/windows-reactor"]
 # otherwise); see vendor/windows-reactor/EPISODIST.md
 [patch.crates-io]
 windows-reactor = { path = "vendor/windows-reactor" }
+# frostwire-rlibtorrent(-sys) with one addition: set_sequential_range (libtorrent 2.1 has it, the
+# binding did not); see vendor/frostwire-rlibtorrent/EPISODIST.md
+frostwire-rlibtorrent = { path = "vendor/frostwire-rlibtorrent" }
+frostwire-rlibtorrent-sys = { path = "vendor/frostwire-rlibtorrent-sys" }

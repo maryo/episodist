@@ -1,0 +1,44 @@
+[package]
+name = "frostwire-rlibtorrent"
+description = "jlibtorrent for Rust: the libtorrent BitTorrent engine API (sessions, torrents, alerts, DHT, I2P) as safe Rust"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme = "../README.md"
+# The library stays `rlibtorrent` (use rlibtorrent::Session), like jlibtorrent's package names; only the
+# crates.io package name carries the frostwire- prefix.
+keywords = ["bittorrent", "libtorrent", "torrent", "dht", "i2p"]
+categories = ["network-programming", "api-bindings"]
+include = ["/src", "/benches", "/tests", "/examples", "/LICENSE.md", "/THIRD_PARTY.md"]
+
+[lib]
+name = "rlibtorrent"
+
+[dependencies]
+rlibtorrent-sys = { package = "frostwire-rlibtorrent-sys", path = "../rlibtorrent-sys", version = "0.2.1" }
+
+[features]
+# WebTorrent support (WebRTC data channels); see docs/BUILD.md.
+webtorrent = ["rlibtorrent-sys/webtorrent"]
+
+[dev-dependencies]
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "hot_paths"
+harness = false
+
+[lints.rust]
+missing_docs = "deny"
+
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "deny"
+missing_crate_level_docs = "deny"
+invalid_html_tags = "deny"
+bare_urls = "deny"

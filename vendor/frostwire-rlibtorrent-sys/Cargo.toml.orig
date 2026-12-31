@@ -1,0 +1,26 @@
+[package]
+name = "frostwire-rlibtorrent-sys"
+description = "Raw FFI to libtorrent through a small C ABI shim, with libtorrent bundled (use frostwire-rlibtorrent instead)"
+readme = "README.md"
+keywords = ["bittorrent", "libtorrent", "ffi"]
+categories = ["external-ffi-bindings", "network-programming"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+links = "rlt"
+build = "build.rs"
+# The package ships the bundled libtorrent subset (see tools/vendor_subset.sh) and the repo's license files.
+include = ["/src", "/native", "/libtorrent", "/build.rs", "/build_support.rs", "/README.md", "/LICENSE.md", "/THIRD_PARTY.md"]
+
+[lib]
+# Rust code keeps writing rlibtorrent_sys::..., whatever the package is called on crates.io.
+name = "rlibtorrent_sys"
+
+[features]
+# Build libtorrent with WebTorrent support; needs the nested submodule vendor/libtorrent/deps/libdatachannel (not bundled in the crates.io package; set RLT_LIBTORRENT_DIR).
+webtorrent = []
