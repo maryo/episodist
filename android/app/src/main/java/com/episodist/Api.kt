@@ -62,7 +62,7 @@ sealed class Event {
     data class Phase(val id: Long, val season: Int, val phase: String?) : Event()
 }
 
-data class Options(val state: String, val why: String?, val missing: List<Int>, val options: List<Option>)
+data class Options(val state: String, val why: String?, val missing: List<Int>, val options: List<Option>, val whyCode: String? = null, val address: String? = null)
 
 /** A library's show missing episodes: by season, those missing, whether the season is new. */
 data class Missing(val show: Show, val seasons: List<Triple<Int, List<Int>, Boolean>>)
@@ -268,6 +268,8 @@ object Api {
                     if (x.isNull("said")) null else x.optLong("said"),
                     x.optJSONArray("short")?.let { it.optInt(0) to it.optInt(1) })
             },
+            whyCode = o.optString("why_code").ifEmpty { null },
+            address = o.optString("address").ifEmpty { null },
         )
     }
 

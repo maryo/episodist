@@ -1154,6 +1154,7 @@ fn note_text(text: &str) -> String {
             (r"^(S\d+E\d+) is not on TVmaze$", "$1 na TVmaze není"),
             (r"^the template produced an empty name$", "ze šablony vyšel prázdný název"),
             (r"^Prowlarr does not answer: .*$", "Prowlarr neodpovídá"),
+            (r"^Prowlarr does not answer at https?://([^/: ]+(?::\d+)?)\S*: .*$", "Prowlarr neběží ($1). Spusťte ho, nebo zkontrolujte adresu v Nastavení → Torrenty."),
             (r"^Prowlarr was not found\. .*$", "Prowlarr nenalezen. Nainstalujte ho (prowlarr.com) a přidejte v něm zdroje, nebo zadejte jeho adresu v Nastavení → Torrenty."),
             (r"^Prowlarr has no sources .*$", "V Prowlarru nejsou zapnuté žádné zdroje (Indexers). Přidejte je v rozhraní Prowlarru."),
             (r"^the source does not answer: .*$", "zdroj neodpovídá"),

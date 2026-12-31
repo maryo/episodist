@@ -169,7 +169,14 @@ pub fn answer(method: &str, path: &str, body: &[u8], queued: &[(u64, u32, u32)])
                     })
                 }
                 SeasonSearch::Complete => serde_json::json!({ "state": "complete" }),
-                SeasonSearch::Failed(why) => serde_json::json!({ "state": "failed", "why": why }),
+                SeasonSearch::Failed(why) => {
+                    // (Prowlarr not running: said by the phone in its language, with the address)
+                    let down = why.strip_prefix("Prowlarr does not answer at ").and_then(|r| r.split("://").nth(1)).map(|r| r.split(['/', ' ']).next().unwrap_or(r).trim_end_matches(':').to_string());
+                    match down {
+                        Some(address) => serde_json::json!({ "state": "failed", "why": why, "why_code": "prowlarr_down", "address": address }),
+                        None => serde_json::json!({ "state": "failed", "why": why }),
+                    }
+                }
                 SeasonSearch::Searching => serde_json::json!({ "state": "searching" }),
             };
             SEARCHES.lock().unwrap().get_or_insert_with(HashMap::new).insert((id, season), search);

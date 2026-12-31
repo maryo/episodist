@@ -270,7 +270,7 @@ private fun Release(showId: Long, season: Int, o: Options?, picked: Option?, pic
         )
         o.state == "failed" -> ListItem(
             overlineContent = label,
-            headlineContent = { Text(o.why ?: "", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) },
+            headlineContent = { Text(if (o.whyCode == "prowlarr_down") stringResource(R.string.prowlarr_down, o.address ?: "") else o.why ?: "", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) },
             trailingContent = { TextButton(again) { Text(stringResource(R.string.try_again)) } },
             colors = rowColors(),
         )

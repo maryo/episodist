@@ -5,3 +5,4 @@ build/opensubtitles.key
 /android/build
 /android/app/build
 /android/.kotlin
+/tmp/

@@ -87,4 +87,5 @@
     <string name="asking_seeders">ověřuji seedy…</string>
     <string name="seeders_unknown">seedy neznámé</string>
     <string name="checking_releases">Ověřuji dostupnost…</string>
+    <string name="prowlarr_down">Prowlarr neběží (%1$s). Spusťte ho na PC, nebo zkontrolujte adresu v Nastavení → Torrenty.</string>
 </resources>

@@ -87,4 +87,5 @@
     <string name="asking_seeders">asking for seeders…</string>
     <string name="seeders_unknown">seeders not known</string>
     <string name="checking_releases">Checking who shares them…</string>
+    <string name="prowlarr_down">Prowlarr is not running (%1$s). Start it on the PC, or check its address in Settings → Torrents.</string>
 </resources>
