@@ -198,7 +198,7 @@ fn not_a_group_after_dash(g: &str) -> bool {
     // (said where a group would be, yet none: a language, a service, what describes the release,
     // what stands for no group)
     const OTHERS: &[&str] = &[
-        "dl", "hd", "sd", "fhd", "ma", "x", "es", "en", "cat", "ger", "fra", "fre", "pl", "ru", "bit", "rip", "audio", "mkv", "mp4", "avi", "the", "anonymous", "nogroup", "notag", "nogrp", "ngrp", "unknown", "uploader",
+        "dl", "hd", "sd", "fhd", "ma", "x", "es", "en", "cat", "ger", "fra", "fre", "pl", "ru", "bit", "rip", "audio", "mkv", "mp4", "avi", "the", "anonymous", "nogroup", "notag", "nogrp", "ngrp", "unknown", "uploader", "mixed",
         "fiona9", "alusia", "toalien", "original", "castellano", "latino", "espanol", "español", "dubbed", "netflix", "amazon", "amzn", "nf", "dsnp", "disney", "hmax", "hbo", "atvp", "appletv", "hulu",
         "crunchyroll", "skyshowtime", "paramount", "peacock",
     ];
@@ -395,6 +395,11 @@ fn without_tags(name: &str) -> String {
 /// The group after the last dash ("-NTb", "-MeM.GP" as "MeM GP", "-Tsundere-Raws"), when one.
 fn dash_group(c: &regex::Captures, whole: &str) -> Option<String> {
     static RAWS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"[\s-]([\p{L}\p{N}]+)$").unwrap());
+    // (a group with a dash after a dash with spaces: "- K-LITY", "- DD-CREW")
+    static SPACED_FIRST: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\s[-~]\s+([\p{L}\p{N}]+)$").unwrap());
+    if let Some(first) = SPACED_FIRST.captures(&whole[..c.get(0).map_or(0, |m| m.start())]) {
+        return Some(format!("{}-{}", &first[1], &c[1])).filter(|g| !not_a_group_after_dash(g));
+    }
     // (anime's "-Tsundere-Raws": two words)
     if c[1].eq_ignore_ascii_case("raws")
         && let Some(before) = RAWS.captures(&whole[..c.get(0).map_or(0, |m| m.start())])
@@ -2234,6 +2239,8 @@ mod cut_names {
         assert_eq!(read("Show.S01E02.1080p.WEB.H264-NTb.MKV").group.as_deref(), Some("NTb"));
         assert_eq!(read("The.Agency.2024 S01E01-S02E05").group, None);
         assert_eq!(read("Fauda.S05E01-E09.RUS").group, None);
+        assert_eq!(read("Justified Season 1-6 S01-S06 1080p BluRay x264-MiXED").group, None);
+        assert_eq!(read("Shadow and Bone - S01 - Saison 01 [MULTI][WEB-Rip][1080p][H265_10b][HE-AAC_5.1] - K-LITY").group.as_deref(), Some("K-LITY"));
         // checked against 8,198 names labelled by hand: a word after what a release is, the team
         // of an encoder (as Sonarr), a short bracket with a dash, notes and tags after the group
         assert_eq!(read("Yellowstone (2018) Season 5 S05 (1080p AMZN WEB-DL x265 HEVC 10bit DDP5.1 Vyndros)").group.as_deref(), Some("Vyndros"));
