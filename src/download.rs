@@ -1223,11 +1223,12 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
     let mut grew: std::collections::VecDeque<(Instant, i64)> = std::collections::VecDeque::new();
     let mut resume_saved = Instant::now();
     loop {
-        // (its resume data each minute when something changed, as qBittorrent does each hour; the
-        // blocks in memory are written when the agent ends, see save_all)
+        // (its resume data each minute when something changed (qBittorrent: each hour, Deluge:
+        // 190 s), the blocks kept in memory written first, as Elementum does: in order, many
+        // pieces are not whole yet, ended by a fault they would come again)
         if resume_saved.elapsed() >= Duration::from_secs(60) {
             resume_saved = Instant::now();
-            let _ = handle.save_resume_data(ResumeDataFlags::SAVE_INFO_DICT | ResumeDataFlags::ONLY_IF_MODIFIED);
+            let _ = handle.save_resume_data(ResumeDataFlags::SAVE_INFO_DICT | ResumeDataFlags::ONLY_IF_MODIFIED | ResumeDataFlags::FLUSH_DISK_CACHE);
             let checking = handle.status().is_ok_and(|s| format!("{:?}", s.state).starts_with("Checking"));
             if !checking
                 && let (Some(f), Ok(have)) = (resume_file(&hash), handle.file_progress(false))
