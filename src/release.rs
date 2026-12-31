@@ -257,13 +257,33 @@ fn inner_dash_group(name: &str) -> Option<String> {
     all.pop().map(|(_, g)| g)
 }
 
+/// Teams whose encoders sign their releases, the team in a bracket at the end: "(… 10bit AAC 5.1
+/// Ghost) [QxR]", "DDP 5.1 Kira [SEV]", "byMe7alh [MIRCrew]". The encoder is the group (one
+/// encoder's episodes alike; another of the team's encodes otherwise), the team said beside it.
+const TEAMS: &[&str] = &["QxR", "UTR", "UTR-HD", "SEV", "TAoE", "MIRCrew", "MirCrewRelease"];
+
+/// The encoder and the team of a release named so (see `TEAMS`): the team in a bracket at the
+/// end, the encoder in a group's place before it (signed, after what a release is, or one Sonarr
+/// knows); a team alone: the team, as the group.
+fn teamed(name: &str) -> Option<(String, Option<String>)> {
+    static TEAM_END: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\s*\[([\p{L}\p{N}-]+)\]\s*(?:\.(?:mkv|mp4|avi))?\s*$").unwrap());
+    let c = TEAM_END.captures(name.trim())?;
+    let team = TEAMS.iter().find(|t| t.eq_ignore_ascii_case(&c[1]))?.to_string();
+    let before = &name.trim()[..c.get(0).map_or(0, |m| m.start())];
+    let encoder = listed_group(before).or_else(|| signed_group(before)).or_else(|| word_after_tech(before)).filter(|e| !TEAMS.iter().any(|t| t.eq_ignore_ascii_case(e)));
+    Some(match encoder {
+        Some(e) => (e, Some(team)),
+        None => (team, None),
+    })
+}
+
 /// A group Sonarr knows to name its releases otherwise than "-Group" (its lists): an encoder or a
 /// team said before ")" or "]", the last one ("(… 10bit AAC 5.1 Joy) [UTR]": UTR; QxR and TAoE
 /// added, teams too, so their encoder is not taken: "(… RCVR) [QxR]"), or a group
 /// written so that no rule reads it ("-BEN.THE.MEN", "QxR" anywhere).
 fn listed_group(name: &str) -> Option<String> {
     static CLOSING: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?i)(?:^|[._ \[(])(Joy|ImE|UTR|QxR|TAoE|t3nzin|Anime Time|Project Angel|Hakata Ramen|HONE|Vyndros|SEV|Garshasp|Kappa|Natty|RCVR|SAMPA|YOGI|r00t|EDGE2020|Celdra)[\])]").unwrap()
+        regex::Regex::new(r"(?i)(?:^|[._ \[(])(Joy|ImE|t3nzin|Anime Time|Project Angel|Hakata Ramen|HONE|Vyndros|SEV|Garshasp|Kappa|Natty|RCVR|SAMPA|YOGI|r00t|EDGE2020|Celdra)[\])]").unwrap()
     });
     static ANYWHERE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"(?i)\b(Fight-BB|VARYG|E\.N\.D|KRaLiMaRKo|BluDragon|DarQ|KCRT|BEN[_. ]THE[_. ]MEN|TAoE|QxR|Vialle)\b").unwrap()
@@ -615,7 +635,11 @@ pub fn read_for(name: &str, show: Option<&str>, titles: &[String]) -> Info {
         }
     }
     let whole = whole.trim().to_string();
-    let group = listed_group(&whole)
+    let teams = teamed(&whole);
+    let group = teams
+        .as_ref()
+        .map(|(g, _)| g.clone())
+        .or_else(|| listed_group(&whole))
         .or_else(|| GROUP.captures(&whole).and_then(|c| dash_group(&c, &whole)))
         .or_else(|| known_group(&whole, titles))
         .or_else(|| signed_group(&whole))
@@ -648,7 +672,7 @@ pub fn read_for(name: &str, show: Option<&str>, titles: &[String]) -> Info {
         let dolby_vision = has("dv") || has("dovi") || has("dolbyvision") || pair("dolby", "vision");
         let hdr10 = has("hdr") || w.iter().any(|y| y.starts_with("hdr10"));
         let show = show.map(str::to_string);
-        let community = community_of(&group, name);
+        let community = teams.as_ref().and_then(|(_, t)| t.clone()).or_else(|| community_of(&group, name));
         return Info { community, quality, source, codec, group, show, season, seasons, episodes, dubbed, languages, multi, ten_bit, dolby_vision, hdr10, encoded };
     }
     // (an episode without a season read in a season's name is a number of the show's name:
@@ -673,7 +697,7 @@ pub fn read_for(name: &str, show: Option<&str>, titles: &[String]) -> Info {
     let dolby_vision = has("dv") || has("dovi") || has("dolbyvision") || pair("dolby", "vision");
     let hdr10 = has("hdr") || w.iter().any(|y| y.starts_with("hdr10"));
     let seasons = None;
-    let community = community_of(&group, name);
+    let community = teams.as_ref().and_then(|(_, t)| t.clone()).or_else(|| community_of(&group, name));
     Info { community, quality, source, codec, group, show, season, seasons, episodes, dubbed, languages, multi, ten_bit, dolby_vision, hdr10, encoded }
 }
 
@@ -2226,7 +2250,13 @@ mod cut_names {
         // what uploaders add after the group; a group in a bracket at the end
         assert_eq!(read("Show.S01E02.1080p.WEB.H264-NTb-Obfuscated").group.as_deref(), Some("NTb"));
         assert_eq!(read("Show.S01E02.1080p.WEB.H264-FLUX-postbot.mkv").group.as_deref(), Some("FLUX"));
-        assert_eq!(read("Orphan Black (2013) Season 4 S04 + Extras (1080p BluRay x265 HEVC 10bit AAC 5 1 English+German RCVR) [QxR]").group.as_deref(), Some("QxR"));
+        // an encoder of a team: the encoder the group, the team beside it
+        let i = read("Orphan Black (2013) Season 4 S04 + Extras (1080p BluRay x265 HEVC 10bit AAC 5 1 English+German RCVR) [QxR]");
+        assert_eq!((i.group.as_deref(), i.community.as_deref()), (Some("RCVR"), Some("QxR")));
+        let i = read("Show S05 (1080p BluRay x265 HEVC 10bit AAC 5.1 Kira [SEV]");
+        assert_eq!((i.group.as_deref(), i.community.as_deref()), (Some("Kira"), Some("SEV")));
+        let i = read("Show S01 (1080p BluRay x265 HEVC 10bit AAC 5.1) [QxR]");
+        assert_eq!((i.group.as_deref(), i.community), (Some("QxR"), None));
         assert_eq!(read("Show S01E02 1080p WEB H264 [eztv]").group, None);
         assert_eq!(read("Show S01E02 WEB H264 [1080p]").group, None);
         // a checksum is no group; a group after a dash with spaces, or with a dash after it
@@ -2244,7 +2274,8 @@ mod cut_names {
         // checked against 8,198 names labelled by hand: a word after what a release is, the team
         // of an encoder (as Sonarr), a short bracket with a dash, notes and tags after the group
         assert_eq!(read("Yellowstone (2018) Season 5 S05 (1080p AMZN WEB-DL x265 HEVC 10bit DDP5.1 Vyndros)").group.as_deref(), Some("Vyndros"));
-        assert_eq!(read("The Mandalorian (2019) Season 01 S01 (1080p WEBRip x265 HEVC 10bit AAC 5 1 Joy) [UTR]").group.as_deref(), Some("UTR"));
+        let i = read("The Mandalorian (2019) Season 01 S01 (1080p WEBRip x265 HEVC 10bit AAC 5 1 Joy) [UTR]");
+        assert_eq!((i.group.as_deref(), i.community.as_deref()), (Some("Joy"), Some("UTR")));
         assert_eq!(read("Devs Season 1 Episode 2 H265 1080p WEBRip EzzRips").group.as_deref(), Some("EzzRips"));
         assert_eq!(read("Drelich S01E07 PL 1080p WEB-DL H.264 AL3X [R68].mp4").group.as_deref(), Some("AL3X"));
         assert_eq!(read("Drelich (2025) S01E07 [POLISH.720p.edition-WEB-DL.H265.DarK] [Lektor PL] [mkv] [FIONA9]").group.as_deref(), Some("DarK"));
