@@ -167,18 +167,21 @@ fn bracket_group(name: &str) -> Option<String> {
 }
 
 /// Who signed a release at the end of its name, as many do (Italian ones most): "by Morpheus",
-/// "by.IperB.mkv", "byMe7alh [MIRCrew]", "[…]By GiuseppeTnT Littlelinx", "By IGM+GiuseppeTnT"
+/// "by.IperB.mkv", "by-Name", "by_Name", "byMe7alh [MIRCrew]", "[…]By GiuseppeTnT Littlelinx", "By IGM+GiuseppeTnT"
 /// (the first). After it at most a word, a bracket and the extension; "by" so written (not
 /// "-BYOR", a group), and not in the middle of an episode's title ("Blinded by Blue Lights").
 fn signed_group(name: &str) -> Option<String> {
     static SIGNED: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?:^|[\s.\[\]()])[bB]y(?:[\s.]+([A-Za-z0-9]+)|([A-Z0-9][A-Za-z0-9]*))(?:[\s.+]+[A-Za-z0-9]+)?(?:\s*\[[^\]]*\])?(?:\.(?:mkv|mp4|avi))?\s*$").unwrap()
+        regex::Regex::new(r"(?:^|[\s.\[\]()])[bB]y(?:[\s._-]+([A-Za-z0-9]+)|([A-Z0-9][A-Za-z0-9]*))(?:[\s.+]+[A-Za-z0-9]+)?(?:\s*\[[^\]]*\])?(?:\.(?:mkv|mp4|avi))?\s*$").unwrap()
     });
     // (something of a release before it: a quality, a codec, a source, its language, a bracket;
     // else the end of a title: "Stand by Me")
     static TECH: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"(?i)\b(?:\d{3,4}p|[hx][ .]?26[45]|hevc|xvid|web\w*|\w*mux|dvdrip|bdrip|bluray|hdtv|sub|subs|ita|eng|multi|dub)\b|[\[\]]").unwrap()
     });
+    // (underscores as spaces: "x264_by_Name")
+    let name = name.replace('_', " ");
+    let name = name.as_str();
     let c = SIGNED.captures(name.trim())?;
     let at = c.get(0)?.start();
     TECH.is_match(&name.trim()[..at + 1]).then_some(())?;
@@ -1899,6 +1902,9 @@ mod cut_names {
         assert_eq!(read("11 22 63 S01e04[Mux - 720p - H264 - Ita Eng Ac3 - Sub Ita Eng]by GiuseppeTnT Littlelinx").group.as_deref(), Some("GiuseppeTnT"));
         assert_eq!(read("Orphan Black S02e04[BDmux - 720p - H264 - Ita Eng Ac3 - Sub Ita Eng]By IGM+GiuseppeTnT").group.as_deref(), Some("IGM"));
         assert_eq!(read("Lost.S05E05.sub.ita.by.ro579").group.as_deref(), Some("ro579"));
+        assert_eq!(read("Show S01E02 720p x264 by-Name").group.as_deref(), Some("Name"));
+        assert_eq!(read("Show S01E02 720p x264 by - Name").group.as_deref(), Some("Name"));
+        assert_eq!(read("Show_S01E02_720p_x264_by_Name").group.as_deref(), Some("Name"));
         // not a signature: a group after a dash, an episode's title
         assert_eq!(read("House.Of.The.Dragon.S03E07.MULTi.1080p.HMAX.WEB.SDR.H265-BYOR").group.as_deref(), Some("BYOR"));
         assert_eq!(read("Orphan Black S02E04 Governed as It Were by Chance 1080p NF WEB-DL DD 5 1 H 264-playWEB").group.as_deref(), Some("playWEB"));
