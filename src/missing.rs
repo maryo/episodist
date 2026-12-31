@@ -450,12 +450,12 @@ pub struct MissingEpisode {
     pub runtime: Option<u32>,
 }
 
-/// How long an episode plays (minutes): a TV channel's shows say their slot, adverts in it (60 for
-/// about 43 played): a whole slot (30, 60, 90 minutes) of a channel's show counted as 3/4 of it.
-/// (A streaming service's say what plays.)
+/// How long an episode plays (minutes): a TV channel's shows say their slot (60 for about 42
+/// played with adverts, 52 without them): a whole slot (30, 60, 90 minutes) of a channel's show
+/// counted as 5/6 of it (50 of 60). (A streaming service's say what plays.)
 pub fn played(show: &crate::tvmaze::Show, minutes: u32) -> u32 {
     if show.network.is_some() && show.web_channel.is_none() && minutes >= 30 && minutes.is_multiple_of(30) {
-        minutes * 3 / 4
+        minutes * 5 / 6
     } else {
         minutes
     }
