@@ -3239,7 +3239,7 @@ impl RenameWindow {
                 None => tr("Na tomto počítači nenalezen. Jinde zadejte jeho adresu a klíč.", "Not found on this computer; elsewhere give its address and key.").to_string(),
                 Some(p) => {
                     let place = if p.found && t.prowlarr_url.as_deref().is_none_or(|u| u.trim().is_empty()) { tr("Na tomto počítači", "On this computer") } else { tr("Zadaný ručně", "Set by hand") };
-                    match p.indexers() {
+                    match p.indexers().map(|i| i.len()) {
                         Ok(0) => format!("{place}: {}", tr("nemá zapnuté žádné zdroje (Indexers), přidejte je v rozhraní Prowlarru", "no sources (Indexers) on, add them in its window")),
                         Ok(n) => format!("{place}: {n} {}", if n == 1 { tr("zdroj", "source") } else if (2..=4).contains(&n) { tr("zdroje", "sources") } else { tr("zdrojů", "sources") }),
                         Err(e) => format!("{place}: {}", note_text(&format!("{e:#}"))),

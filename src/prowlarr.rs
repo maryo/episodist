@@ -120,22 +120,48 @@ pub fn find(url: Option<&str>, key: Option<&str>) -> Option<Prowlarr> {
     Some(p)
 }
 
-/// The queries for Prowlarr's search API: the name, then an ID and the numbers as Prowlarr reads
-/// them out of it ("Supacell{ImdbId:tt…}{Season:01}{Episode:03}"): by the IMDb ID when there is
-/// one, else by TVDB's, else TVmaze's (one ID a query: an indexer that does not know one of the
-/// IDs asked finds nothing at all, even by another it knows); the name alone when none is known.
-pub fn queries(w: &Wanted) -> Vec<String> {
+/// One of Prowlarr's indexers (the sources it searches).
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct Indexer {
+    pub id: i64,
+    pub enable: bool,
+    #[serde(default)]
+    pub capabilities: Capabilities,
+}
+
+/// What an indexer can search shows by ("q", "season", "ep", "imdbId"…).
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Capabilities {
+    #[serde(default)]
+    pub tv_search_params: Vec<String>,
+}
+
+/// The queries for Prowlarr's search API and the indexers to ask each of. The numbers go as
+/// Prowlarr reads them ("{ImdbId:tt…}{Season:01}{Episode:03}"). An indexer is asked by the first
+/// ID it knows, without the name (it would only narrow the search: shows have other names
+/// elsewhere); one that knows none by the name (Prowlarr skips it when an ID is asked).
+pub fn queries(w: &Wanted, indexers: &[Indexer]) -> Vec<(String, Vec<i64>)> {
     let mut numbers = format!("{{Season:{:02}}}", w.season);
     if let Some(e) = w.episode {
         numbers.push_str(&format!("{{Episode:{e:02}}}"));
     }
-    let id = match (w.imdb.filter(|i| i.starts_with("tt")), w.tvdb, w.tvmaze) {
-        (Some(i), _, _) => format!("{{ImdbId:{i}}}"),
-        (None, Some(t), _) => format!("{{TvdbId:{t}}}"),
-        (None, None, Some(t)) => format!("{{TvMazeId:{t}}}"),
-        _ => String::new(),
-    };
-    vec![format!("{}{id}{numbers}", w.show)]
+    let ids = [
+        ("imdbId", w.imdb.filter(|i| i.starts_with("tt")).map(|i| format!("{{ImdbId:{i}}}"))),
+        ("tvdbId", w.tvdb.map(|t| format!("{{TvdbId:{t}}}"))),
+        ("tvMazeId", w.tvmaze.map(|t| format!("{{TvMazeId:{t}}}"))),
+    ];
+    let mut out: Vec<(String, Vec<i64>)> = Vec::new();
+    for i in indexers.iter().filter(|i| i.enable) {
+        let knows = |param: &str| i.capabilities.tv_search_params.iter().any(|p| p.eq_ignore_ascii_case(param));
+        let by = ids.iter().filter(|(param, _)| knows(param)).find_map(|(_, id)| id.as_deref()).unwrap_or(w.show);
+        let query = format!("{by}{numbers}");
+        match out.iter_mut().find(|(q, _)| *q == query) {
+            Some((_, asked)) => asked.push(i.id),
+            None => out.push((query, vec![i.id])),
+        }
+    }
+    out
 }
 
 impl Prowlarr {
@@ -154,37 +180,34 @@ impl Prowlarr {
         }
     }
 
-    /// How many of its indexers (the sources it searches) are on.
-    pub fn indexers(&self) -> Result<usize> {
-        #[derive(serde::Deserialize)]
-        struct Indexer {
-            enable: bool,
-        }
-        let list: Vec<Indexer> = match Self::agent().get(&format!("{}/api/v1/indexer", self.url)).set("X-Api-Key", &self.key).call() {
+    /// Its indexers that are on.
+    pub fn indexers(&self) -> Result<Vec<Indexer>> {
+        let mut list: Vec<Indexer> = match Self::agent().get(&format!("{}/api/v1/indexer", self.url)).set("X-Api-Key", &self.key).call() {
             Ok(r) => r.into_json()?,
             Err(ureq::Error::Status(401, _)) => bail!("Prowlarr refused the API key"),
             Err(ureq::Error::Status(code, _)) => bail!("Prowlarr answered {code}"),
             Err(e) => return Err(anyhow::Error::new(e)).with_context(|| format!("Prowlarr does not answer at {}", self.url)),
         };
-        Ok(list.iter().filter(|i| i.enable).count())
+        list.retain(|i| i.enable);
+        Ok(list)
     }
 
     /// Searches all of Prowlarr's indexers: `kind` "tvsearch" (with `query`'s IDs and numbers)
     /// or "search" (text). Torrents only (Usenet results left out), most seeders first.
     pub fn search(&self, query: &str, kind: &str) -> Result<Vec<Release>> {
-        self.search_in(query, kind, None, 5)
+        self.search_in(query, kind, &[], None, 5)
     }
 
     /// Page after page while they come full, `pages` at most (a source that sorts by seeders: a
     /// page that ends with no seeders ends the search, what comes after is of no use); with `show`, so does a page with no release of it
-    /// (a text search finds other shows too)
-    fn search_in(&self, query: &str, kind: &str, show: Option<&str>, pages: usize) -> Result<Vec<Release>> {
+    /// (a text search finds other shows too). `indexers`: only these asked (none: all).
+    fn search_in(&self, query: &str, kind: &str, indexers: &[i64], show: Option<&str>, pages: usize) -> Result<Vec<Release>> {
         let show = show.map(crate::naming::norm);
         let of_show = |r: &Release| show.as_ref().is_none_or(|s| crate::naming::norm(&r.title).starts_with(s.as_str()));
         const PAGE: usize = 100;
         let mut list: Vec<Release> = Vec::new();
         for page in 0..pages {
-            let got = self.search_page(query, kind, page * PAGE, PAGE)?;
+            let got = self.search_page(query, kind, indexers, page * PAGE, PAGE)?;
             let full = got.len() >= PAGE;
             let dead = got.last().is_some_and(|r| r.seeders.is_some_and(|s| s <= 0)) || !got.iter().any(&of_show);
             let before = list.len();
@@ -203,8 +226,8 @@ impl Prowlarr {
         Ok(list)
     }
 
-    fn search_page(&self, query: &str, kind: &str, offset: usize, limit: usize) -> Result<Vec<Release>> {
-        let r = Self::agent()
+    fn search_page(&self, query: &str, kind: &str, indexers: &[i64], offset: usize, limit: usize) -> Result<Vec<Release>> {
+        let mut r = Self::agent()
             .get(&format!("{}/api/v1/search", self.url))
             .set("X-Api-Key", &self.key)
             .query("query", query)
@@ -212,9 +235,11 @@ impl Prowlarr {
             // TV (5000 and its subcategories)
             .query("categories", "5000")
             .query("limit", &limit.to_string())
-            .query("offset", &offset.to_string())
-            .call();
-        let r = match r {
+            .query("offset", &offset.to_string());
+        for i in indexers {
+            r = r.query("indexerIds", &i.to_string());
+        }
+        let r = match r.call() {
             Ok(r) => r,
             Err(ureq::Error::Status(401, _)) => bail!("Prowlarr refused the API key"),
             Err(ureq::Error::Status(code, resp)) => {
@@ -226,8 +251,8 @@ impl Prowlarr {
         r.into_json().context("cannot read Prowlarr's answer")
     }
 
-    /// An episode (or a whole season): by name with the show's ID and the numbers, else by the
-    /// season's text. Each release once.
+    /// An episode (or a whole season): by the show's ID and the numbers (by its name where the ID
+    /// is not known), else by the season's text. Each release once.
     pub fn find_episode(&self, w: &Wanted) -> Result<Vec<Release>> {
         let mut found = Vec::new();
         let add = |list: Vec<Release>, found: &mut Vec<Release>| {
@@ -242,15 +267,15 @@ impl Prowlarr {
             }
         };
         let mut ids = 0;
-        for q in queries(w) {
-            let list = self.search(&q, "tvsearch")?;
+        for (q, indexers) in queries(w, &self.indexers()?) {
+            let list = self.search_in(&q, "tvsearch", &indexers, None, 5)?;
             ids += list.len();
             add(list, &mut found);
         }
         // by text ("Show S01") only when the IDs found nothing (no ID, or a source that does not
         // search by them); an episode out of it as Episodist reads names ("S01 E03", "1x03"…)
         if ids == 0 {
-            let season = self.search_in(&format!("{} S{:02}", w.show, w.season), "search", Some(w.show), 5)?;
+            let season = self.search_in(&format!("{} S{:02}", w.show, w.season), "search", &[], Some(w.show), 5)?;
             match w.episode {
                 None => add(season, &mut found),
                 Some(episode) => add(of_episode(season, w.show, w.season, episode), &mut found),
@@ -310,12 +335,21 @@ mod tests {
     }
 
     #[test]
-    fn query_with_ids() {
-        let w = Wanted { show: "Supacell", imdb: Some("tt14966898"), tvdb: Some(372151), tvmaze: Some(60521), season: 1, episode: Some(3) };
-        assert_eq!(queries(&w), ["Supacell{ImdbId:tt14966898}{Season:01}{Episode:03}"]);
-        let no_imdb = Wanted { imdb: None, ..w };
-        assert_eq!(queries(&no_imdb), ["Supacell{TvdbId:372151}{Season:01}{Episode:03}"]);
-        let season = Wanted { show: "Supacell", imdb: None, tvdb: None, tvmaze: None, season: 2, episode: None };
-        assert_eq!(queries(&season), ["Supacell{Season:02}"]);
+    fn query_by_what_an_indexer_knows() {
+        // (as Prowlarr's API says them)
+        let indexers: Vec<Indexer> = serde_json::from_str(
+            r#"[{"id":1,"enable":true,"capabilities":{"tvSearchParams":["q","season","ep","imdbId"]}},
+                {"id":2,"enable":true,"capabilities":{"tvSearchParams":["q","season","ep"]}},
+                {"id":3,"enable":true,"capabilities":{"tvSearchParams":["q","tvdbId","imdbId"]}},
+                {"id":4,"enable":true,"capabilities":{"tvSearchParams":["q","tvdbId"]}},
+                {"id":5,"enable":false,"capabilities":{"tvSearchParams":["q"]}},
+                {"id":6,"enable":true}]"#,
+        )
+        .unwrap();
+        let asked = |w: &Wanted| queries(w, &indexers).into_iter().map(|(q, i)| format!("{q} {i:?}")).collect::<Vec<_>>();
+        let w = Wanted { show: "Gomorra: La Serie", imdb: Some("tt2049116"), tvdb: Some(281109), tvmaze: Some(1), season: 5, episode: None };
+        assert_eq!(asked(&w), ["{ImdbId:tt2049116}{Season:05} [1, 3]", "Gomorra: La Serie{Season:05} [2, 6]", "{TvdbId:281109}{Season:05} [4]"]);
+        let episode = Wanted { imdb: None, episode: Some(3), ..w };
+        assert_eq!(asked(&episode), ["Gomorra: La Serie{Season:05}{Episode:03} [1, 2, 6]", "{TvdbId:281109}{Season:05}{Episode:03} [3, 4]"]);
     }
 }

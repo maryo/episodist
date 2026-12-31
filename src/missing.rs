@@ -293,7 +293,7 @@ pub fn search_seasons(
                 continue;
             };
             // its sources: none set up, nothing can be found (said once, the first season)
-            match sources.get_or_insert_with(|| p.indexers().map_err(|e| format!("{e:#}"))) {
+            match sources.get_or_insert_with(|| p.indexers().map(|i| i.len()).map_err(|e| format!("{e:#}"))) {
                 Ok(0) => {
                     tell(season, SeasonSearch::Failed("Prowlarr has no sources (Indexers) on: add them in its window.".into()));
                     continue;
