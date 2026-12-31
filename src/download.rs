@@ -59,15 +59,11 @@ pub struct Wanted {
 }
 
 /// How a download is going (for the window or a terminal).
-/// What was done for a piece the start of an episode waits for, held up.
+/// A piece the start of an episode waits for: watched, or told in the log as held up (when).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Hold {
-    /// waited for, nothing done yet
     Watched,
-    /// asked of the fastest peers too (since when)
-    Fastest(Instant),
-    /// the top level, every peer asked (since when)
-    Top(Instant),
+    Told(Instant),
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -1491,39 +1487,23 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
             // (pieces there now, or no longer waited for: back to as they were)
             stuck.retain(|p, (_, hold, _)| {
                 let keep = waiting.contains(p);
-                if !keep && *hold != Hold::Watched {
-                    let _ = handle.reset_piece_deadline(*p);
-                }
+                let _ = hold;
                 keep
             });
             for p in waiting {
                 let entry = stuck.entry(p).or_insert((Instant::now(), Hold::Watched, come));
                 let (since, hold, then) = *entry;
                 let held = since.elapsed();
+                // (only told: deadlines and the top level for it threw libtorrent off, seeds went;
+                // in order only over the current episode, its pieces come first by themselves)
                 let next = match hold {
                     Hold::Watched if held >= Duration::from_secs(30) || come - then >= 100_000_000 => {
-                        crate::log(&format!("download: piece {p} held up ({} s, {} MB came past it): asked of the fastest peers", held.as_secs(), (come - then) / 1_000_000));
-                        let _ = handle.set_piece_deadline(p, 0, false);
-                        Some(Hold::Fastest(Instant::now()))
+                        crate::log(&format!("download: piece {p} held up ({} s, {} MB came past it)", held.as_secs(), (come - then) / 1_000_000));
+                        Some(Hold::Told(Instant::now()))
                     }
-                    Hold::Fastest(at) if at.elapsed() >= Duration::from_secs(10) => {
-                        crate::log(&format!("download: piece {p} still held up ({} s): the top level, every peer asked", held.as_secs()));
-                        let _ = handle.set_piece_priority(p, 7);
-                        Some(Hold::Top(Instant::now()))
-                    }
-                    Hold::Top(at) if at.elapsed() >= Duration::from_secs(20) => {
-                        crate::log(&format!("download: piece {p} still held up ({} s): asked anew", held.as_secs()));
-                        let _ = handle.reset_piece_deadline(p);
-                        let _ = handle.set_piece_deadline(p, 0, false);
-                        let _ = handle.set_piece_priority(p, 7);
-                        Some(Hold::Top(Instant::now()))
-                    }
-                    // (the files' levels set again put it back: the top again)
-                    Hold::Top(_) => {
-                        if handle.piece_priority(p).unwrap_or(7) != 7 {
-                            let _ = handle.set_piece_priority(p, 7);
-                        }
-                        None
+                    Hold::Told(at) if at.elapsed() >= Duration::from_secs(60) => {
+                        crate::log(&format!("download: piece {p} still held up ({} s)", held.as_secs()));
+                        Some(Hold::Told(Instant::now()))
                     }
                     _ => None,
                 };
