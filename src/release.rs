@@ -168,7 +168,7 @@ fn bracket_group(name: &str) -> Option<String> {
 
 /// Words of what a release is (not of a title): a quality, a codec, a source, its sound, its
 /// language and subtitles.
-const TECH_WORDS: &str = r"\d{3,4}[pi]|4k|uhd|[hx][ .]?26[45]|hevc|avc|av1|xvid|divx|web|web-?dl|webrip|(?:web|dl|bd|dvd)?mux|(?:web-?)?(?:dl|bd|br|dvd|hd|hdtv|tv|sat|cam|ts|vhs)?rip|bluray|blu-ray|hdtv|dvd|sub|subs|multisubs?|ita|eng|multi|dual|dub|aac\w*|e?ac3|dts\w*|ddp?(?:\d[\d.]*)?|dd\+|truehd|atmos|flac|mp3|opus|\d{1,2}bit|hdr\w*|dv|sdr|vost\w*|subfrench|lektor|napisy\w*|dubb?pl";
+const TECH_WORDS: &str = r"\d{3,4}[pi]|4k|uhd|[hx][ .]?26[45]|hevc|avc|av1|xvid|divx|web|web-?dl|webrip|(?:web|dl|bd|dvd)?mux|(?:web-?)?(?:dl|bd|br|dvd|hd|hdtv|tv|sat|cam|ts|vhs)?rip|bluray|blu-ray|hdtv|dvd|[a-z]?subs?|multi-?subs?|ita|eng|multi|dual|dub|aac\w*|e?ac3|dts\w*|ddp?(?:\d[\d.]*)?|dd\+|truehd|atmos|flac|mp3|opus|\d{1,2}[- ]?bits?|hdr\w*|dv|sdr|vost\w*|subfrench|lektor|napisy\w*|dubb?pl";
 
 /// Something of a release in a name (not of a title): one of its words, or a bracket.
 static TECH: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(&format!(r"(?i)\b(?:{TECH_WORDS})\b|[\[\]]")).unwrap());
@@ -179,20 +179,41 @@ static TECH: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(&format
 /// that belongs to the one before ("WEB-DL", "DTS-HD", "AAC-EN"), what stands for no group
 /// ("Anonymous"), an extension.
 fn not_a_group(g: &str) -> bool {
-    static WORD: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(&format!(r"(?i)^(?:{TECH_WORDS})$")).unwrap());
-    WORD.is_match(g) || not_a_group_after_dash(g)
+    tech_word(g) || tech_word(g.split(' ').next().unwrap_or(g)) || not_a_group_after_dash(g)
 }
 
-/// What is never a group after a dash (`not_a_group` but the words of what a release is: after
-/// a dash some groups are named so, "x265-HEVC").
+/// A word of what a release is ("1080p", "HEVC", "MultiSubs").
+fn tech_word(w: &str) -> bool {
+    static WORD: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(&format!(r"(?i)^(?:{TECH_WORDS})$")).unwrap());
+    WORD.is_match(w)
+}
+
+/// What is never a group after a dash: `not_a_group` but a group named as a word of what a
+/// release is ("x265-HEVC").
 fn not_a_group_after_dash(g: &str) -> bool {
+    const NAMED_SO: &[&str] = &["hevc"];
+    // (said where a group would be, yet none: a language, a service, what describes the release,
+    // what stands for no group)
     const OTHERS: &[&str] = &[
-        "dl", "hd", "ma", "x", "es", "en", "cat", "ger", "fra", "fre", "pl", "bit", "rip", "audio", "mkv", "mp4", "avi", "complete", "final", "proper", "repack",
-        "internal", "extended", "anonymous", "nogroup", "unknown",
+        "dl", "hd", "sd", "fhd", "ma", "x", "es", "en", "cat", "ger", "fra", "fre", "pl", "ru", "bit", "rip", "audio", "mkv", "mp4", "avi", "the", "anonymous", "nogroup", "notag", "nogrp", "ngrp", "unknown", "uploader",
+        "castellano", "latino", "espanol", "español", "dubbed", "netflix", "amazon", "amzn", "nf", "dsnp", "disney", "hmax", "hbo", "atvp", "appletv", "hulu",
+        "crunchyroll", "skyshowtime", "paramount", "peacock",
     ];
     let lower = g.to_lowercase();
     let first = g.split(' ').next().unwrap_or(g);
-    OTHERS.contains(&lower.as_str())
+    let first_lower = first.to_lowercase();
+    static SIZE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)^\d+(?:[.,]\d+)?\s?(?:[kmg]i?b)$").unwrap());
+    if NAMED_SO.contains(&lower.as_str()) {
+        return false;
+    }
+    (first != g && tech_word(first))
+        || OTHERS.contains(&lower.as_str())
+        || OTHERS.contains(&first_lower.as_str())
+        || DESCRIPTIONS.contains(&lower.as_str())
+        || SITES.contains(&first_lower.as_str())
+        || LANGUAGE_WORDS.iter().any(|(w, _)| *w == lower)
+        || g.chars().count() == 1
+        || SIZE.is_match(g)
         || SITES.contains(&lower.as_str())
         || EPISODE_MARK.is_match(first)
         || g.chars().all(|c| c.is_ascii_digit())
@@ -271,11 +292,16 @@ fn signed(name: &str) -> Option<(String, Option<String>)> {
     Some((g, community))
 }
 
+/// What describes a release, said at the end of its name after its group ("REPACK", "Final"):
+/// left out there, and never a group.
+const DESCRIPTIONS: &[&str] = &["complete", "final", "proper", "repack", "internal", "extended", "special", "batch"];
+
 /// A name without what describes the release said at its end, after the group or who signed it
 /// ("by Fratposa - Complete Season", "x264-NTb [COMPLETE SERIES]", "-FLUX REPACK"): no group.
 fn without_description(name: &str) -> String {
     static DESCRIBED: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?i)\s*[-–]?\s*(?:\[\s*(?:WORDS)\s*\]|\(\s*(?:WORDS)\s*\)|(?:WORDS))\s*$".replace("WORDS", r"complete(?:\s+(?:season|series))?|(?:full\s+)?season(?:\s*\d{1,2})?|series|final|repack|proper|internal").as_str()).unwrap()
+        let words = format!(r"complete(?:\s+(?:season|series))?|(?:full\s+)?season(?:\s*\d{{1,2}})?|series|{}", DESCRIPTIONS.join("|"));
+        regex::Regex::new(&r"(?i)\s*[-–]?\s*(?:\[\s*(?:WORDS)\s*\]|\(\s*(?:WORDS)\s*\)|(?:WORDS))\s*$".replace("WORDS", &words)).unwrap()
     });
     let mut name = name.trim().to_string();
     while let Some(m) = DESCRIBED.find(&name).filter(|m| m.start() > 0) {
@@ -296,7 +322,7 @@ const SITES: &[&str] = &["eztv", "eztvx", "ettv", "rartv", "rarbg", "vtv", "tgx"
 /// Groups known to release TV shows, as they write their names (to tell them in a name that lost
 /// its dash, wherever they stand in it; any case: the episode's title is cut out first).
 const KNOWN_GROUPS: &[&str] = &[
-    "NTb", "FLUX", "CAKES", "EDITH", "SMURF", "NOGRP", "KiNGS", "SuccessfulCrab", "MeGusta", "ELiTE", "GalaxyTV", "ION10", "TEPES", "BLOOM",
+    "NTb", "FLUX", "CAKES", "EDITH", "SMURF", "KiNGS", "SuccessfulCrab", "MeGusta", "ELiTE", "GalaxyTV", "ION10", "TEPES", "BLOOM",
     "SYNCOPY", "HONE", "KOGi", "PECULATE", "NTG", "CasStudio", "RTN", "SiGMA", "PSA", "QxR", "DEPTH", "ROVERS", "DEMAND", "KILLERS", "FLEET",
     "AVS", "SVA", "LOL", "DIMENSION", "FUM", "TBS", "KOMPOST", "playWEB", "GGEZ", "GGWP", "APEX", "MIXED", "CtrlHD", "EbP", "CRiSC", "TRiPS",
     "CAFFEiNE", "DEFLATE", "TOMMY", "MZABI", "BAE", "STRiFE", "TiMELORDS", "HiQVE", "NAISU", "ViSUM", "DEFiNE", "AMIABLE", "SPARKS",
@@ -435,7 +461,7 @@ pub fn read_for(name: &str, show: Option<&str>, titles: &[String]) -> Info {
         None
     };
     // (a group of two words, the second short and in capitals: "MeM GP")
-    static GROUP: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"-([A-Za-z0-9]+(?:[ .][A-Z]{1,3})?)\s*(?:\[[^\]]*\]|\([^)]*\))?\s*(?:\.(?:mkv|mp4|avi))?\s*$").unwrap());
+    static GROUP: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"-([A-Za-z0-9]+(?:[ .][A-Z]{1,3})?)(?:\s*(?:\[[^\]]*\]|\([^)]*\)))*\s*(?:\.(?:mkv|mp4|avi))?\s*$").unwrap());
     // (a name cut off inside a bracket at its end: "x264-DEPTH [Season 4 Four Complete")
     static CUT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\s*[\[(][^\])]*$").unwrap());
     let whole = CUT.replace(name.trim(), "");
@@ -459,10 +485,18 @@ pub fn read_for(name: &str, show: Option<&str>, titles: &[String]) -> Info {
             break;
         }
     }
+    static RAWS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"[\s-]([A-Za-z0-9]+)$").unwrap());
+    let whole = whole.trim().to_string();
     let group = GROUP
-        .captures(whole.trim())
-        // ("MeM.GP" as "MeM GP"; an extension in capitals no word of it: "-NTb.MKV")
+        .captures(&whole)
+        // ("MeM.GP" as "MeM GP"; an extension in capitals no word of it: "-NTb.MKV"; anime's
+        // "-Tsundere-Raws" two words)
         .map(|c| {
+            if c[1].eq_ignore_ascii_case("raws")
+                && let Some(before) = RAWS.captures(&whole[..c.get(0).map_or(0, |m| m.start())])
+            {
+                return format!("{}-{}", &before[1], &c[1]);
+            }
             let g = c[1].replace('.', " ");
             match g.rsplit_once(' ') {
                 Some((first, ext)) if ["MKV", "AVI", "MP4"].contains(&ext) => first.to_string(),
@@ -471,7 +505,7 @@ pub fn read_for(name: &str, show: Option<&str>, titles: &[String]) -> Info {
         })
         // (nothing that is no group, "WEB-DL", "S01E01-S02E05"; but RARBG, a site's tag: it
         // released its own x265 encodes as a group, "x265-RARBG")
-        .filter(|g| g.eq_ignore_ascii_case("rarbg") || !not_a_group_after_dash(g))
+        .filter(|g| g.eq_ignore_ascii_case("rarbg") || !not_a_group_after_dash(g) && (!tech_word(g) || ["hevc"].contains(&g.to_lowercase().as_str())))
         // (a known group is sure; a bracket at the end may be some site's or uploader's tag)
         .or_else(|| known_group(&whole, titles))
         .or_else(|| signed_group(&whole))
@@ -1571,9 +1605,9 @@ mod tests {
             other => panic!("{other:?}"),
         }
         // and the dub wins when there is one
-        let both = vec![rel("Show.S01E01.1080p.WEB-DL.H265-NTb", 1500, 99), rel("Show.S01E01.GERMAN.1080p.WEB.H265-DUB", 1500, 5)];
+        let both = vec![rel("Show.S01E01.1080p.WEB-DL.H265-NTb", 1500, 99), rel("Show.S01E01.GERMAN.1080p.WEB.H265-Dubber", 1500, 5)];
         match choose(&both, "Show", en, 1, &[1], &german, None) {
-            Choice::Picked { episodes, .. } => assert_eq!(episodes[0].1.info.group.as_deref(), Some("DUB")),
+            Choice::Picked { episodes, .. } => assert_eq!(episodes[0].1.info.group.as_deref(), Some("Dubber")),
             other => panic!("{other:?}"),
         }
     }
@@ -1648,33 +1682,33 @@ mod tests {
         let prefs = Prefs { codecs: vec!["H.264".into(), "H.265".into(), "AV1".into()], ..Prefs::default() };
         // H.264 that comes beats H.265 with many more seeders (both as good a picture: the H.265
         // smaller, as it needs fewer bits)
-        let found = vec![rel("Show.S01E02.1080p.WEB-DL.H264-A", 1500, 4), rel("Show.S01E02.1080p.WEB-DL.H265-B", 900, 200)];
+        let found = vec![rel("Show.S01E02.1080p.WEB-DL.H264-GrpA", 1500, 4), rel("Show.S01E02.1080p.WEB-DL.H265-GrpB", 900, 200)];
         let pick = |found: &[Release]| match choose(found, "Show", Some("English"), 1, &[2], &prefs, None) {
             Choice::Picked { episodes, .. } => episodes[0].1.info.group.clone().unwrap(),
             other => panic!("{other:?}"),
         };
-        assert_eq!(pick(&found), "A");
+        assert_eq!(pick(&found), "GrpA");
         // H.264 hardly anybody has: the H.265 that comes
-        let found = vec![rel("Show.S01E02.1080p.WEB-DL.H264-A", 1500, 1), rel("Show.S01E02.1080p.WEB-DL.H265-B", 1500, 200)];
-        assert_eq!(pick(&found), "B");
+        let found = vec![rel("Show.S01E02.1080p.WEB-DL.H264-GrpA", 1500, 1), rel("Show.S01E02.1080p.WEB-DL.H265-GrpB", 1500, 200)];
+        assert_eq!(pick(&found), "GrpB");
         // the bit depth not told apart unless listed (more seeders win)…
-        let found = vec![rel("Show.S01E02.1080p.WEB-DL.10bit.H265-C", 1500, 50), rel("Show.S01E02.1080p.WEB-DL.H265-D", 1500, 10)];
-        assert_eq!(pick(&found), "C");
+        let found = vec![rel("Show.S01E02.1080p.WEB-DL.10bit.H265-GrpC", 1500, 50), rel("Show.S01E02.1080p.WEB-DL.H265-GrpD", 1500, 10)];
+        assert_eq!(pick(&found), "GrpC");
         // the default order: newer first
-        let both = vec![rel("Show.S01E02.1080p.WEB-DL.H264-A", 1500, 40), rel("Show.S01E02.1080p.WEB-DL.H265-B", 1500, 10)];
+        let both = vec![rel("Show.S01E02.1080p.WEB-DL.H264-GrpA", 1500, 40), rel("Show.S01E02.1080p.WEB-DL.H265-GrpB", 1500, 10)];
         match choose(&both, "Show", Some("English"), 1, &[2], &Prefs::default(), None) {
-            Choice::Picked { episodes, .. } => assert_eq!(episodes[0].1.info.group.as_deref(), Some("B")),
+            Choice::Picked { episodes, .. } => assert_eq!(episodes[0].1.info.group.as_deref(), Some("GrpB")),
             other => panic!("{other:?}"),
         }
         let eight_first = Prefs { codecs: vec!["H.264".into(), "H.265 8bit".into(), "H.265 10bit".into()], ..Prefs::default() };
         match choose(&found, "Show", Some("English"), 1, &[2], &eight_first, None) {
-            Choice::Picked { episodes, .. } => assert_eq!(episodes[0].1.info.group.as_deref(), Some("D")),
+            Choice::Picked { episodes, .. } => assert_eq!(episodes[0].1.info.group.as_deref(), Some("GrpD")),
             other => panic!("{other:?}"),
         }
         // …and 10-bit first when listed so
         let tenbit_first = Prefs { codecs: vec!["H.265 10bit".into(), "H.265".into(), "H.264".into()], ..Prefs::default() };
         match choose(&found, "Show", Some("English"), 1, &[2], &tenbit_first, None) {
-            Choice::Picked { episodes, .. } => assert_eq!(episodes[0].1.info.group.as_deref(), Some("C")),
+            Choice::Picked { episodes, .. } => assert_eq!(episodes[0].1.info.group.as_deref(), Some("GrpC")),
             other => panic!("{other:?}"),
         }
     }
@@ -1687,31 +1721,31 @@ mod tests {
             Choice::Picked { episodes, doubts, .. } => (episodes[0].1.info.group.clone().unwrap(), doubts.iter().any(|d| matches!(d, Doubt::Sound { .. }))),
             other => panic!("{other:?}"),
         };
-        let sk_and_en = vec![rel("Show.S01E01.SLOVAK.1080p.WEB.H265-SK", 1500, 50), rel("Show.S01E01.1080p.WEB-DL.H265-EN", 1500, 50)];
+        let sk_and_en = vec![rel("Show.S01E01.SLOVAK.1080p.WEB.H265-SkGrp", 1500, 50), rel("Show.S01E01.1080p.WEB-DL.H265-EnGrp", 1500, 50)];
         // Slovak before the original, but not the first wanted: a doubt
-        assert_eq!(pick(&sk_and_en), ("SK".to_string(), true));
-        let with_cz = vec![rel("Show.S01E01.CZ.dabing.1080p.WEB.H265-CZ", 1500, 50), rel("Show.S01E01.SLOVAK.1080p.WEB.H265-SK", 1500, 50)];
-        assert_eq!(pick(&with_cz), ("CZ".to_string(), false));
+        assert_eq!(pick(&sk_and_en), ("SkGrp".to_string(), true));
+        let with_cz = vec![rel("Show.S01E01.CZ.dabing.1080p.WEB.H265-CzGrp", 1500, 50), rel("Show.S01E01.SLOVAK.1080p.WEB.H265-SkGrp", 1500, 50)];
+        assert_eq!(pick(&with_cz), ("CzGrp".to_string(), false));
         // the default (original): no doubt for an original one
-        assert!(matches!(choose(&[rel("Show.S01E01.1080p.WEB-DL.H265-EN", 1500, 50)], "Show", en, 1, &[1], &Prefs::default(), None), Choice::Picked { doubts, .. } if doubts.is_empty()));
+        assert!(matches!(choose(&[rel("Show.S01E01.1080p.WEB-DL.H265-EnGrp", 1500, 50)], "Show", en, 1, &[1], &Prefs::default(), None), Choice::Picked { doubts, .. } if doubts.is_empty()));
     }
 
     #[test]
     fn sure_or_not() {
         let prefs = Prefs::default();
-        let sure = vec![rel("Show.S01E02.1080p.WEB-DL.H265-A", 1500, 40)];
+        let sure = vec![rel("Show.S01E02.1080p.WEB-DL.H265-GrpA", 1500, 40)];
         assert!(matches!(choose(&sure, "Show", Some("English"), 1, &[2], &prefs, None), Choice::Picked { doubts, .. } if doubts.is_empty()));
-        let few = vec![rel("Show.S01E02.1080p.WEB-DL.H265-A", 1500, 4)];
+        let few = vec![rel("Show.S01E02.1080p.WEB-DL.H265-GrpA", 1500, 4)];
         assert!(matches!(choose(&few, "Show", Some("English"), 1, &[2], &prefs, None), Choice::Picked { doubts, .. } if matches!(doubts[0], Doubt::FewSeeders { seeders: 4, .. })));
         // a codec or source listed, though not first: no warning; one not listed: a warning
         let listed = Prefs { codecs: vec!["H.265".into(), "H.264".into()], sources: vec!["WEB-DL".into(), "WEB".into(), "WEBRip".into()], ..Prefs::default() };
         // (H.264 big enough for a good picture: no doubt about that either)
-        let second = vec![rel("Show.S01E02.1080p.WEBRip.H264-A", 3000, 40)];
+        let second = vec![rel("Show.S01E02.1080p.WEBRip.H264-GrpA", 3000, 40)];
         assert!(matches!(choose(&second, "Show", Some("English"), 1, &[2], &listed, None), Choice::Picked { doubts, .. } if doubts.is_empty()));
         let only = Prefs { codecs: vec!["H.265".into()], sources: vec!["WEB-DL".into()], ..Prefs::default() };
-        let codec = vec![rel("Show.S01E02.1080p.WEB-DL.H264-A", 1500, 40)];
+        let codec = vec![rel("Show.S01E02.1080p.WEB-DL.H264-GrpA", 1500, 40)];
         assert!(matches!(choose(&codec, "Show", Some("English"), 1, &[2], &only, None), Choice::Picked { doubts, .. } if matches!(doubts[0], Doubt::Codec { .. })));
-        let hdtv = vec![rel("Show.S01E02.1080p.HDTV.H265-A", 1500, 40)];
+        let hdtv = vec![rel("Show.S01E02.1080p.HDTV.H265-GrpA", 1500, 40)];
         assert!(matches!(choose(&hdtv, "Show", Some("English"), 1, &[2], &only, None), Choice::Picked { doubts, .. } if matches!(doubts[0], Doubt::Source { .. })));
     }
 
@@ -1727,11 +1761,11 @@ mod tests {
         let prefs = Prefs { runtime: Some(45), ranges: vec!["SDR".into(), "HDR10".into()], ..Prefs::default() };
         let found = vec![
             rel("Show.S01E01.1080p.WEB-DL.H264-POOR", 900, 90),
-            rel("Show.S01E01.2160p.WEB-DL.HDR.H265-UHD", 12000, 30),
+            rel("Show.S01E01.2160p.WEB-DL.HDR.H265-UHDGrp", 12000, 30),
             rel("Show.S01E01.2160p.WEB-DL.DV.H265-DVONLY", 12000, 30),
         ];
         let order: Vec<String> = ranked(&found, "Show", Some("English"), 1, &[1], &any_quality(&prefs)).into_iter().filter_map(|c| c.info.group).collect();
-        assert_eq!(order, vec!["UHD", "POOR", "DVONLY"]);
+        assert_eq!(order, vec!["UHDGrp", "POOR", "DVONLY"]);
         // the poor one, when taken by itself (allowed): a doubt, so asked
         assert!(matches!(choose(&found, "Show", Some("English"), 1, &[1], &prefs, None), Choice::Picked { doubts, .. } if doubts.iter().any(|d| matches!(d, Doubt::PoorPicture { .. }))));
     }
@@ -1914,13 +1948,13 @@ mod cut_names {
         // Netflix's 1080p, 1.7 GB for 45 minutes (5 Mb/s): very good, as a WEBRip of it would not be
         let web = c("Show.S01E01.1080p.NF.WEB-DL.DD5.1.H.264-playWEB", 1717);
         assert_eq!(Picture::of(web.picture_ratio(Some(45)).unwrap()), Picture::VeryGood);
-        let rip = c("Show.S01E01.1080p.WEBRip.x264-A", 1717);
+        let rip = c("Show.S01E01.1080p.WEBRip.x264-GrpA", 1717);
         assert_eq!(Picture::of(rip.picture_ratio(Some(45)).unwrap()), Picture::Good);
         // a BluRay of more bits (7 Mb/s) beats it
         // a WEBRip however big: very good at most
-        let big = c("Show.S01E01.1080p.WEBRip.x264-A", 4000);
+        let big = c("Show.S01E01.1080p.WEBRip.x264-GrpA", 4000);
         assert_eq!(Picture::of(big.picture_ratio(Some(45)).unwrap()), Picture::VeryGood);
-        let bluray = c("Show.S01E01.1080p.BluRay.x264-B", 2362);
+        let bluray = c("Show.S01E01.1080p.BluRay.x264-GrpB", 2362);
         assert!(bluray.picture_ratio(Some(45)).unwrap() > web.picture_ratio(Some(45)).unwrap());
     }
 
@@ -1932,11 +1966,11 @@ mod cut_names {
             ranked(&found, "Show", None, 1, &[1], &prefs)[0].release.title.clone()
         };
         // H.264 of four stars (7 Mb/s) before H.265 10-bit of five
-        assert_eq!(order(("Show.S01E01.1080p.BluRay.x264-A", 2362), ("Show.S01E01.1080p.BluRay.x265.10bit-B", 1900)), "Show.S01E01.1080p.BluRay.x264-A");
+        assert_eq!(order(("Show.S01E01.1080p.BluRay.x264-GrpA", 2362), ("Show.S01E01.1080p.BluRay.x265.10bit-GrpB", 1900)), "Show.S01E01.1080p.BluRay.x264-GrpA");
         // of three stars (5.5 Mb/s): the five stars first
-        assert_eq!(order(("Show.S01E01.1080p.BluRay.x264-A", 1856), ("Show.S01E01.1080p.BluRay.x265.10bit-B", 1900)), "Show.S01E01.1080p.BluRay.x265.10bit-B");
+        assert_eq!(order(("Show.S01E01.1080p.BluRay.x264-GrpA", 1856), ("Show.S01E01.1080p.BluRay.x265.10bit-GrpB", 1900)), "Show.S01E01.1080p.BluRay.x265.10bit-GrpB");
         // one codec: the better picture
-        assert_eq!(order(("Show.S01E01.1080p.BluRay.x264-A", 2362), ("Show.S01E01.1080p.BluRay.x264-B", 2900)), "Show.S01E01.1080p.BluRay.x264-B");
+        assert_eq!(order(("Show.S01E01.1080p.BluRay.x264-GrpA", 2362), ("Show.S01E01.1080p.BluRay.x264-GrpB", 2900)), "Show.S01E01.1080p.BluRay.x264-GrpB");
     }
 
     #[test]
