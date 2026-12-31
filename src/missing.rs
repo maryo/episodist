@@ -193,7 +193,31 @@ pub fn name_rest(name: &str) -> String {
             if c == '.' && !in_number { ' ' } else { c }
         })
         .collect();
-    let rest = KNOWN.replace_all(&spaced, " ");
+    // known words cut out with one space beside them (the one after, at a bracket's start or
+    // where none is before; else the one before): "[720p Ita" "[Ita", "Spa 720p]" "Spa]"
+    let spaced = SPACES.replace_all(&spaced, " ").into_owned();
+    let mut rest = String::new();
+    let mut from = 0;
+    let mut skip_space = false;
+    for m in KNOWN.find_iter(&spaced) {
+        let mut before = &spaced[from..m.start()];
+        if skip_space {
+            before = before.strip_prefix(' ').unwrap_or(before);
+        }
+        rest.push_str(before);
+        let after = spaced[m.end()..].chars().next();
+        let opened = rest.is_empty() || rest.ends_with(['[', '(']);
+        skip_space = after == Some(' ') && (opened || !rest.ends_with(' '));
+        if !skip_space && rest.ends_with(' ') {
+            rest.pop();
+        }
+        from = m.end();
+    }
+    let tail = &spaced[from..];
+    rest.push_str(if skip_space { tail.strip_prefix(' ').unwrap_or(tail) } else { tail });
+    // (brackets left with nothing in them: "[1080p]", "()")
+    static EMPTY: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\[\s*\]|\(\s*\)").unwrap());
+    let rest = EMPTY.replace_all(&rest, " ");
     let rest = SPACES.replace_all(&rest, " ");
     rest.trim_matches(|c: char| c == ' ' || c == '-' || c == '.').to_string()
 }
@@ -554,5 +578,9 @@ mod name_rest_tests {
         assert_eq!(name_rest("Tulsa King S04e10 Final Vostfr Web H264"), "Final Vostfr");
         assert_eq!(name_rest("Tulsa King S04E10 WEB-DL 1080p x264 DUAL 5.1"), "DUAL 5.1");
         assert_eq!(name_rest("Tulsa King S04E01 - E10"), "");
+        assert_eq!(name_rest("Gomorra S05e03-04 [720p Ita 5 1 Sub Eng Spa][MirCrewRelease] byMe7alh"), "[Ita 5 1 Sub Eng Spa][MirCrewRelease] byMe7alh");
+        assert_eq!(name_rest("Show S01 (1080p WEB-DL) [ x265 ]"), "");
+        // (a space on both sides of the word: one of them kept)
+        assert_eq!(name_rest("Show S01 Ita 1080p WEB Final [Eng 720p] (x264 Spa)"), "Ita Final [Eng] (Spa)");
     }
 }

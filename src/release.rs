@@ -159,6 +159,9 @@ fn words(name: &str) -> Vec<String> {
 /// other mark ("[1080p]").
 fn bracket_group(name: &str) -> Option<String> {
     static END: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\[([A-Za-z0-9]+)\]\s*(?:\.(?:mkv|mp4|avi))?\s*$").unwrap());
+    // (an uploader signed after it: "[MirCrewRelease] byMe7alh")
+    static BY: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\s+by[A-Z0-9][A-Za-z0-9]*\s*$").unwrap());
+    let name = BY.replace(name.trim(), "");
     let g = END.captures(name.trim())?[1].to_string();
     let lower = g.to_lowercase();
     let mark = lower.ends_with('p') && lower[..lower.len() - 1].chars().all(|c| c.is_ascii_digit())
@@ -1870,6 +1873,8 @@ mod cut_names {
         assert_eq!(read("Orphan Black (2013) Season 4 S04 + Extras (1080p BluRay x265 HEVC 10bit AAC 5 1 English+German RCVR) [QxR]").group.as_deref(), Some("QxR"));
         assert_eq!(read("Show S01E02 1080p WEB H264 [eztv]").group, None);
         assert_eq!(read("Show S01E02 WEB H264 [1080p]").group, None);
+        // an uploader signed after the bracket
+        assert_eq!(read("Gomorra S05e03-04 [720p Ita 5 1 Sub Eng Spa][MirCrewRelease] byMe7alh").group.as_deref(), Some("MirCrewRelease"));
         // a known group before a bracket at the end (that may be anyone's tag)
         assert_eq!(read("Show S01E02 1080p WEB H264 KILLERS [someuploader]").group.as_deref(), Some("KILLERS"));
         // after a dash, yet no group
