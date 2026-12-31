@@ -166,7 +166,7 @@ fn bracket_group(name: &str) -> Option<String> {
         return None;
     }
     let mark = lower.ends_with('p') && lower[..lower.len() - 1].chars().all(|c| c.is_ascii_digit())
-        || ["x264", "x265", "hevc", "h264", "h265", "web", "webrip", "webdl", "hdtv", "bluray", "multi", "eng", "subs", "4k", "uhd", "hdr"].contains(&lower.as_str());
+        || ["x264", "x265", "hevc", "h264", "h265", "web", "webrip", "webdl", "hdtv", "bluray", "multi", "multisub", "multisubs", "eng", "subs", "4k", "uhd", "hdr"].contains(&lower.as_str());
     (!SITES.contains(&lower.as_str()) && !mark && !g.chars().all(|c| c.is_ascii_digit())).then_some(g)
 }
 
@@ -181,10 +181,21 @@ fn spaced_group(name: &str) -> Option<String> {
     static SPACED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\s-\s+([A-Za-z0-9]+)\s*(?:\.(?:mkv|mp4|avi))?\s*$").unwrap());
     let c = SPACED.captures(name.trim())?;
     let at = c.get(0)?.start();
-    TECH.is_match(&name.trim()[..at]).then_some(())?;
+    // (a word of a release, a bracket not enough: "[KH] Show - 14.5 - Debriefing")
+    TECH.find_iter(&name.trim()[..at]).any(|m| !m.as_str().starts_with(['[', ']'])).then_some(())?;
     let g = c[1].to_string();
     let lower = g.to_lowercase();
     (!g.chars().all(|c| c.is_ascii_digit()) && !SITES.contains(&lower.as_str()) && !["mkv", "mp4", "avi", "complete", "final", "proper", "repack"].contains(&lower.as_str())).then_some(g)
+}
+
+/// A group in square brackets at the start ("[SubsPlease] One Piece - 1111 (480p)", as anime
+/// fansubs write it): one word (dashes in it), no site ("[www.site.com]", "[eztv]") nor what a
+/// release is ("[1080p]", "[DLMux 720p H264]").
+fn leading_group(name: &str) -> Option<String> {
+    static LEADING: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^\[([A-Za-z0-9][A-Za-z0-9_-]*)\]").unwrap());
+    let g = LEADING.captures(name.trim())?[1].to_string();
+    let lower = g.to_lowercase();
+    (!TECH.is_match(&g) && !SITES.contains(&lower.as_str()) && !g.chars().all(|c| c.is_ascii_digit()) && !(g.len() == 8 && g.chars().all(|c| c.is_ascii_hexdigit()))).then_some(g)
 }
 
 /// Who signed a release at the end of its name, as many do (Italian ones most): "by Morpheus",
@@ -391,6 +402,8 @@ pub fn read_for(name: &str, show: Option<&str>, titles: &[String]) -> Info {
         .or_else(|| known_group(&whole, titles))
         .or_else(|| signed_group(&whole))
         .or_else(|| spaced_group(&whole))
+        // (a fansub's at the start before a bracket at the end, its tags: "[MultiSub]")
+        .or_else(|| leading_group(&whole))
         .or_else(|| bracket_group(&whole))
         .or_else(|| group_without_dash(&whole))
         .filter(|g| !g.chars().all(|c| c.is_ascii_digit()))
@@ -1957,9 +1970,14 @@ mod cut_names {
         assert_eq!(read("Show S01E02 1080p WEB H264 [eztv]").group, None);
         assert_eq!(read("Show S01E02 WEB H264 [1080p]").group, None);
         // a checksum is no group; a group after a dash with spaces, or with a dash after it
-        assert_eq!(read("[SubsPlease] One Piece - 1111 (480p) [2E05E658].mkv").group, None);
         assert_eq!(read("Show S01E02 1080p HDTVRip x264 AAC 5.1 [2.2GB] - QRips").group.as_deref(), Some("QRips"));
         assert_eq!(read("Show S01E02 - Pilot").group, None);
+        assert_eq!(read("[KH] Sword Art Online II - 14.5 - Debriefing.mkv").group.as_deref(), Some("KH"));
+        // a group in brackets at the start (fansubs), not a site's nor what a release is
+        assert_eq!(read("[SubsPlease] One Piece - 1111 (480p) [2E05E658].mkv").group.as_deref(), Some("SubsPlease"));
+        assert_eq!(read("[Erai-raws] Show Season 3 - 14 [1080p CR WEBRip HEVC AAC][MultiSub]").group.as_deref(), Some("Erai-raws"));
+        assert_eq!(read("[DLMux 720p H264 Mp3 Ita] NCIS S11e07").group, None);
+        assert_eq!(read("[eztv] Show S01E02 720p").group, None);
         assert_eq!(read("Show.S01E02.2160p_NF_WEB-DL_H265_DDP_5.1_English-HONE-.mkv").group.as_deref(), Some("HONE"));
         // a resolution said beats "4K"; FRE and SPA
         assert_eq!(read("The Boys S04E01 E02 E03 4k to 1080p AMZN WEBrip x265 DDP5 1 D0c").quality, Some("1080p"));
