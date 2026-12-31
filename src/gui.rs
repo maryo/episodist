@@ -606,6 +606,9 @@ const RANGE_ORDERS: &[(&str, &str, &[&str])] = &[
 const SETTINGS_BUTTON: f64 = 120.0;
 
 /// The footer's buttons, all as high (a drop-down with an icon comes out higher)
+/// The downloads' table: show, season, episodes, progress, speed, state, three buttons
+const DOWNLOAD_COLUMNS: [GridLength; 9] = [GridLength::STAR, GridLength::Pixel(44.0), GridLength::Pixel(40.0), GridLength::Pixel(170.0), GridLength::Pixel(80.0), GridLength::Pixel(120.0), GridLength::Pixel(28.0), GridLength::Pixel(28.0), GridLength::Pixel(28.0)];
+
 const BUTTON_HEIGHT: f64 = 32.0;
 
 /// An icon with a tooltip: in a see-through box (the icon alone does not catch the mouse).
@@ -1905,8 +1908,8 @@ enum Msg {
     Download,
     /// Pause (true) or go on with these episodes' downloads
     DownloadPause(Vec<(u64, u32, u32)>, bool),
-    /// The seasons' bars dragged: their new order (show's id, season)
-    DownloadOrder(Vec<(u64, u32)>),
+    /// These downloads' seasons to go first (the line theirs first)
+    DownloadFirst(Vec<(u64, u32, u32)>),
     /// Cancel these episodes' downloads (what came of them goes)
     DownloadCancel(Vec<(u64, u32, u32)>),
     /// Failed downloads of these episodes tried again
@@ -2900,6 +2903,7 @@ impl RenameWindow {
             } else {
                 MenuItem::item("pause", tr("Pozastavit stahování", "Pause the downloads"))
             });
+            menu.push(MenuItem::item("first", tr("Stahovat jako první", "Download first")));
             menu.push(MenuItem::item("cancel", tr("Zrušit stahování", "Cancel the downloads")));
         }
         if !to_check.is_empty() {
@@ -2920,6 +2924,9 @@ impl RenameWindow {
             }
             if k == Key::from("cancel") {
                 return Msg::DownloadCancel(going.clone());
+            }
+            if k == Key::from("first") {
+                return Msg::DownloadFirst(going.clone());
             }
             if k == Key::from("find") {
                 return Msg::FindMissing(sections_owned.clone());
@@ -6478,11 +6485,9 @@ impl Component for RenameWindow {
                 self.start_downloads(context);
                 self.start_torrent_downloads(None, context);
             }
-            Msg::DownloadOrder(order) => {
-                // (shown so at once; the agent tells it back)
-                self.download_order = order.clone();
+            Msg::DownloadFirst(keys) => {
                 std::thread::spawn(move || {
-                    let _ = episodist::queue::order(&order);
+                    let _ = episodist::queue::first(&keys);
                 });
             }
             Msg::DownloadPause(keys, on) => {
@@ -8777,23 +8782,24 @@ impl Component for RenameWindow {
             // how the downloads go: a bar a show (rows of seasons open here show them too, as
             // with subtitles)
             let hidden: Vec<((u64, u32, u32), &Downloading)> = self.downloads.iter().filter(|(_, d)| d.is_running()).map(|(k, d)| (*k, d)).collect();
-            // one bar a season, in the downloads' order (the agent's): dragged, the order changes
-            // (who goes first gets the line first)
+            // a table, as torrent clients have it: a row a season, in the downloads' order (the
+            // agent's: who goes first gets the line first; its right button sets it), its column
+            // titles on the window above a card with the rows, as the list of names below
             let mut groups: Vec<(u64, u32)> = self.download_order.iter().copied().filter(|g| hidden.iter().any(|(k, _)| (k.0, k.1) == *g)).collect();
             for (k, _) in &hidden {
                 if !groups.contains(&(k.0, k.1)) {
                     groups.push((k.0, k.1));
                 }
             }
-            let mut rows: Vec<DataItem> = Vec::new();
-            for (show, season) in groups {
+            let mut rows: Vec<View> = Vec::new();
+            let count = groups.len();
+            for (at, (show, season)) in groups.into_iter().enumerate() {
                 let mine: Vec<&((u64, u32, u32), &Downloading)> = hidden.iter().filter(|(k, _)| k.0 == show && k.1 == season).collect();
                 let (done, total) = mine.iter().fold((0i64, 0i64), |(a, b), (_, d)| match d {
                     Downloading::Going(g) => (a + g.done, b + g.total),
                     _ => (a, b),
                 });
                 // (a torrent's episodes share its progress: each video playable once, its speed once)
-                // (videos: subtitles whole are named early too)
                 let mut playable_now: Vec<&PathBuf> = mine.iter().filter_map(|(_, d)| if let Downloading::Going(g) = d { Some(g.playable.iter()) } else { None }).flatten().filter(|p| is_video(p)).collect();
                 playable_now.sort();
                 playable_now.dedup();
@@ -8801,149 +8807,154 @@ impl Component for RenameWindow {
                 let rate = mine.iter().filter_map(|(_, d)| if let Downloading::Going(g) = d { Some(g.rate) } else { None }).max().unwrap_or(0);
                 let keys: Vec<(u64, u32, u32)> = mine.iter().map(|(k, _)| *k).collect();
                 let paused = keys.iter().all(|k| self.download_paused(*k));
-                let mut seasons: Vec<u32> = keys.iter().map(|k| k.1).collect();
-                seasons.sort_unstable();
-                seasons.dedup();
                 let n = keys.len();
-                let what = match n {
-                    1 => tr("díl", "episode").to_string(),
-                    2..=4 => tr("díly", "episodes").to_string(),
-                    _ => tr("dílů", "episodes").to_string(),
-                };
                 let name = self
                     .job_shows
                     .get(&show)
                     .cloned()
                     .or_else(|| self.plans.iter().filter_map(|p| p.show.as_ref()).find(|s| s.id == show).map(|s| s.name.clone()))
                     .unwrap_or_default();
-                // the show (bold) and its seasons on the left; how many and how far on the right,
-                // over the bar's end
-                let seasons_text = seasons_label(&seasons, false, self.season_folders());
-                let item_text = format!("{name} {seasons_text}");
                 let offline = mine.iter().all(|(_, d)| matches!(d, Downloading::Retrying { .. }));
-                let far = match (paused, total > 0) {
-                    _ if offline => tr("čeká na spojení", "waiting for a connection").to_string(),
-                    (true, _) => tr("pozastaveno", "paused").to_string(),
-                    (false, true) => format!("{:.0} %", (done as f64 * 100.0 / total as f64).floor()),
-                    (false, false) => String::new(),
+                let coming = mine.iter().any(|(_, d)| matches!(d, Downloading::Going(g) if !g.metadata && !g.paused));
+                let reading = mine.iter().any(|(_, d)| matches!(d, Downloading::Going(g) if g.metadata));
+                let percent = if total > 0 { (done as f64 * 100.0 / total as f64).floor() as i64 } else { 0 };
+                // how it goes, in words and its colour: downloading green, paused blue, else as text
+                let green: Brush = Color::rgb(0x2E, 0x9E, 0x44).into();
+                let (state, state_brush, dim): (String, Brush, bool) = if paused {
+                    (tr("pozastaveno", "paused").to_string(), ThemeBrush::AccentText.into(), false)
+                } else if offline {
+                    (tr("čeká na spojení", "waiting for a connection").to_string(), ThemeBrush::PrimaryText.into(), true)
+                } else if reading {
+                    (tr("načítá torrent", "reading the torrent").to_string(), ThemeBrush::PrimaryText.into(), true)
+                } else if coming {
+                    (tr("stahuje", "downloading").to_string(), green.clone(), false)
+                } else {
+                    (tr("čeká", "waiting").to_string(), ThemeBrush::PrimaryText.into(), true)
                 };
-                let mut right: Vec<View> = vec![TextBlock::new().text(format!("{n} {what}")).opacity(0.7).vertical_alignment(VerticalAlignment::Center).into()];
-                if playable > 0 {
-                    right.push(
-                        glyph_text("\u{E768}", 10.0, Color::rgb(0x2E, 0x9E, 0x44).into())
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .tip(format!("{} {playable}", tr("Lze přehrát:", "Can be played already:")))
-                            .into(),
-                    );
-                }
-                // how fast (not while paused; 0 when nothing comes)
-                if !paused && mine.iter().any(|(_, d)| matches!(d, Downloading::Going(g) if !g.metadata)) {
-                    right.push(TextBlock::new().text(episodist::download::rate_text(rate, czech())).opacity(0.7).vertical_alignment(VerticalAlignment::Center).into());
-                }
-                right.push(TextBlock::new().text(far).min_width(36.0).horizontal_alignment(HorizontalAlignment::Right).vertical_alignment(VerticalAlignment::Center).into());
+                let cell = |text: String, column: i32| -> View {
+                    TextBlock::new().grid_column(column).text(text).vertical_alignment(VerticalAlignment::Center).text_trimming(TextTrimming::CharacterEllipsis).into()
+                };
+                let small_button = |column: i32| Button::new().grid_column(column).style(ButtonStyle::Subtle).width(28.0).height(28.0).min_height(0.0).padding(Thickness::uniform(0.0));
                 // its folders not in the window: an icon to open them there
                 let open_here: View = if self.downloads_shown(show) {
-                    Border::new().grid_column(2).into()
+                    Border::new().grid_column(7).into()
                 } else {
-                    Button::new()
-                        .grid_column(2)
-                        .style(ButtonStyle::Subtle)
-                        .padding(Thickness::new(4.0, 0.0, 4.0, 0.0))
-                        .min_height(0.0)
-                        .height(20.0)
+                    small_button(7)
                         .content(FontIcon::new().glyph("\u{E838}").font_size(12.0))
-                        .opacity(0.7)
                         .on_click(context.callback(move |()| Msg::DownloadsOpen(show)))
                         .tip(tr("Ukázat v okně (jeho řady v knihovně)", "Show in the window (its seasons in the library)"))
                         .into()
                 };
-                let heading = Grid::new()
-                    .columns([GridLength::Auto, GridLength::Auto, GridLength::Auto, GridLength::STAR, GridLength::Auto])
-                    .column_spacing(10.0)
+                let (pause_keys, cancel_keys, menu_keys) = (keys.clone(), keys.clone(), keys);
+                // how far: a thin bar and the percent
+                let progress: View = Grid::new()
+                    .grid_column(3)
+                    .columns([GridLength::STAR, GridLength::Pixel(40.0)])
+                    .column_spacing(6.0)
+                    .vertical_alignment(VerticalAlignment::Center)
                     .children((
-                        TextBlock::new().text(name).font_weight(FontWeight::SEMI_BOLD).text_trimming(TextTrimming::CharacterEllipsis),
-                        TextBlock::new().grid_column(1).text(seasons_text).opacity(0.7).text_trimming(TextTrimming::CharacterEllipsis),
-                        open_here,
-                        StackPanel::new().grid_column(4).orientation(Orientation::Horizontal).spacing(10.0).children(right),
-                    ));
-                let (pause_keys, cancel_keys) = (keys.clone(), keys);
-                // its colour by how it goes: green while something comes, blue paused, white (as a
-                // card) while waiting (its turn, the torrent's description, a connection)
-                let coming = mine.iter().any(|(_, d)| matches!(d, Downloading::Going(g) if !g.metadata && !g.paused));
-                let (background, icon): (Brush, Brush) = if paused {
-                    (Color::argb(0x26, 0x00, 0x78, 0xD4).into(), ThemeBrush::AccentText.into())
-                } else if coming {
-                    (Color::argb(0x26, 0x2E, 0x9E, 0x44).into(), Color::rgb(0x2E, 0x9E, 0x44).into())
-                } else {
-                    (ThemeBrush::CardBackground.into(), ThemeBrush::PrimaryText.into())
-                };
-                rows.push(DataItem::new(format!("{show}:{season}"), item_text).content(
+                        ProgressBar::new().maximum(total.max(1) as f64).value(done as f64).vertical_alignment(VerticalAlignment::Center),
+                        TextBlock::new().grid_column(1).text(if total > 0 { format!("{percent} %") } else { String::new() }).horizontal_alignment(HorizontalAlignment::Right).vertical_alignment(VerticalAlignment::Center),
+                    ))
+                    .into();
+                // the state, and how many episodes play already
+                let mut state_cell: Vec<View> = vec![TextBlock::new().text(state).foreground(state_brush).opacity(if dim { 0.6 } else { 1.0 }).vertical_alignment(VerticalAlignment::Center).into()];
+                if playable > 0 {
+                    state_cell.push(
+                        StackPanel::new()
+                            .orientation(Orientation::Horizontal)
+                            .spacing(3.0)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .children(vec![
+                                glyph_text("\u{E768}", 10.0, green.clone()).vertical_alignment(VerticalAlignment::Center).into(),
+                                TextBlock::new().text(playable.to_string()).foreground(green.clone()).vertical_alignment(VerticalAlignment::Center).into(),
+                            ] as Vec<View>)
+                            .tip(format!("{} {playable}", tr("Lze přehrát:", "Can be played already:")))
+                            .into(),
+                    );
+                }
+                let speed = if coming { episodist::download::rate_text(rate, czech()) } else { String::new() };
+                // its right button: first (the line its first), pause or go on, cancel
+                let menu = Menu::new(
+                    vec![
+                        MenuItem::item("first", tr("Stahovat jako první", "Download first")),
+                        if paused { MenuItem::item("resume", tr("Pokračovat ve stahování", "Go on downloading")) } else { MenuItem::item("pause", tr("Pozastavit stahování", "Pause the downloads")) },
+                        MenuItem::item("cancel", tr("Zrušit stahování", "Cancel the downloads")),
+                    ],
+                    context.callback(move |k: Key| {
+                        if k == Key::from("first") {
+                            Msg::DownloadFirst(menu_keys.clone())
+                        } else if k == Key::from("cancel") {
+                            Msg::DownloadCancel(menu_keys.clone())
+                        } else {
+                            Msg::DownloadPause(menu_keys.clone(), k == Key::from("pause"))
+                        }
+                    }),
+                );
+                rows.push(with_menu(
+                    Some(menu),
                     Border::new()
-                        .background(background)
+                        // (a line between rows; a background, clear, so the right button is caught over
+                        // all of it: the card's rounded corners not covered)
+                        .background(Color::argb(0, 0, 0, 0))
                         .border_brush(ThemeBrush::CardStroke)
-                        .border_thickness(Thickness::uniform(1.0))
-                        .corner_radius(CornerRadius::uniform(6.0))
-                        .padding(Thickness::new(10.0, 6.0, 8.0, 6.0))
+                        .border_thickness(Thickness::new(0.0, 0.0, 0.0, if at + 1 < count { 1.0 } else { 0.0 }))
+                        .padding(Thickness::new(12.0, 4.0, 8.0, 4.0))
                         .content(
                             Grid::new()
-                                .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto, GridLength::Auto])
+                                .columns(DOWNLOAD_COLUMNS)
                                 .column_spacing(10.0)
-                                .children((
-                                    // (a grip: the bar can be dragged up or down)
-                                    StackPanel::new()
-                                        .orientation(Orientation::Horizontal)
-                                        .spacing(6.0)
-                                        .vertical_alignment(VerticalAlignment::Center)
-                                        .children(vec![
-                                            FontIcon::new().glyph("\u{E76F}").font_size(12.0).opacity(0.5).vertical_alignment(VerticalAlignment::Center).into(),
-                                            glyph_text("\u{E896}", 16.0, icon).opacity(if paused || coming { 1.0 } else { 0.6 }).vertical_alignment(VerticalAlignment::Center).into(),
-                                        ] as Vec<View>)
-                                        .tip(tr("Přetažením změníte pořadí stahování (co je výš, stahuje se přednostně)", "Drag to change the downloads' order (the higher, the sooner)")),
-                                    StackPanel::new()
-                                        .grid_column(1)
-                                        .spacing(4.0)
-                                        .vertical_alignment(VerticalAlignment::Center)
-                                        .children(vec![
-                                            heading.into(),
-                                            ProgressBar::new().maximum(total.max(1) as f64).value(done as f64).into(),
-                                        ] as Vec<View>),
-                                    // ⏸ / ▶ (go on), 🗑 (cancel): icons as large as each other
-                                    Button::new()
-                                        .grid_column(2)
-                                        .width(BUTTON_HEIGHT)
-                                        .height(BUTTON_HEIGHT)
-                                        .padding(Thickness::uniform(0.0))
-                                        .content(FontIcon::new().glyph(if paused { "\u{E768}" } else { "\u{E769}" }).font_size(14.0))
+                                .children(vec![
+                                    TextBlock::new().text(name).font_weight(FontWeight::SEMI_BOLD).vertical_alignment(VerticalAlignment::Center).text_trimming(TextTrimming::CharacterEllipsis).into(),
+                                    cell(season.to_string(), 1),
+                                    cell(n.to_string(), 2),
+                                    progress,
+                                    cell(speed, 4),
+                                    StackPanel::new().grid_column(5).orientation(Orientation::Horizontal).spacing(8.0).vertical_alignment(VerticalAlignment::Center).children(state_cell).into(),
+                                    small_button(6)
+                                        .content(FontIcon::new().glyph(if paused { "\u{E768}" } else { "\u{E769}" }).font_size(12.0))
                                         .on_click(context.callback(move |()| Msg::DownloadPause(pause_keys.clone(), !paused)))
-                                        .tip(if paused { tr("Pokračovat ve stahování", "Go on downloading") } else { tr("Pozastavit stahování", "Pause the downloads") }),
-                                    Button::new()
-                                        .grid_column(3)
-                                        .width(BUTTON_HEIGHT)
-                                        .height(BUTTON_HEIGHT)
-                                        .padding(Thickness::uniform(0.0))
+                                        .tip(if paused { tr("Pokračovat ve stahování", "Go on downloading") } else { tr("Pozastavit stahování", "Pause the downloads") })
+                                        .into(),
+                                    open_here,
+                                    small_button(8)
                                         // (a bin: what came is removed)
-                                        .content(FontIcon::new().glyph("\u{E74D}").font_size(14.0).foreground(ThemeBrush::SystemCritical))
+                                        .content(FontIcon::new().glyph("\u{E74D}").font_size(12.0).foreground(ThemeBrush::SystemCritical))
                                         .on_click(context.callback(move |()| Msg::DownloadCancel(cancel_keys.clone())))
-                                        .tip(tr("Zrušit stahování (co se stáhlo, se smaže)", "Cancel the downloads (what came is removed)")),
-                                )),
+                                        .tip(tr("Zrušit stahování (co se stáhlo, se smaže)", "Cancel the downloads (what came is removed)"))
+                                        .into(),
+                                ] as Vec<View>),
                         ),
                 ));
             }
             if !rows.is_empty() {
+                let head = |text: &str, column: i32| -> View { TextBlock::new().grid_column(column).text(text).font_size(12.0).opacity(0.6).text_trimming(TextTrimming::CharacterEllipsis).into() };
                 bars.push(
-                    ListView::new()
-                        .selection_mode(ListViewSelectionMode::None)
-                        .can_drag_items(true)
-                        .allow_drop(true)
-                        .can_reorder_items(true)
-                        .items(rows)
-                        .on_reordered(context.callback(|keys: Vec<Key>| {
-                            Msg::DownloadOrder(
-                                keys.iter()
-                                    .filter_map(|k| k.as_str()?.split_once(':').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))))
-                                    .collect(),
-                            )
-                        }))
+                    StackPanel::new()
+                        .spacing(2.0)
+                        .children(vec![
+                            Grid::new()
+                                .columns(DOWNLOAD_COLUMNS)
+                                .column_spacing(10.0)
+                                // (as the rows: their padding and the card's line)
+                                .margin(Thickness::new(13.0, 0.0, 9.0, 0.0))
+                                .children(vec![
+                                    head(tr("Stahování", "Downloads"), 0),
+                                    head(tr("Řada", "Season"), 1),
+                                    head(tr("Dílů", "Episodes"), 2),
+                                    head(tr("Průběh", "Progress"), 3),
+                                    head(tr("Rychlost", "Speed"), 4),
+                                    head(tr("Stav", "State"), 5),
+                                ] as Vec<View>)
+                                .into(),
+                            Border::new()
+                                .background(ThemeBrush::CardBackground)
+                                .border_brush(ThemeBrush::CardStroke)
+                                .border_thickness(Thickness::uniform(1.0))
+                                .corner_radius(CornerRadius::uniform(6.0))
+                                .content(StackPanel::new().children(rows))
+                                .into(),
+                        ] as Vec<View>)
                         .into(),
                 );
             }

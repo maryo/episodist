@@ -32,8 +32,8 @@ pub(crate) struct Shared {
     /// Downloads asked for whose torrents are still read (their files to plan): shown at once,
     /// as their torrent's content being found out, till they are queued
     preparing: Vec<JobState>,
-    /// The order of the seasons (show's id, season) as dragged in a list (the window's, a
-    /// phone's): who goes first; empty: the show first queued, its lowest season first
+    /// The order of the seasons (show's id, season) as set by "go first" (the window's, a
+    /// phone's menu): who goes first; empty: the show first queued, its lowest season first
     order: Vec<(u64, u32)>,
 }
 
@@ -49,12 +49,12 @@ impl Shared {
             v
         });
         all.sort_by_key(|j| (shows.iter().position(|s| *s == j.show), j.keys.iter().map(|k| (k.1, k.2)).min()));
-        // (then as dragged: stable, so the rest keeps that order)
+        // (then as set: stable, so the rest keeps that order)
         all.sort_by_key(|j| self.dragged(&j.keys));
         all
     }
 
-    /// Where a job's season stands in the order dragged: its place; not in it, right after the
+    /// Where a job's season stands in the order set: its place; not in it, right after the
     /// last of its show's seasons there (a season added later), else after them all.
     fn dragged(&self, keys: &[Key]) -> (usize, u8) {
         let Some(k) = keys.iter().min_by_key(|k| (k.1, k.2)) else { return (usize::MAX, 0) };
@@ -570,7 +570,7 @@ fn work(shared: &Arc<Mutex<Shared>>) {
 
 /// Where a job goes in the episodes' order: its show's place (the first queued first), then its
 /// lowest season and episode.
-/// A job's place in the downloads' order: as dragged, then its show's (first queued), season, episode.
+/// A job's place in the downloads' order: as set, then its show's (first queued), season, episode.
 type Order = ((usize, u8), usize, u32, u32);
 
 fn order_of(s: &Shared, job: &Job) -> Order {
@@ -613,7 +613,7 @@ fn next_ready(shared: &Arc<Mutex<Shared>>) -> Option<(Job, Arc<Control>)> {
         // of the ready ones: the show first queued, and of its jobs the lowest season and
         // episode (an episode further on waits for those before it, whenever it was sent)
         let ready = |e: &Entry| matches!(e.state.status, Status::Waiting) || matches!(e.state.status, Status::Retrying { .. }) && e.retry_at.is_none_or(|t| t <= now);
-        // (as dragged, when it was)
+        // (as set, when it was)
         s.entries.iter().filter(|e| ready(e)).min_by_key(|e| order_of(&s, &e.job)).map(|e| (e.job.clone(), e.control.clone()))
     }
 }
@@ -1030,11 +1030,29 @@ fn serve_request(stream: std::net::TcpStream, shared: &Arc<Mutex<Shared>>, metho
         let mut s = shared.lock().unwrap();
         match (method.as_str(), path.as_str()) {
             ("GET", "/state") => Ok(serde_json::to_string(&s.states()).unwrap_or_default()),
-            // the seasons' order, dragged in a list: [[show's id, season], …], first goes first
-            ("POST", "/order") => {
-                let order: Vec<(u64, u32)> = serde_json::from_slice(body).map_err(|e| e.to_string())?;
-                s.order = order;
+            // these episodes' seasons to go first (a window's or a phone's menu): {"keys": [...]}
+            ("POST", "/first") => {
+                #[derive(serde::Deserialize)]
+                struct F {
+                    keys: Vec<Key>,
+                }
+                let f: F = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+                let mut first: Vec<(u64, u32)> = f.keys.iter().map(|k| (k.0, k.1)).collect();
+                first.sort_unstable();
+                first.dedup();
+                // (the order as it is now, these moved to its front)
+                let mut order: Vec<(u64, u32)> = Vec::new();
+                for j in s.states() {
+                    if let Some(k) = j.keys.iter().min_by_key(|k| (k.1, k.2))
+                        && !order.contains(&(k.0, k.1))
+                    {
+                        order.push((k.0, k.1));
+                    }
+                }
+                order.retain(|g| !first.contains(g));
+                s.order = first.into_iter().chain(order).collect();
                 queue::save_order(&s.order);
+                episodist::log(&format!("download: first now: {:?}", s.order.first()));
                 drop(s);
                 changed();
                 Ok("{}".into())

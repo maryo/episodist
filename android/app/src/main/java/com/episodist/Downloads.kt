@@ -1,9 +1,9 @@
 package com.episodist
 
 import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -17,11 +17,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.zIndex
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.withStyle
@@ -49,36 +44,11 @@ private data class Group(val show: String, val showId: Long, val season: Int, va
 fun DownloadsScreen(pc: Pc, jobs: List<Job>) {
     val reachable by Watcher.reachable.collectAsState()
     // running or failed, by show and season (done ones a while, as the PC keeps them), in the
-    // PC's order: who goes first (dragged here or in the PC's window)
+    // PC's order: who goes first (set by "download first", here or in the PC's window)
     val groups = jobs
         .flatMap { j -> j.keys.map { it.season }.distinct().map { s -> Triple(j.keys.first().show, s, j) } }
         .groupBy { it.first to it.second }
         .map { (k, v) -> Group(v.first().third.show, k.first, k.second, v.map { it.third }.distinct()) }
-    val keyOf = { g: Group -> "${g.showId}/${g.season}" }
-    // the order shown: the PC's, or as being dragged (held after a drop till the PC tells it)
-    var order by remember { mutableStateOf(groups) }
-    var dragged by remember { mutableStateOf<String?>(null) }
-    var offset by remember { mutableFloatStateOf(0f) }
-    var held by remember { mutableStateOf<List<String>?>(null) }
-    LaunchedEffect(groups) {
-        if (dragged == null && (held == null || held == groups.map(keyOf))) {
-            order = groups
-            held = null
-        } else if (dragged == null) {
-            // (the dropped order kept, the PC's new details taken)
-            order = held!!.mapNotNull { k -> groups.firstOrNull { keyOf(it) == k } } + groups.filter { keyOf(it) !in held!! }
-        }
-    }
-    LaunchedEffect(held) {
-        if (held != null) {
-            kotlinx.coroutines.delay(5_000)
-            held = null
-            order = groups
-        }
-    }
-    val list = rememberLazyListState()
-    val scope = rememberCoroutineScope()
-    val haptic = LocalHapticFeedback.current
     Column(Modifier.fillMaxSize()) {
         if (!reachable) {
             Text(stringResource(R.string.unreachable), color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(16.dp))
@@ -88,70 +58,20 @@ fun DownloadsScreen(pc: Pc, jobs: List<Job>) {
                 Text(stringResource(R.string.nothing_downloading), style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         } else {
-            LazyColumn(state = list, contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                // held and dragged: the order changes (the higher, the sooner it downloads)
-                items(order, key = keyOf) { g ->
-                    val k = keyOf(g)
-                    val dragging = k == dragged
-                    Box(
-                        Modifier
-                            .zIndex(if (dragging) 1f else 0f)
-                            .graphicsLayer {
-                                translationY = if (dragging) offset else 0f
-                                shadowElevation = if (dragging) 8f else 0f
-                            }
-                            .then(if (dragging) Modifier else Modifier.animateItem())
-                            .pointerInput(k) {
-                                detectDragGesturesAfterLongPress(
-                                    onDragStart = {
-                                        dragged = k
-                                        offset = 0f
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    },
-                                    onDrag = { change, amount ->
-                                        change.consume()
-                                        offset += amount.y
-                                        val items = list.layoutInfo.visibleItemsInfo
-                                        val me = items.firstOrNull { it.key == k } ?: return@detectDragGesturesAfterLongPress
-                                        val middle = me.offset + me.size / 2 + offset
-                                        val over = items.firstOrNull { it.key != k && middle.toInt() in it.offset until it.offset + it.size }
-                                        if (over != null) {
-                                            val from = order.indexOfFirst { keyOf(it) == k }
-                                            val to = order.indexOfFirst { keyOf(it) == over.key }
-                                            if (from >= 0 && to >= 0) {
-                                                order = order.toMutableList().apply { add(to, removeAt(from)) }
-                                                // (it stays under the finger: its place moved by the other's)
-                                                offset += me.offset - over.offset
-                                            }
-                                        }
-                                    },
-                                    onDragEnd = {
-                                        dragged = null
-                                        offset = 0f
-                                        val now = order.map(keyOf)
-                                        if (now != groups.map(keyOf)) {
-                                            held = now
-                                            scope.launch { runCatching { Api.order(pc, order.map { it.showId to it.season }) } }
-                                        }
-                                    },
-                                    onDragCancel = {
-                                        dragged = null
-                                        offset = 0f
-                                        order = groups
-                                    },
-                                )
-                            },
-                    ) { GroupCard(pc, g) }
-                }
+            LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(groups, key = { "${it.showId}/${it.season}" }) { GroupCard(pc, it) }
             }
         }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun GroupCard(pc: Pc, g: Group) {
     val scope = rememberCoroutineScope()
     var open by remember { mutableStateOf(false) }
+    // held: a menu (to download it first)
+    var menu by remember { mutableStateOf(false) }
     var cancelling by remember { mutableStateOf(false) }
     val statuses = g.jobs.map { it.status }
     val going = statuses.filterIsInstance<Status.Going>()
@@ -180,8 +100,18 @@ private fun GroupCard(pc: Pc, g: Group) {
     Surface(
         shape = androidx.compose.foundation.shape.RoundedCornerShape(24.dp),
         color = tile,
-        modifier = Modifier.fillMaxWidth().animateContentSize().clip(androidx.compose.foundation.shape.RoundedCornerShape(24.dp)).clickable { open = !open },
+        modifier = Modifier.fillMaxWidth().animateContentSize().clip(androidx.compose.foundation.shape.RoundedCornerShape(24.dp))
+            .combinedClickable(onClick = { open = !open }, onLongClick = { if (running) menu = true }),
     ) {
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.download_first)) },
+                onClick = {
+                    menu = false
+                    scope.launch { runCatching { Api.first(pc, g.keys) } }
+                },
+            )
+        }
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {

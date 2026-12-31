@@ -98,7 +98,7 @@ pub fn save(jobs: &[Job]) {
     let _ = std::fs::write(f, serde_json::to_string(jobs).unwrap_or_default());
 }
 
-/// The seasons' order dragged in a list: (show's id, season), first goes first.
+/// The seasons' order as set by "go first": (show's id, season), first goes first.
 pub fn load_order() -> Vec<(u64, u32)> {
     dir().map(|d| d.join("order.json")).and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
@@ -193,9 +193,9 @@ pub fn pause(keys: &[Key], on: bool) -> Result<()> {
     post("/pause", serde_json::json!({ "keys": keys, "on": on }))
 }
 
-/// The seasons' order dragged in a list (show's id, season), first goes first.
-pub fn order(order: &[(u64, u32)]) -> Result<()> {
-    post("/order", serde_json::json!(order))
+/// These episodes' seasons to go first.
+pub fn first(keys: &[Key]) -> Result<()> {
+    post("/first", serde_json::json!({ "keys": keys }))
 }
 
 /// Tries the failed jobs of these episodes again.

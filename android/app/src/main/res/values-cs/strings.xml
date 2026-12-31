@@ -17,6 +17,7 @@
     <string name="unreachable">PC neodpovídá. Je zapnuté, s Episodistem a ve stejné síti?</string>
     <string name="not_paired">PC už tento telefon nezná: spárujte ho znovu.</string>
     <string name="nothing_downloading">Nic se nestahuje.</string>
+    <string name="download_first">Stahovat jako první</string>
     <string name="season_n">Řada %1$d</string>
     <string name="episode_n">Díl %1$d</string>
     <string name="waiting">Čeká</string>

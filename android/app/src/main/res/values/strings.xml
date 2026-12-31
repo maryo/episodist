@@ -17,6 +17,7 @@
     <string name="unreachable">The PC does not answer. Is it on, with Episodist, on the same network?</string>
     <string name="not_paired">The PC no longer knows this phone: pair it again.</string>
     <string name="nothing_downloading">Nothing is downloading.</string>
+    <string name="download_first">Download first</string>
     <string name="season_n">Season %1$d</string>
     <string name="episode_n">Episode %1$d</string>
     <string name="waiting">Waiting</string>
