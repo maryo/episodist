@@ -1490,6 +1490,7 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
             // (pieces there now, or no longer waited for: back to as they were)
             stuck.retain(|p, (_, hold, _)| {
                 let keep = waiting.contains(p);
+                // (the next two keep theirs: they come next anyway)
                 if !keep && *hold != Hold::Watched {
                     let _ = handle.reset_piece_deadline(*p);
                 }
@@ -1499,21 +1500,32 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
                 let entry = stuck.entry(p).or_insert((Instant::now(), Hold::Watched, come));
                 let (since, hold, then) = *entry;
                 let held = since.elapsed();
-                // as players over libtorrent do (Stremio, Popcorn Time): a deadline for it, so asked
-                // of the fastest peers, and asked of others too when late (libtorrent's time-critical
-                // pieces; a deadline sets the top level itself); still not there 20 s on, asked anew,
-                // as peerflix drops a slow peer's request. Only for the piece held up: the first
-                // deadline cancels every request going (to give it way)
+                // as Elementum (a player over libtorrent) does: in order, a slow peer's block is
+                // taken over by an idle one only when every piece wanted is going already, so the
+                // piece stays until that peer times out; a deadline lifts it (and asks the fastest
+                // peers). Only once held up (not from the start: the first deadline cancels every
+                // request going, and a deadline limits how much is asked of a peer): not there in
+                // 10 s; it and the next two, 100 ms apart (their order kept); still held 20 s on,
+                // asked anew
+                let deadlines = |p: i32| {
+                    for (k, q) in (p..p + 3).enumerate() {
+                        if q < info.num_pieces() && !handle.have_piece(q).unwrap_or(true) {
+                            let _ = handle.set_piece_deadline(q, k as i32 * 100, false);
+                        }
+                    }
+                };
                 let next = match hold {
-                    Hold::Watched if held >= Duration::from_secs(30) || come - then >= 100_000_000 => {
-                        crate::log(&format!("download: piece {p} held up ({} s, {} MB came past it): a deadline", held.as_secs(), (come - then) / 1_000_000));
-                        let _ = handle.set_piece_deadline(p, 0, false);
+                    Hold::Watched if held >= Duration::from_secs(10) || come - then >= 100_000_000 => {
+                        crate::log(&format!("download: piece {p} held up ({} s, {} MB came past it): deadlines for it and the next two", held.as_secs(), (come - then) / 1_000_000));
+                        deadlines(p);
                         Some(Hold::Told(Instant::now()))
                     }
                     Hold::Told(at) if at.elapsed() >= Duration::from_secs(20) => {
                         crate::log(&format!("download: piece {p} still held up ({} s): asked anew", held.as_secs()));
-                        let _ = handle.reset_piece_deadline(p);
-                        let _ = handle.set_piece_deadline(p, 0, false);
+                        for q in p..p + 3 {
+                            let _ = handle.reset_piece_deadline(q);
+                        }
+                        deadlines(p);
                         Some(Hold::Told(Instant::now()))
                     }
                     _ => None,
