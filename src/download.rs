@@ -388,6 +388,7 @@ fn session() -> Result<&'static SessionManager> {
             let m = SessionManager::start(&pack)?;
             m.add_listener(std::sync::Arc::new(PortLog));
             m.add_listener(std::sync::Arc::new(ResumeSaver));
+            m.add_listener(std::sync::Arc::new(DropLog::default()));
             Ok(m)
         };
         start().map_err(|e| format!("{e:#}"))
@@ -417,6 +418,35 @@ impl rlibtorrent::AlertListener for ResumeSaver {
             if std::fs::write(&aside, bytes).is_ok() {
                 let _ = std::fs::rename(&aside, &to);
             }
+        }
+    }
+}
+
+/// Logs pieces failing their hash (their data thrown away, the peers that sent them banned in
+/// the end) and peers banned at once; peers leaving, counted by why, each minute at most (seeds
+/// going all at once, the reason to be seen).
+#[derive(Default)]
+struct DropLog {
+    left: std::sync::Mutex<(Option<Instant>, std::collections::BTreeMap<String, u32>)>,
+}
+
+impl rlibtorrent::AlertListener for DropLog {
+    fn alert(&self, a: &rlibtorrent::Alert) {
+        use rlibtorrent::AlertKind;
+        match &a.kind {
+            AlertKind::HashFailed { piece } => crate::log(&format!("download: piece {piece} failed its hash: its data thrown away")),
+            AlertKind::PeerBan { .. } => crate::log("download: a peer banned (sent bad data)"),
+            AlertKind::PeerDisconnected { error, .. } => {
+                let mut l = self.left.lock().unwrap();
+                *l.1.entry(error.clone()).or_default() += 1;
+                let since = *l.0.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_secs(60) {
+                    let all: Vec<String> = l.1.iter().map(|(w, n)| format!("{n}× {w}")).collect();
+                    crate::log(&format!("download: peers left in the last minute: {}", all.join("; ")));
+                    *l = (Some(Instant::now()), Default::default());
+                }
+            }
+            _ => {}
         }
     }
 }
