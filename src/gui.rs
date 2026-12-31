@@ -772,11 +772,35 @@ fn picture_text(p: episodist::release::Picture) -> String {
     format!("{}{}", "★".repeat(stars), "☆".repeat(5 - stars))
 }
 
-/// "4,6 GB/díl", "8,3 GB/díl (zbytečně)" when bigger than its picture needs.
+/// Whether Windows draws a mammoth (🦣, Emoji 13): Windows 11 (build 22000) on, not 10.
+fn mammoth_drawn() -> bool {
+    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+    static DRAWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DRAWN.get_or_init(|| {
+        let mut buf = [0u16; 16];
+        let mut len = (buf.len() * 2) as u32;
+        let read = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                windows_core::w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"),
+                windows_core::w!("CurrentBuildNumber"),
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut len),
+            )
+        };
+        let build: u32 = String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1)]).parse().unwrap_or(0);
+        read.is_ok() && build >= 22000
+    })
+}
+
+/// "4,6 GB/díl", "8,3 GB/díl 🦣" (a mammoth; an elephant where Windows has none) when bigger
+/// than its picture needs.
 fn size_facts(per_episode: i64, picture: Option<episodist::release::Picture>, parts: &mut Vec<String>) {
     let mut t = format!("{}/{}", size_text(per_episode), tr("díl", "episode"));
     if picture == Some(episodist::release::Picture::NeedlesslyBig) {
-        t.push_str(tr(" (zbytečně)", " (needlessly)"));
+        t.push_str(if mammoth_drawn() { " 🦣" } else { " 🐘" });
     }
     parts.push(t);
 }

@@ -31,8 +31,6 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -356,7 +354,7 @@ private fun OptionLines(o: Option, of: Int) {
 
 /** "same as your episodes, 3 of the 4 missing, ~49 seeders, 2.8 GB/episode" */
 @Composable
-private fun optionFacts(o: Option, of: Int): androidx.compose.ui.text.AnnotatedString {
+private fun optionFacts(o: Option, of: Int): String {
     val parts = mutableListOf<String>()
     // (the group the season's episodes came from)
     if (o.same) parts += stringResource(R.string.same_as_yours)
@@ -379,17 +377,9 @@ private fun optionFacts(o: Option, of: Int): androidx.compose.ui.text.AnnotatedS
         }
         else -> parts += stringResource(R.string.seeders_unknown)
     }
-    // (bigger than its picture needs: in the colour of a warning; said to a screen reader by the stars)
-    val big = o.picture == "needlessly_big"
-    val warn = MaterialTheme.colorScheme.error
-    return buildAnnotatedString {
-        append(parts.joinToString(", "))
-        o.perEpisode?.let {
-            if (parts.isNotEmpty()) append(", ")
-            val said = stringResource(R.string.per_episode, size(it))
-            if (big) withStyle(SpanStyle(color = warn)) { append(said) } else append(said)
-        }
-    }
+    // (bigger than its picture needs: a mammoth; said to a screen reader by the stars)
+    o.perEpisode?.let { parts += stringResource(R.string.per_episode, size(it)) + if (o.picture == "needlessly_big") " 🦣" else "" }
+    return parts.joinToString(", ")
 }
 
 /** How good its picture likely is (by its bit rate, the codec counted in): "★★★★☆", said in
