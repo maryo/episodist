@@ -1167,9 +1167,12 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
             if level == 0 || level >= 7 {
                 continue;
             }
+            // (the current and the next episode's ends at the top: in order over both, libtorrent
+            // takes the top level first, the rest by place; the next one's end would come last)
+            let top = if level >= 4 { 7 } else { level + 1 };
             for p in (first..(first + 8).min(last + 1)).chain(last.saturating_sub(3).max(first)..=last) {
                 let w = want.entry(p).or_insert(0);
-                *w = (*w).max(level + 1);
+                *w = (*w).max(top);
             }
         }
         for (p, level) in want {
@@ -1190,11 +1193,19 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
     // picked by level: the next episode first.
     let resequence = |levels: &[u8]| {
         let _ = handle.unset_flags(TorrentFlags::SEQUENTIAL_DOWNLOAD);
+        // The next episode too, right after it (when its place in the torrent is after it): the
+        // current one whole first, then the next from its start; finished watching the one, the
+        // other plays from its start as far as it came (in any order it would have gaps all over)
         let current = picked.iter().map(|(i, _)| *i).find(|i| videos.contains(i) && levels.get(*i as usize) == Some(&6));
+        let next = picked.iter().map(|(i, _)| *i).find(|i| videos.contains(i) && levels.get(*i as usize) == Some(&4));
         let set = match current {
             Some(i) => {
                 let f = &entries[i as usize];
-                handle.set_sequential_range((f.offset / piece) as i32, ((f.offset + f.size - 1) / piece) as i32)
+                let last = match next.map(|n| &entries[n as usize]) {
+                    Some(n) if n.offset > f.offset => n.offset + n.size - 1,
+                    _ => f.offset + f.size - 1,
+                };
+                handle.set_sequential_range((f.offset / piece) as i32, (last / piece) as i32)
             }
             None => handle.set_flags(TorrentFlags::SEQUENTIAL_DOWNLOAD),
         };
