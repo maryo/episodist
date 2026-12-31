@@ -86,6 +86,5 @@
     <string name="release_page">The release\'s page at its source</string>
     <string name="asking_seeders">asking for seeders…</string>
     <string name="seeders_unknown">seeders not known</string>
-    <string name="said_old">(an old torrent)</string>
     <string name="checking_releases">Checking who shares them…</string>
 </resources>

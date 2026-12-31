@@ -800,7 +800,8 @@ fn mammoth_drawn() -> bool {
 fn size_facts(per_episode: i64, picture: Option<episodist::release::Picture>, parts: &mut Vec<String>) {
     let mut t = format!("{}/{}", size_text(per_episode), tr("díl", "episode"));
     if picture == Some(episodist::release::Picture::NeedlesslyBig) {
-        t.push_str(if mammoth_drawn() { " 🦣" } else { " 🐘" });
+        // (kept on the size's line)
+        t.push_str(if mammoth_drawn() { "\u{A0}🦣" } else { "\u{A0}🐘" });
     }
     parts.push(t);
 }
@@ -5342,7 +5343,8 @@ impl RenameWindow {
                                     (Some(n), _) => parts.push(format!("~{}", seeders_text(n, false))),
                                     (None, "asking") => parts.push(tr("ověřuji seedy…", "asking for seeders…").to_string()),
                                     (None, _) => parts.push(match o.said {
-                                        Some(n) => format!("{}? {}", seeders_text(n, o.several), tr("(starý torrent)", "(an old torrent)")),
+                                        // (an old torrent's number: about as many, at best)
+                                        Some(n) => format!("~{}", seeders_text(n, false)),
                                         None => tr("seedy neznámé", "seeders not known").to_string(),
                                     }),
                                 }

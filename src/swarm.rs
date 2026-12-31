@@ -49,6 +49,8 @@ const KEPT: Duration = Duration::from_secs(30 * 60);
 const SLOW: Duration = Duration::from_secs(30);
 /// How many of an option's torrents asked at once (after its first).
 const PER_OPTION: usize = 4;
+/// How many options are asked about (those with some release to ask about, the best first).
+const ASKED_OPTIONS: usize = 12;
 
 static KNOWN: LazyLock<Mutex<HashMap<String, (Instant, Swarm)>>> = LazyLock::new(Default::default);
 /// The episodes a release's torrent holds, its files' names read (season, episode); being read
@@ -326,7 +328,8 @@ fn ask_option(todo: Vec<Release>, inside: &std::collections::HashSet<String>) {
 /// first option (the one chosen at first) whole: its weakest, then the rest a few at once until
 /// one has none; of the others only the weakest (the fewest seeders said, of those the oldest),
 /// so that few are asked: an option is asked whole when chosen (`ask_whole`). All options' first
-/// asks at once (their trackers answer in seconds). Waits `wait` at most for most of them.
+/// asks at once (their trackers answer in seconds); only the best `ASKED_OPTIONS` with any to ask.
+/// Waits `wait` at most for most of them.
 /// `inside`: releases whose files are read too (a pack with fewer files than its episodes: which
 /// ones it holds), asked whatever their source says.
 pub fn ask_options(options: Vec<Vec<Release>>, inside: Vec<Release>, wait: Duration) {
@@ -343,6 +346,9 @@ pub fn ask_options(options: Vec<Vec<Release>>, inside: Vec<Release>, wait: Durat
             }
             out
         })
+        // (only those with some to ask count: one whose sources are believed costs nothing)
+        .filter(|todo| !todo.is_empty())
+        .take(ASKED_OPTIONS)
         .collect();
     let firsts: Vec<Release> = options.iter().filter_map(|o| o.first().cloned()).collect();
     let all: Vec<Release> = options.iter().flatten().cloned().collect();

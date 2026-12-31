@@ -31,6 +31,8 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -339,13 +341,13 @@ private fun OptionLines(o: Option, of: Int) {
     val what = listOfNotNull(o.desc.ifEmpty { null }, if (noGroup) o.rest else null).joinToString(" – ")
         .ifEmpty { if (noGroup) o.group.removePrefix("=") else "" }
     Column {
-        if (!noGroup) Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(o.group, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
-            if (what.isEmpty()) PictureStars(o.picture)
-        }
-        // (the stars beside what it is: by its picture; nothing to say, beside the group)
-        if (what.isNotEmpty() || noGroup) Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(what, Modifier.weight(1f, fill = false), style = small, color = grey)
+        // (the stars at the right of the first line, a column of them down the list)
+        Row(verticalAlignment = Alignment.Top) {
+            Column(Modifier.weight(1f)) {
+                if (!noGroup) Text(o.group, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
+                // (a long name without a group: two lines, the rest on its page)
+                if (what.isNotEmpty()) Text(what, style = small, color = grey, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
             PictureStars(o.picture)
         }
         Text(optionFacts(o, of), style = small, color = grey)
@@ -354,32 +356,39 @@ private fun OptionLines(o: Option, of: Int) {
 
 /** "same as your episodes, 3 of the 4 missing, ~49 seeders, 2.8 GB/episode" */
 @Composable
-private fun optionFacts(o: Option, of: Int): String {
-    val parts = mutableListOf<String>()
+private fun optionFacts(o: Option, of: Int): androidx.compose.ui.text.AnnotatedString {
+    // (each part, and whether it is said dimmer: the least sure)
+    val parts = mutableListOf<Pair<String, Boolean>>()
     // (the group the season's episodes came from)
-    if (o.same) parts += stringResource(R.string.same_as_yours)
+    if (o.same) parts += stringResource(R.string.same_as_yours) to false
     // (a pack that may hold only some: as many files as said; else what it has, when it lacks some)
-    if (o.short != null) parts += pluralStringResource(R.plurals.only_files_n, o.short.first, o.short.first) + " " + pluralStringResource(R.plurals.for_episodes_n, o.short.second, o.short.second)
-    else if (o.count < of) parts += stringResource(R.string.has_missing_of, o.count, of)
-    // seeders as learned now; the source's only when it may be believed (young, or many)
+    if (o.short != null) parts += pluralStringResource(R.plurals.only_files_n, o.short.first, o.short.first) + " " + pluralStringResource(R.plurals.for_episodes_n, o.short.second, o.short.second) to false
+    else if (o.count < of) parts += stringResource(R.string.has_missing_of, o.count, of) to false
+    // seeders: asked who shares them all, as many (the fewest when several); else about as many,
+    // as the source says or some were found to have; an old torrent's number, dimmer
     when {
         o.seeders != null -> {
             val n = o.seeders.toInt()
-            // (asked who shares them all: as many, the fewest when several; else about as many,
-            // as the source says or as some were found to have)
-            parts += if (o.seedersBy == "checked") pluralStringResource(if (o.several) R.plurals.min_seeders_n else R.plurals.seeders_n, n, n)
-            else "~" + pluralStringResource(R.plurals.seeders_n, n, n)
+            parts += (if (o.seedersBy == "checked") pluralStringResource(if (o.several) R.plurals.min_seeders_n else R.plurals.seeders_n, n, n)
+            else "~" + pluralStringResource(R.plurals.seeders_n, n, n)) to false
         }
-        o.seedersBy == "asking" -> parts += stringResource(R.string.asking_seeders)
+        o.seedersBy == "asking" -> parts += stringResource(R.string.asking_seeders) to false
         o.said != null -> {
             val n = o.said.toInt()
-            parts += pluralStringResource(if (o.several) R.plurals.min_seeders_n else R.plurals.seeders_n, n, n) + "? " + stringResource(R.string.said_old)
+            parts += "~" + pluralStringResource(R.plurals.seeders_n, n, n) to true
         }
-        else -> parts += stringResource(R.string.seeders_unknown)
+        else -> parts += stringResource(R.string.seeders_unknown) to false
     }
-    // (bigger than its picture needs: a mammoth; said to a screen reader by the stars)
-    o.perEpisode?.let { parts += stringResource(R.string.per_episode, size(it)) + if (o.picture == "needlessly_big") " 🦣" else "" }
-    return parts.joinToString(", ")
+    // (bigger than its picture needs: a mammoth, kept on the size's line; said to a screen
+    // reader by the stars)
+    o.perEpisode?.let { parts += stringResource(R.string.per_episode, size(it)) + (if (o.picture == "needlessly_big") "\u00A0🦣" else "") to false }
+    val dim = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
+    return buildAnnotatedString {
+        parts.forEachIndexed { i, (t, dimmer) ->
+            if (i > 0) append(", ")
+            if (dimmer) withStyle(SpanStyle(color = dim)) { append(t) } else append(t)
+        }
+    }
 }
 
 /** How good its picture likely is (by its bit rate, the codec counted in): "★★★★☆", said in
@@ -397,7 +406,7 @@ private fun PictureStars(picture: String?) {
     }
     val description = stringResource(said)
     Row(
-        Modifier.padding(start = 8.dp).semantics(mergeDescendants = true) { contentDescription = description },
+        Modifier.padding(start = 8.dp, top = 4.dp).semantics(mergeDescendants = true) { contentDescription = description },
         verticalAlignment = Alignment.CenterVertically,
     ) {
         repeat(5) { i ->

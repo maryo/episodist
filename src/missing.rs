@@ -337,7 +337,8 @@ pub fn search_seasons(
                     }
                     // the best of them asked who shares them now (their trackers: seconds; the
                     // rest, DHT's peers, in the background)
-                    // (the twelve best options, each of their releases in the episodes' order)
+                    // (the best options, each of their releases in the episodes' order: of them the twelve best
+                    // with any to ask about asked)
                     let looked = SeasonSearch::Done {
                         missing: missing.clone(),
                         found: found.clone(),
@@ -351,7 +352,7 @@ pub fn search_seasons(
                         group: groups.get(&season).cloned(),
                     };
                     let (options, ranked) = season_options(&looked, season, prefs);
-                    let taken: Vec<Vec<crate::release::Candidate>> = options.iter().take(12).map(|o| option_releases(&looked, &ranked, o).into_iter().map(|(_, c)| c).collect()).collect();
+                    let taken: Vec<Vec<crate::release::Candidate>> = options.iter().take(40).map(|o| option_releases(&looked, &ranked, o).into_iter().map(|(_, c)| c).collect()).collect();
                     // (of a pack that may not be whole, its files read too: which episodes it holds)
                     let mut inside: Vec<crate::prowlarr::Release> = Vec::new();
                     for c in taken.iter().flatten().filter(|c| c.short.is_some()) {
