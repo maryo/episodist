@@ -1205,6 +1205,17 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
                     st.as_ref().map_or(0, |s| s.upload_payload_rate) as f64 / 1e6,
                     if in_order { "yes" } else { "no (set again)" },
                 ));
+                // (each file: MB in whole pieces checked, and MB come to the byte; far apart, the
+                // disk lags behind or libtorrent's count by pieces does)
+                let by_piece = handle.file_progress(true).unwrap_or_default();
+                crate::log(&format!(
+                    "download: files, MB checked/come: {}",
+                    picked
+                        .iter()
+                        .map(|(j, _)| format!("{}/{}", by_piece.get(*j as usize).copied().unwrap_or(0) >> 20, have.get(*j as usize).copied().unwrap_or(0) >> 20))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ));
             }
         }
         // a video whose start and end are there (and its sound told, when asked), and whose
@@ -1396,10 +1407,8 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
                 metadata: false,
                 paused,
                 playable: plays_now.iter().chain(playable.iter().filter(|p| !is_video(p))).cloned().collect(),
-                files: {
-                    let have = handle.file_progress(true).unwrap_or_default();
-                    picked.iter().map(|(i, to)| (to.clone(), have.get(*i as usize).copied().unwrap_or(0), files[*i as usize].1)).collect()
-                },
+                // (to the byte, as `done` is: by whole pieces it fell gigabytes behind it)
+                files: picked.iter().map(|(i, to)| (to.clone(), have.get(*i as usize).copied().unwrap_or(0), files[*i as usize].1)).collect(),
             });
         }
         if done >= total {
