@@ -163,23 +163,41 @@ fn words(name: &str) -> Vec<String> {
 fn bracket_group(name: &str) -> Option<String> {
     static END: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\[([A-Za-z0-9]+)\]\s*(?:\.(?:mkv|mp4|avi))?\s*$").unwrap());
     let g = END.captures(name.trim())?[1].to_string();
-    let lower = g.to_lowercase();
-    // (a checksum: "[DF5E813A]")
-    if g.len() == 8 && g.chars().all(|c| c.is_ascii_hexdigit()) && g.chars().any(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    if TECH.is_match(&g) {
-        return None;
-    }
-    let mark = lower.ends_with('p') && lower[..lower.len() - 1].chars().all(|c| c.is_ascii_digit())
-        || ["x264", "x265", "hevc", "h264", "h265", "web", "webrip", "webdl", "hdtv", "bluray", "multi", "multisub", "multisubs", "eng", "subs", "4k", "uhd", "hdr"].contains(&lower.as_str());
-    (!SITES.contains(&lower.as_str()) && !mark && !g.chars().all(|c| c.is_ascii_digit())).then_some(g)
+    (!not_a_group(&g)).then_some(g)
 }
 
-/// Something of a release (not of a title): a quality, a codec, a source, its language, a bracket.
-static TECH: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(r"(?i)\b(?:\d{3,4}p|[hx][ .]?26[45]|hevc|avc|xvid|web\w*|\w*mux|\w*rip|bluray|hdtv|sub|subs|ita|eng|multi|dub|aac\w*|ac3|dts\w*|ddp?\w*|flac|opus|vost\w*|subfrench|lektor|napisy\w*|dubb?pl)\b|[\[\]]").unwrap()
-});
+/// Words of what a release is (not of a title): a quality, a codec, a source, its sound, its
+/// language and subtitles.
+const TECH_WORDS: &str = r"\d{3,4}[pi]|4k|uhd|[hx][ .]?26[45]|hevc|avc|av1|xvid|divx|web|web-?dl|webrip|(?:web|dl|bd|dvd)?mux|(?:web-?)?(?:dl|bd|br|dvd|hd|hdtv|tv|sat|cam|ts|vhs)?rip|bluray|blu-ray|hdtv|dvd|sub|subs|multisubs?|ita|eng|multi|dual|dub|aac\w*|e?ac3|dts\w*|ddp?(?:\d[\d.]*)?|dd\+|truehd|atmos|flac|mp3|opus|\d{1,2}bit|hdr\w*|dv|sdr|vost\w*|subfrench|lektor|napisy\w*|dubb?pl";
+
+/// Something of a release in a name (not of a title): one of its words, or a bracket.
+static TECH: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(&format!(r"(?i)\b(?:{TECH_WORDS})\b|[\[\]]")).unwrap());
+
+/// What is never a group, whichever way it stands where one would: a word of what a release is
+/// ("1080p", "WEB", "AAC", "HDR"), a site's tag ("eztv"), an episode's mark ("S01E05"), a number,
+/// a checksum ("[DF5E813A]"), what describes a release ("Complete", "Repack"), a word after a dash
+/// that belongs to the one before ("WEB-DL", "DTS-HD", "AAC-EN"), what stands for no group
+/// ("Anonymous"), an extension.
+fn not_a_group(g: &str) -> bool {
+    static WORD: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(&format!(r"(?i)^(?:{TECH_WORDS})$")).unwrap());
+    WORD.is_match(g) || not_a_group_after_dash(g)
+}
+
+/// What is never a group after a dash (`not_a_group` but the words of what a release is: after
+/// a dash some groups are named so, "x265-HEVC").
+fn not_a_group_after_dash(g: &str) -> bool {
+    const OTHERS: &[&str] = &[
+        "dl", "hd", "ma", "x", "es", "en", "cat", "ger", "fra", "fre", "pl", "bit", "rip", "audio", "mkv", "mp4", "avi", "complete", "final", "proper", "repack",
+        "internal", "extended", "anonymous", "nogroup", "unknown",
+    ];
+    let lower = g.to_lowercase();
+    let first = g.split(' ').next().unwrap_or(g);
+    OTHERS.contains(&lower.as_str())
+        || SITES.contains(&lower.as_str())
+        || EPISODE_MARK.is_match(first)
+        || g.chars().all(|c| c.is_ascii_digit())
+        || g.len() == 8 && g.chars().all(|c| c.is_ascii_hexdigit()) && g.chars().any(|c| c.is_ascii_digit())
+}
 
 /// A group after a dash with spaces, at the end ("… 1080p BrRip H264 - YIFY"), after something
 /// of a release (not an episode's title: "S01E01 - Pilot").
@@ -190,8 +208,7 @@ fn spaced_group(name: &str) -> Option<String> {
     // (a word of a release, a bracket not enough: "[KH] Show - 14.5 - Debriefing")
     TECH.find_iter(&name.trim()[..at]).any(|m| !m.as_str().starts_with(['[', ']'])).then_some(())?;
     let g = c[1].to_string();
-    let lower = g.to_lowercase();
-    (!g.chars().all(|c| c.is_ascii_digit()) && !SITES.contains(&lower.as_str()) && !["mkv", "mp4", "avi", "complete", "final", "proper", "repack"].contains(&lower.as_str())).then_some(g)
+    (!not_a_group(&g)).then_some(g)
 }
 
 /// An episode said in a name ("E05", "S01E05", "1x05", "Episode 5", "Ep 5", "Díl 5").
@@ -205,15 +222,7 @@ static EPISODE_MARK: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new
 fn inner_dash_group(name: &str) -> Option<String> {
     static INNER: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\[[^\]]*[ .][^\] ]*-([A-Za-z0-9]+)\]").unwrap());
     // (more than a name in the bracket: not "[Erai-raws]")
-    const NOT: &[&str] = &["dl", "hd", "ma", "x", "es", "en", "rip", "dts", "aac", "ac3", "bit", "pl", "sub", "subs", "audio"];
-    INNER
-        .captures_iter(name)
-        .map(|c| c[1].to_string())
-        .filter(|g| {
-            let l = g.to_lowercase();
-            !NOT.contains(&l.as_str()) && !SITES.contains(&l.as_str()) && !TECH.is_match(g) && !EPISODE_MARK.is_match(g) && !g.chars().all(|c| c.is_ascii_digit())
-        })
-        .last()
+    INNER.captures_iter(name).map(|c| c[1].to_string()).filter(|g| !not_a_group(g)).last()
 }
 
 /// A group in square brackets at the start ("[SubsPlease] One Piece - 1111 (480p)", as anime
@@ -222,8 +231,7 @@ fn inner_dash_group(name: &str) -> Option<String> {
 fn leading_group(name: &str) -> Option<String> {
     static LEADING: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^\[([A-Za-z0-9][A-Za-z0-9_-]*)\]").unwrap());
     let g = LEADING.captures(name.trim())?[1].to_string();
-    let lower = g.to_lowercase();
-    (!TECH.is_match(&g) && !SITES.contains(&lower.as_str()) && !g.chars().all(|c| c.is_ascii_digit()) && !(g.len() == 8 && g.chars().all(|c| c.is_ascii_hexdigit()))).then_some(g)
+    (!not_a_group(&g)).then_some(g)
 }
 
 /// Who signed a release at the end of its name, as many do (Italian ones most): "by Morpheus",
@@ -259,7 +267,7 @@ fn signed(name: &str) -> Option<(String, Option<String>)> {
         .or_else(|| BEFORE.captures(name.trim()[..at + 1].trim_end_matches(|c: char| !c.is_whitespace() && c != ']')))
         .map(|c| c[1].trim().to_string())
         // (one word, a name: not "[COMPLETE SERIES]", "[Final]")
-        .filter(|c| !TECH.is_match(c) && !SITES.contains(&c.to_lowercase().as_str()) && !c.eq_ignore_ascii_case(&g) && !["complete", "final", "proper", "repack", "extended"].contains(&c.to_lowercase().as_str()));
+        .filter(|c| !not_a_group(c) && !c.eq_ignore_ascii_case(&g));
     Some((g, community))
 }
 
@@ -331,11 +339,6 @@ fn known_group(name: &str, titles: &[String]) -> Option<String> {
 fn group_without_dash(name: &str) -> Option<String> {
     const ENDINGS: &[&str] = &["mkv", "mp4", "avi"];
     const CODECS: &[&str] = &["x264", "x265", "h264", "h265", "hevc", "avc", "av1", "xvid", "divx", "264", "265"];
-    // what follows a codec yet is no group: sound, colour, other marks
-    const NOT_GROUPS: &[&str] = &[
-        "aac", "ac3", "eac3", "dd", "ddp", "dd5", "dts", "truehd", "atmos", "flac", "mp3", "opus", "10bit", "8bit", "hdr", "hdr10", "dv", "sdr", "multi",
-        "dual", "proper", "repack", "internal", "1", "2", "5", "7",
-    ];
     let mut words: Vec<&str> = name.split([' ', '.', '_']).filter(|w| !w.is_empty()).collect();
     while words.last().is_some_and(|w| ENDINGS.contains(&w.to_lowercase().as_str()) || SITES.contains(&w.to_lowercase().as_str())) {
         words.pop();
@@ -344,7 +347,8 @@ fn group_without_dash(name: &str) -> Option<String> {
     let lower = last.to_lowercase();
     (CODECS.contains(&before.to_lowercase().as_str())
         && !CODECS.contains(&lower.as_str())
-        && !NOT_GROUPS.contains(&lower.as_str())
+        && !not_a_group(last)
+        && !["dd"].contains(&lower.as_str())
         && last.chars().all(|c| c.is_ascii_alphanumeric()))
     .then(|| last.to_string())
 }
@@ -455,8 +459,6 @@ pub fn read_for(name: &str, show: Option<&str>, titles: &[String]) -> Info {
             break;
         }
     }
-    // (what follows a dash yet is no group: "WEB-DL", "DTS-HD", "DTS-X", "AAC-EN", "10-bit")
-    const NOT_AFTER_DASH: &[&str] = &["dl", "hd", "ma", "x", "es", "en", "cat", "ger", "fra", "fre", "ita", "bit", "rip", "dts", "aac", "ac3", "mkv"];
     let group = GROUP
         .captures(whole.trim())
         // ("MeM.GP" as "MeM GP"; an extension in capitals no word of it: "-NTb.MKV")
@@ -467,13 +469,9 @@ pub fn read_for(name: &str, show: Option<&str>, titles: &[String]) -> Info {
                 _ => g,
             }
         })
-        // (no episode's mark: "S01E01-S02E05")
-        .filter(|g| !EPISODE_MARK.is_match(g.split(' ').next().unwrap_or(g)))
-        // (sites' tags neither, but RARBG: it released its own x265 encodes as a group, "x265-RARBG")
-        .filter(|g| {
-            let l = g.to_lowercase();
-            !NOT_AFTER_DASH.contains(&l.as_str()) && (l == "rarbg" || !SITES.contains(&l.as_str()))
-        })
+        // (nothing that is no group, "WEB-DL", "S01E01-S02E05"; but RARBG, a site's tag: it
+        // released its own x265 encodes as a group, "x265-RARBG")
+        .filter(|g| g.eq_ignore_ascii_case("rarbg") || !not_a_group_after_dash(g))
         // (a known group is sure; a bracket at the end may be some site's or uploader's tag)
         .or_else(|| known_group(&whole, titles))
         .or_else(|| signed_group(&whole))
@@ -483,9 +481,8 @@ pub fn read_for(name: &str, show: Option<&str>, titles: &[String]) -> Info {
         .or_else(|| leading_group(&whole))
         .or_else(|| bracket_group(&whole))
         .or_else(|| group_without_dash(&whole))
-        .filter(|g| !g.chars().all(|c| c.is_ascii_digit()))
-        // (said in a group's place, yet none: "-Anonymous", "-NoGroup", "-Unknown")
-        .filter(|g| !["anonymous", "nogroup", "unknown"].contains(&g.to_lowercase().as_str()))
+        // (said in a group's place, yet none: "-Anonymous", "-NoGroup", "-Unknown"; a number)
+        .filter(|g| g.eq_ignore_ascii_case("rarbg") || !not_a_group_after_dash(g))
         // written as the group writes itself, when known ("ntb", "NTB": "NTb")
         .map(|g| KNOWN_GROUPS.iter().find(|k| k.eq_ignore_ascii_case(&g)).map_or(g, |k| k.to_string()));
     let dubbed = has("dub") || has("dubbed") || has("dabing") || has("czdub") || has("dublado") || has("pldub");
