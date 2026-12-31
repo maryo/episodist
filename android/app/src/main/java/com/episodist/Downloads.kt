@@ -17,6 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
@@ -100,17 +101,22 @@ private fun GroupCard(pc: Pc, g: Group) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     // the show as the lists' names are; what goes on under it, grey
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(g.show, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    // which episodes and how it goes, one line
+                    // (which episodes beside it, grey: a long name wraps)
+                    val which = stringResource(R.string.season_n, g.season) + ", " +
+                        (if (g.keys.size == 1) stringResource(R.string.episode_n, g.keys[0].episode).lowercase() else pluralStringResource(R.plurals.n_episodes, g.keys.size, g.keys.size))
+                    val grey = MaterialTheme.colorScheme.onSurfaceVariant
+                    val small = MaterialTheme.typography.bodyMedium.fontSize
                     Text(
-                        stringResource(R.string.season_n, g.season) + ", " +
-                            (if (g.keys.size == 1) stringResource(R.string.episode_n, g.keys[0].episode).lowercase() else pluralStringResource(R.plurals.n_episodes, g.keys.size, g.keys.size)) +
-                            ", " + line,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        androidx.compose.ui.text.buildAnnotatedString {
+                            append(g.show)
+                            append("  ")
+                            withStyle(androidx.compose.ui.text.SpanStyle(color = grey, fontSize = small)) { append(which) }
+                        },
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
                     )
+                    // how it goes, one line
+                    Text(line, style = MaterialTheme.typography.bodyMedium, color = grey)
                 }
                 if (running) {
                     // (paused: ▶ filled in the app's colour, what says it is paused and goes on)

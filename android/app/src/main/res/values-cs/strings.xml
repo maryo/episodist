@@ -20,7 +20,7 @@
     <string name="season_n">Řada %1$d</string>
     <string name="episode_n">Díl %1$d</string>
     <string name="waiting">Čeká</string>
-    <string name="reading">Zjišťuje se obsah torrentu…</string>
+    <string name="reading">Načítá se torrent…</string>
     <string name="paused">Pozastaveno</string>
     <string name="done">Staženo</string>
     <string name="failed">Stažení se nepodařilo: %1$s</string>
