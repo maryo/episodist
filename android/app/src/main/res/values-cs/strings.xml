@@ -46,7 +46,7 @@
     <string name="looking_library">Prochází se knihovna…</string>
     <string name="nothing_missing">Všechny seriály v knihovně mají vyšlé díly.</string>
     <string name="refresh">Projít znovu</string>
-    <string name="per_episode">~%1$s na díl</string>
+    <string name="per_episode">%1$s/díl</string>
     <string name="watching">Sleduje se stahování</string>
     <string name="channel_downloads">Stahování</string>
     <string name="channel_watching">Sledování</string>
@@ -82,14 +82,10 @@
     <string name="picture_needlessly_big">kvalita obrazu: výborná, zbytečně velký soubor</string>
     <string name="filter_hint">Hledat v chybějících</string>
     <string name="release_for">Vydání pro řadu %1$d</string>
-    <string name="picture">Kvalita obrazu:</string>
-    <string name="needlessly_big">zbytečně velký soubor</string>
     <string name="picture_fair">kvalita obrazu: ucházející</string>
     <string name="release_page">Stránka vydání u zdroje</string>
-    <string name="as_source_says">(neověřeno)</string>
     <string name="asking_seeders">ověřuji seedy…</string>
     <string name="seeders_unknown">seedy neznámé</string>
-    <string name="checked_of">(ověřeno %1$d z %2$d)</string>
     <string name="said_old">(starý torrent)</string>
     <string name="checking_releases">Ověřuji dostupnost…</string>
 </resources>

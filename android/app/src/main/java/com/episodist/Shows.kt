@@ -31,6 +31,8 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -336,19 +338,25 @@ private fun OptionLines(o: Option, of: Int) {
     val grey = MaterialTheme.colorScheme.onSurfaceVariant
     val small = MaterialTheme.typography.bodyMedium
     val noGroup = o.group.startsWith("=")
+    val what = listOfNotNull(o.desc.ifEmpty { null }, if (noGroup) o.rest else null).joinToString(" – ")
+        .ifEmpty { if (noGroup) o.group.removePrefix("=") else "" }
     Column {
-        if (!noGroup) Text(o.group, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
-        val what = listOfNotNull(o.desc.ifEmpty { null }, if (noGroup) o.rest else null).joinToString(" – ")
-            .ifEmpty { if (noGroup) o.group.removePrefix("=") else "" }
-        if (what.isNotEmpty()) Text(what, style = small, color = grey)
+        if (!noGroup) Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(o.group, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
+            if (what.isEmpty()) PictureStars(o.picture)
+        }
+        // (the stars beside what it is: by its picture; nothing to say, beside the group)
+        if (what.isNotEmpty() || noGroup) Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(what, Modifier.weight(1f, fill = false), style = small, color = grey)
+            PictureStars(o.picture)
+        }
         Text(optionFacts(o, of), style = small, color = grey)
-        PictureStars(o.picture)
     }
 }
 
-/** "same as your episodes, 3 of the 4 missing, 49 seeders, ~2.8 GB an episode" */
+/** "same as your episodes, 3 of the 4 missing, ~49 seeders, 2.8 GB/episode" */
 @Composable
-private fun optionFacts(o: Option, of: Int): String {
+private fun optionFacts(o: Option, of: Int): androidx.compose.ui.text.AnnotatedString {
     val parts = mutableListOf<String>()
     // (the group the season's episodes came from)
     if (o.same) parts += stringResource(R.string.same_as_yours)
@@ -359,12 +367,10 @@ private fun optionFacts(o: Option, of: Int): String {
     when {
         o.seeders != null -> {
             val n = o.seeders.toInt()
-            val t = pluralStringResource(if (o.several) R.plurals.min_seeders_n else R.plurals.seeders_n, n, n)
-            parts += when (o.seedersBy) {
-                "checked" -> t
-                "partly" -> t + " " + stringResource(R.string.checked_of, o.knownOf.first, o.knownOf.second)
-                else -> t + " " + stringResource(R.string.as_source_says)
-            }
+            // (asked who shares them all: as many, the fewest when several; else about as many,
+            // as the source says or as some were found to have)
+            parts += if (o.seedersBy == "checked") pluralStringResource(if (o.several) R.plurals.min_seeders_n else R.plurals.seeders_n, n, n)
+            else "~" + pluralStringResource(R.plurals.seeders_n, n, n)
         }
         o.seedersBy == "asking" -> parts += stringResource(R.string.asking_seeders)
         o.said != null -> {
@@ -373,12 +379,21 @@ private fun optionFacts(o: Option, of: Int): String {
         }
         else -> parts += stringResource(R.string.seeders_unknown)
     }
-    o.perEpisode?.let { parts += stringResource(R.string.per_episode, size(it)) }
-    return parts.joinToString(", ")
+    // (bigger than its picture needs: in the colour of a warning; said to a screen reader by the stars)
+    val big = o.picture == "needlessly_big"
+    val warn = MaterialTheme.colorScheme.error
+    return buildAnnotatedString {
+        append(parts.joinToString(", "))
+        o.perEpisode?.let {
+            if (parts.isNotEmpty()) append(", ")
+            val said = stringResource(R.string.per_episode, size(it))
+            if (big) withStyle(SpanStyle(color = warn)) { append(said) } else append(said)
+        }
+    }
 }
 
-/** How good its picture likely is (by its bit rate, the codec counted in): "Picture ★★★★☆";
- * over twice the ideal also "needlessly big file". Not known: nothing. */
+/** How good its picture likely is (by its bit rate, the codec counted in): "★★★★☆", said in
+ * words to a screen reader ("needlessly big" is said among the facts). Not known: nothing. */
 @Composable
 private fun PictureStars(picture: String?) {
     val (stars, said) = when (picture) {
@@ -392,11 +407,9 @@ private fun PictureStars(picture: String?) {
     }
     val description = stringResource(said)
     Row(
-        Modifier.padding(top = 2.dp).semantics(mergeDescendants = true) { contentDescription = description },
+        Modifier.padding(start = 8.dp).semantics(mergeDescendants = true) { contentDescription = description },
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(stringResource(R.string.picture), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Spacer(Modifier.width(6.dp))
         repeat(5) { i ->
             Icon(
                 if (i < stars) Icons.Filled.Star else Icons.Outlined.StarOutline,
@@ -404,10 +417,6 @@ private fun PictureStars(picture: String?) {
                 Modifier.size(16.dp),
                 tint = if (i < stars) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
             )
-        }
-        if (picture == "needlessly_big") {
-            Spacer(Modifier.width(6.dp))
-            Text(stringResource(R.string.needlessly_big), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

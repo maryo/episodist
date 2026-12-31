@@ -743,22 +743,23 @@ fn size_text(bytes: i64) -> String {
 }
 
 /// "17 seedů", "min. 4 seedy" (the fewest of several releases).
-/// A release's seeders, size an episode and picture: "60 seedů, ~1,7 GB na díl, obraz: dobrý".
+/// A release's seeders, size an episode and picture: "60 seedů, 1,7 GB/díl, ★★★☆☆".
 fn release_facts(c: &episodist::release::Candidate, runtime: Option<u32>) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(n) = c.release.seeders {
         parts.push(seeders_text(n, false));
     }
+    let picture = c.picture_ratio(runtime).map(|r| episodist::release::Picture::of(r).capped(c.info.quality));
     if c.per_episode > 0 {
-        parts.push(format!("~{} {}", size_text(c.per_episode), tr("na díl", "an episode")));
+        size_facts(c.per_episode, picture, &mut parts);
     }
-    if let Some(r) = c.picture_ratio(runtime) {
-        parts.push(picture_text(episodist::release::Picture::of(r).capped(c.info.quality)));
+    if let Some(p) = picture {
+        parts.push(picture_text(p));
     }
     parts.join(", ")
 }
 
-/// How good a picture likely is, as said beside a release: "obraz: ★★★☆☆" (five the most).
+/// How good a picture likely is, as said beside what a release is: "★★★☆☆" (five the most).
 fn picture_text(p: episodist::release::Picture) -> String {
     use episodist::release::Picture;
     let stars = match p {
@@ -768,11 +769,16 @@ fn picture_text(p: episodist::release::Picture) -> String {
         Picture::VeryGood => 4,
         Picture::Excellent | Picture::NeedlesslyBig => 5,
     };
-    let mut t = format!("{} {}{}", tr("obraz:", "picture:"), "★".repeat(stars), "☆".repeat(5 - stars));
-    if p == Picture::NeedlesslyBig {
-        t.push_str(tr(", zbytečně velký soubor", ", needlessly big file"));
+    format!("{}{}", "★".repeat(stars), "☆".repeat(5 - stars))
+}
+
+/// "4,6 GB/díl", "8,3 GB/díl (zbytečně)" when bigger than its picture needs.
+fn size_facts(per_episode: i64, picture: Option<episodist::release::Picture>, parts: &mut Vec<String>) {
+    let mut t = format!("{}/{}", size_text(per_episode), tr("díl", "episode"));
+    if picture == Some(episodist::release::Picture::NeedlesslyBig) {
+        t.push_str(tr(" (zbytečně)", " (needlessly)"));
     }
-    t
+    parts.push(t);
 }
 
 /// What a season's search does now, in words (`otherwise`: before it began).
@@ -5266,7 +5272,7 @@ impl RenameWindow {
                             let taken = option_releases(hunt, &ranked, &option);
                             episodes_to_get += taken.len();
                             // the release: the season's others to choose from
-                            // "DEPTH 1080p BluRay H.264, 17 seedů, 1,7 GB na díl, obraz: dobrý" (as the phone)
+                            // "DEPTH 1080p BluRay H.264 ★★★☆☆, 17 seedů, 1,7 GB/díl" (as the phone)
                             let label = |o: &SeasonOption| {
                                 let mut parts: Vec<String> = Vec::new();
                                 // the group (none: said so, and what else its name says to tell it apart)
@@ -5283,6 +5289,10 @@ impl RenameWindow {
                                     }
                                     None => format!("{} {}", o.group, o.desc).trim().to_string(),
                                 });
+                                // (how good its picture likely is, by its bit rate: beside what it is)
+                                if let Some(p) = o.picture {
+                                    parts[0] = format!("{} {}", parts[0], picture_text(p));
+                                }
                                 // (the group the season's episodes came from)
                                 if n.groups.get(&season).is_some_and(|g| episodist::missing::same_as_library(o, g)) {
                                     parts.push(tr("stejné jako vaše díly", "same as your episodes").to_string());
@@ -5302,9 +5312,10 @@ impl RenameWindow {
                                 }
                                 // seeders as learned now; the source's only when it may be believed
                                 match (o.seeders, o.seeders_by) {
+                                    // (asked who shares them all: as many, the fewest when several;
+                                    // else about as many, as the source says or some were found to have)
                                     (Some(n), "checked") => parts.push(seeders_text(n, o.several)),
-                                    (Some(n), "partly") => parts.push(format!("{} ({} {} {} {})", seeders_text(n, o.several), tr("ověřeno", "checked"), o.known_of.0, tr("z", "of"), o.known_of.1)),
-                                    (Some(n), _) => parts.push(format!("{} {}", seeders_text(n, o.several), tr("(neověřeno)", "(not checked)"))),
+                                    (Some(n), _) => parts.push(format!("~{}", seeders_text(n, false))),
                                     (None, "asking") => parts.push(tr("ověřuji seedy…", "asking for seeders…").to_string()),
                                     (None, _) => parts.push(match o.said {
                                         Some(n) => format!("{}? {}", seeders_text(n, o.several), tr("(starý torrent)", "(an old torrent)")),
@@ -5312,11 +5323,7 @@ impl RenameWindow {
                                     }),
                                 }
                                 if let Some(b) = o.per_episode {
-                                    parts.push(format!("~{} {}", size_text(b), tr("na díl", "an episode")));
-                                }
-                                // (how good its picture likely is: by its bit rate)
-                                if let Some(p) = o.picture {
-                                    parts.push(picture_text(p));
+                                    size_facts(b, o.picture, &mut parts);
                                 }
                                 parts.join(", ")
                             };
