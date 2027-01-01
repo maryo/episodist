@@ -161,7 +161,8 @@ private fun GroupCard(pc: Pc, g: Group) {
                     overflow = TextOverflow.Ellipsis,
                 )
                 // (its speed beside its percentage, while it goes)
-                if (going.isNotEmpty() && !paused && going.any { !it.metadata }) Text(rate(rateNow), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                // (and the time left at it: "3,0 MB/s · 12 min")
+                if (going.isNotEmpty() && !paused && going.any { !it.metadata }) Text(rate(rateNow) + (if (rateNow > 0 && total > done) " · " + left((total - done) / rateNow) else ""), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (going.isNotEmpty() && total > 0) Text("${done * 100 / total} %", Modifier.width(PERCENT), style = MaterialTheme.typography.bodySmall, textAlign = androidx.compose.ui.text.style.TextAlign.End)
             }
             // (paused: the bar grey)
@@ -225,4 +226,11 @@ private fun GroupCard(pc: Pc, g: Group) {
             dismissButton = { TextButton({ cancelling = false }) { Text(stringResource(R.string.cancel)) } },
         )
     }
+}
+
+/** The time left, short: "1 h 5 min", "12 min", "< 1 min". */
+fun left(secs: Long): String = when {
+    secs >= 3600 -> "${secs / 3600} h ${secs % 3600 / 60} min"
+    secs >= 60 -> "${secs / 60} min"
+    else -> "< 1 min"
 }

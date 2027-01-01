@@ -607,7 +607,7 @@ const SETTINGS_BUTTON: f64 = 120.0;
 
 /// The footer's buttons, all as high (a drop-down with an icon comes out higher)
 /// The downloads' table: show, season, episodes, progress, speed, state, three buttons
-const DOWNLOAD_COLUMNS: [GridLength; 9] = [GridLength::STAR, GridLength::Pixel(44.0), GridLength::Pixel(40.0), GridLength::Pixel(170.0), GridLength::Pixel(80.0), GridLength::Pixel(120.0), GridLength::Pixel(28.0), GridLength::Pixel(28.0), GridLength::Pixel(28.0)];
+const DOWNLOAD_COLUMNS: [GridLength; 9] = [GridLength::STAR, GridLength::Pixel(44.0), GridLength::Pixel(40.0), GridLength::Pixel(170.0), GridLength::Pixel(140.0), GridLength::Pixel(120.0), GridLength::Pixel(28.0), GridLength::Pixel(28.0), GridLength::Pixel(28.0)];
 
 const BUTTON_HEIGHT: f64 = 32.0;
 
@@ -635,6 +635,15 @@ fn episode_progress(g: &episodist::download::Progress, stem: Option<&Path>) -> e
         one.playable.retain(|p| p.with_extension("") == stem);
     }
     one
+}
+
+/// The time left, short: "1 h 5 min", "12 min", "< 1 min".
+fn left_text(secs: u64) -> String {
+    match secs {
+        s if s >= 3600 => format!("{} h {} min", s / 3600, s % 3600 / 60),
+        s if s >= 60 => format!("{} min", s / 60),
+        _ => tr("< 1 min", "< 1 min").to_string(),
+    }
 }
 
 fn progress_text(g: &episodist::download::Progress) -> View {
@@ -8885,7 +8894,13 @@ impl Component for RenameWindow {
                             .into(),
                     );
                 }
-                let speed = if coming { episodist::download::rate_text(rate, czech()) } else { String::new() };
+                // (its speed, and the time left at it: "3,0 MB/s · 12 min")
+                let speed = if coming {
+                    let left = (rate > 0 && total > done).then(|| left_text((total - done) as u64 / rate as u64)).map(|t| format!(" · {t}")).unwrap_or_default();
+                    format!("{}{left}", episodist::download::rate_text(rate, czech()))
+                } else {
+                    String::new()
+                };
                 // its right button: first (the line its first), pause or go on, cancel
                 let menu = Menu::new(
                     vec![
@@ -8956,7 +8971,7 @@ impl Component for RenameWindow {
                                     head_middle(tr("Řada", "Season"), 1),
                                     head_middle(tr("Dílů", "Episodes"), 2),
                                     head(tr("Průběh", "Progress"), 3),
-                                    head(tr("Rychlost", "Speed"), 4),
+                                    head(tr("Rychlost · zbývá", "Speed · left"), 4),
                                     head(tr("Stav", "State"), 5),
                                 ] as Vec<View>)
                                 .into(),

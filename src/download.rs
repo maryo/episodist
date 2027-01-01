@@ -382,6 +382,9 @@ fn session() -> Result<&'static SessionManager> {
             // a slow peer held a hole that long)
             pack.set_int(settings::ints::REQUEST_TIMEOUT, 20)?;
             pack.set_bool(settings::bools::DONT_COUNT_SLOW_TORRENTS, true)?;
+            // a piece failing its check asked again of every peer at once (libtorrent: of one, to
+            // learn which sent bad data; that one slow, a video's start held up a minute and more)
+            pack.set_bool(settings::bools::USE_PAROLE_MODE, false)?;
             // (what the router says of the port, the port listened on: in the log)
             pack.set_int(settings::ints::ALERT_MASK, (rlibtorrent::AlertCategory::ERROR | rlibtorrent::AlertCategory::PORT_MAPPING | rlibtorrent::AlertCategory::STATUS | rlibtorrent::AlertCategory::PEER | rlibtorrent::AlertCategory::STORAGE).bits() as i64)?;
             let m = SessionManager::start(&pack)?;
@@ -516,7 +519,8 @@ impl rlibtorrent::AlertListener for DropLog {
         use rlibtorrent::AlertKind;
         match &a.kind {
             AlertKind::HashFailed { piece } => crate::log(&format!("download: piece {piece} failed its hash: its data thrown away")),
-            AlertKind::PeerBan { .. } => crate::log("download: a peer banned (sent bad data)"),
+            // (its address: many from one range, a swarm poisoned; all over, likely ours)
+            AlertKind::PeerBan { peer } => crate::log(&format!("download: a peer banned (sent bad data): {}:{}", peer.address, peer.port)),
             // (resume data not taken: every piece checked again; which file, why)
             _ if a.type_id == 53 => crate::log(&format!("download: resume data rejected: {}", a.message)),
             AlertKind::PeerDisconnected { error, .. } => {
