@@ -1,4 +1,5 @@
-//! New episodes of the library's shows: each day (at 4:00 UTC, 6:00 of a Czech summer, or as
+//! New episodes of the library's shows (of a show's newest season aired, or a season new to the
+//! library; older ones' are not news): each day (at 4:00 UTC, 6:00 of a Czech summer, or as
 //! soon as the agent runs after it; by UTC, as the phones ask by it, wherever either is) the
 //! library looked at as the phones' Missing tab does, the episodes aired it lacks that were not
 //! there the day before told: on the tray, and to the phones that ask (`GET /api/news?since=`,
@@ -85,8 +86,14 @@ fn look(c: &episodist::config::Config, mut state: State, queued: &[(u64, u32, u3
     let mut now_missing: Vec<(u64, u32, u32, String)> = Vec::new();
     for m in &missing {
         let (id, show) = (m["show"]["id"].as_u64().unwrap_or(0), m["show"]["name"].as_str().unwrap_or("").to_string());
+        let latest = m["latest"].as_u64().unwrap_or(0) as u32;
         for s in m["missing"].as_array().into_iter().flatten() {
             let season = s["season"].as_u64().unwrap_or(0) as u32;
+            // (only the show's newest season aired, or a season new to the library: an older
+            // one's episode missing anew is one removed, or TVmaze's correction, not news)
+            if season != latest && !s["new"].as_bool().unwrap_or(false) {
+                continue;
+            }
             for e in s["episodes"].as_array().into_iter().flatten() {
                 now_missing.push((id, season, e.as_u64().unwrap_or(0) as u32, show.clone()));
             }

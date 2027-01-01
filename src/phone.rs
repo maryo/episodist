@@ -410,7 +410,8 @@ pub(crate) fn library_missing(c: &Config, queued: &[(u64, u32, u32)]) -> Vec<ser
             missing.push(serde_json::json!({ "season": s, "episodes": lacks, "new": !there.contains(&s) }));
         }
         if !missing.is_empty() {
-            out.push(serde_json::json!({ "show": show_json(&show), "missing": missing }));
+            // ("latest": its newest season aired, for the news: new episodes are of it)
+            out.push(serde_json::json!({ "show": show_json(&show), "missing": missing, "latest": seasons.iter().max() }));
         }
     }
     out
