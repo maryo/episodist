@@ -382,9 +382,6 @@ fn session() -> Result<&'static SessionManager> {
             // a slow peer held a hole that long)
             pack.set_int(settings::ints::REQUEST_TIMEOUT, 20)?;
             pack.set_bool(settings::bools::DONT_COUNT_SLOW_TORRENTS, true)?;
-            // a piece failing its check asked again of every peer at once (libtorrent: of one, to
-            // learn which sent bad data; that one slow, a video's start held up a minute and more)
-            pack.set_bool(settings::bools::USE_PAROLE_MODE, false)?;
             // (what the router says of the port, the port listened on: in the log)
             pack.set_int(settings::ints::ALERT_MASK, (rlibtorrent::AlertCategory::ERROR | rlibtorrent::AlertCategory::PORT_MAPPING | rlibtorrent::AlertCategory::STATUS | rlibtorrent::AlertCategory::PEER | rlibtorrent::AlertCategory::STORAGE).bits() as i64)?;
             let m = SessionManager::start(&pack)?;
