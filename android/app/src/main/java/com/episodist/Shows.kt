@@ -355,13 +355,20 @@ private fun PagesButton(pages: List<Pair<String, String>>, nudge: Boolean = true
     var menu by remember { mutableStateOf(false) }
     val go = { url: String -> runCatching { context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))) } }
     Box {
+        val button = (if (nudge) Modifier.offset(x = 12.dp) else Modifier).then(if (compact) Modifier.size(36.dp) else Modifier)
         // (moved right by half its touch area: the icon under the checkboxes above)
-        IconButton({ if (pages.size == 1) go(pages[0].second) else menu = true }, (if (nudge) Modifier.offset(x = 12.dp) else Modifier).then(if (compact) Modifier.size(36.dp) else Modifier)) {
-            // (several: how many on a badge, a menu of them; one: its page at once)
-            if (pages.size > 1) BadgedBox(badge = { Badge(containerColor = MaterialTheme.colorScheme.secondaryContainer, contentColor = MaterialTheme.colorScheme.onSecondaryContainer) { Text(pages.size.toString()) } }) {
-                Icon(Icons.AutoMirrored.Filled.OpenInNew, stringResource(R.string.release_page))
-            } else Icon(Icons.AutoMirrored.Filled.OpenInNew, stringResource(R.string.release_page))
+        IconButton({ if (pages.size == 1) go(pages[0].second) else menu = true }, button) {
+            Icon(Icons.AutoMirrored.Filled.OpenInNew, stringResource(R.string.release_page))
         }
+        // (several: how many on a badge over the button's bottom right corner, the icon's arrow at
+        // its top right left to show; outside the button, which clips what is in it to a circle;
+        // the icon's own grey with the number in the ground's colour; a menu of them. One: its
+        // page at once)
+        if (pages.size > 1) Badge(
+            modifier = Modifier.align(Alignment.BottomEnd).then(if (nudge) Modifier.offset(x = 12.dp) else Modifier),
+            containerColor = LocalContentColor.current,
+            contentColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        ) { Text(pages.size.toString()) }
         DropdownMenu(menu, { menu = false }) {
             for ((title, url) in pages) DropdownMenuItem(text = { Text(title, maxLines = 2, overflow = TextOverflow.Ellipsis) }, onClick = { menu = false; go(url) })
         }
