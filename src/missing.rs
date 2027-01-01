@@ -194,7 +194,7 @@ pub fn name_rest(name: &str) -> String {
     static KNOWN: LazyLock<regex::Regex> = LazyLock::new(|| {
         // (what a release is, its sound and picture and the service it came from: known otherwise;
         // its languages, subtitles and a repack kept, they tell releases apart)
-        regex::Regex::new(r"(?i)\b(?:2160p|1440p|1080p|720p|576p|480p|4k|uhd|web[ ._-]?dl|webrip|web|bluray|blu[ ._-]?ray|bdrip|hdtv|dvdrip|[hx][ ._]?26[45]|hevc|avc|av1|xvid|10[ ._-]?bit|mkv|mp4|avi|eztvx?|ettv|rartv|tgx|e?ac3|aac(?:\d(?:\.\d)?)?|ddp?\+?(?:\d(?:\.\d)?)?|dts(?:-hd)?|truehd|atmos|opus|flac|\d\.\d|hdr(?:10(?:\+|plus)?)?|dv|dovi|sdr|hmax|max|amzn|nf|dsnp|atvp|hulu|pcok|pmtp|skyst|skysho)\b").unwrap()
+        regex::Regex::new(r"(?i)\b(?:2160p|1440p|1080p|720p|576p|480p|4k|uhd|web[ ._-]?dl|webrip|web|bluray|blu[ ._-]?ray|bdrip|hdtv|dvdrip|[hx][ ._]?26[45]|hevc|avc|av1|xvid|10[ ._-]?bit|mkv|mp4|avi|eztvx?|ettv|rartv|tgx|primewire|e?ac3|aac(?:\d(?:\.\d)?)?|ddp?\+?(?:\d(?:\.\d)?)?|dts(?:-hd)?|truehd|atmos|opus|flac|\d\.\d|hdr(?:10(?:\+|plus)?)?|dv|dovi|sdr|hmax|max|amzn|nf|dsnp|atvp|hulu|pcok|pmtp|skyst|skysho)\b").unwrap()
     });
     static SPACES: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"[ _]+").unwrap());
     // (what stands for no group at its end left out: "-Anonymous", "-NoTag")
@@ -668,6 +668,8 @@ mod name_rest_tests {
         assert_eq!(name_rest("Tulsa King S04E10 1080p CHS&ENG"), "CHS&ENG");
         // (the bracket the mark was in closed after it; a Spanish source's episode number)
         assert_eq!(name_rest("1923 [HDTV][S02E01][[Cap.201]]"), "");
+        // (a site's name at the end, no group: left out)
+        assert_eq!(name_rest("1923 (2022) S02E05- Only Gunshots to Guide Us - PrimeWire"), "Only Gunshots to Guide Us");
         // (one uploader's releases without a group: one name but for the episode)
         assert_eq!(super::no_group_stem("1923 [HDTV 720p][S02E05][[Cap.205]]"), super::no_group_stem("1923 [HDTV 720p][S02E06][[Cap.206]]"));
         assert_ne!(super::no_group_stem("1923 [HDTV 720p][S02E05][[Cap.205]]"), super::no_group_stem("1923 [HDTV][S02E05][[Cap.205]]"));

@@ -494,7 +494,7 @@ fn community_of(group: &Option<String>, name: &str) -> Option<String> {
 }
 
 /// Sites that put their tag in names ("[eztv]", "rarbg"): no group.
-const SITES: &[&str] = &["eztv", "eztvx", "ettv", "rartv", "rarbg", "vtv", "tgx", "torrentgalaxy", "publichd"];
+const SITES: &[&str] = &["eztv", "eztvx", "ettv", "rartv", "rarbg", "vtv", "tgx", "torrentgalaxy", "publichd", "primewire"];
 
 /// Groups known to release TV shows, as they write their names (to tell them in a name that lost
 /// its dash, wherever they stand in it; any case: the episode's title is cut out first).
@@ -2461,3 +2461,4 @@ mod said_tests {
         assert_eq!(super::read("1923 / Season: 2 / Episodes: 1-7 of 7 [2025, WEB-DLRip]").source, Some("WEBRip"));
     }
 }
+
