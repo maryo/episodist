@@ -1351,7 +1351,8 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
         }
         // bytes a second, of late (paused: none)
         let rate = match came.front() {
-            Some((t, d)) if !paused && now.duration_since(*t) >= Duration::from_secs(5) => (done - d) as f64 / now.duration_since(*t).as_secs_f64(),
+            // (from a second on: the first seconds measured too, a held up piece told then)
+            Some((t, d)) if !paused && now.duration_since(*t) >= Duration::from_secs(1) => (done - d) as f64 / now.duration_since(*t).as_secs_f64(),
             _ => 0.0,
         };
         // how fast the current episode's whole start grows, of late: what playing it needs (the
@@ -1372,7 +1373,7 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
             grew.pop_front();
         }
         let start_rate = match (grew.front(), grew.back()) {
-            (Some((t0, w0)), Some((t1, w1))) if !paused && t1.duration_since(*t0) >= Duration::from_secs(10) => (w1 - w0) as f64 / t1.duration_since(*t0).as_secs_f64(),
+            (Some((t0, w0)), Some((t1, w1))) if !paused && t1.duration_since(*t0) >= Duration::from_secs(5) => (w1 - w0) as f64 / t1.duration_since(*t0).as_secs_f64(),
             _ => 0.0,
         };
         // not playable yet: why, each 5 s (a minute apart it came whole, at 30 MB/s)
