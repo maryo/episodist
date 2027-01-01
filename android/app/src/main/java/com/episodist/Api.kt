@@ -256,7 +256,7 @@ object Api {
 
     /** These episodes' seasons to go first (the line theirs first). */
     /** A download done, kept 30 days by the PC (finished.rs): its id (when, Unix ms). */
-    data class Finished(val id: Long, val show: String, val keys: List<Key>, val release: String, val size: Long)
+    data class Finished(val id: Long, val show: String, val keys: List<Key>, val release: String, val size: Long, val ids: List<Long> = listOf(id))
 
     /** The downloads done of late, the newest first. */
     suspend fun history(pc: Pc): List<Finished> {
@@ -264,14 +264,15 @@ object Api {
         return (0 until a.length()).map { i ->
             a.getJSONObject(i).let { o ->
                 val k = o.optJSONArray("keys") ?: JSONArray()
-                Finished(o.getLong("id"), o.optString("show"), (0 until k.length()).map { j -> k.getJSONArray(j).let { Key(it.getLong(0), it.getInt(1), it.getInt(2)) } }, o.optString("release"), o.optLong("size"))
+                val ids = o.optJSONArray("ids")?.let { a -> (0 until a.length()).map { a.getLong(it) } } ?: listOf(o.getLong("id"))
+                Finished(o.getLong("id"), o.optString("show"), (0 until k.length()).map { j -> k.getJSONArray(j).let { Key(it.getLong(0), it.getInt(1), it.getInt(2)) } }, o.optString("release"), o.optLong("size"), ids)
             }
         }
     }
 
-    /** One taken out of the history (the files stay). */
-    suspend fun historyRemove(pc: Pc, id: Long) {
-        call(pc, "POST", "/history/remove", JSONObject().put("id", id).toString())
+    /** Taken out of the history: a season's downloads (the files stay). */
+    suspend fun historyRemove(pc: Pc, ids: List<Long>) {
+        call(pc, "POST", "/history/remove", JSONObject().put("ids", JSONArray(ids)).toString())
     }
 
     suspend fun first(pc: Pc, keys: List<Key>) {

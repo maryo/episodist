@@ -205,6 +205,9 @@ pub struct Finished {
     pub size: i64,
     /// The folder its episodes went to (the season's)
     pub folder: String,
+    /// A season's downloads merged: the ids of them all (taken out together)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ids: Vec<u64>,
 }
 
 /// The downloads done of late, the newest first (from the downloading process).
@@ -213,9 +216,9 @@ pub fn history() -> Result<Vec<Finished>> {
     Ok(agent().get(&url).call().context("the downloading process does not answer")?.into_json()?)
 }
 
-/// One taken out of the history (the files stay).
-pub fn history_remove(id: u64) -> Result<()> {
-    post("/history/remove", serde_json::json!({ "id": id }))
+/// Taken out of the history: these downloads (a season's, see `Finished::ids`; the files stay).
+pub fn history_remove(ids: &[u64]) -> Result<()> {
+    post("/history/remove", serde_json::json!({ "ids": ids }))
 }
 
 /// These episodes' seasons to go first.

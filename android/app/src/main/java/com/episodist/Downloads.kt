@@ -76,7 +76,7 @@ fun DownloadsScreen(pc: Pc, jobs: List<Job>) {
                         layout(c.maxWidth, p.height) { p.place(-12.dp.roundToPx(), 0) }
                     }) {
                         Group(stringResource(R.string.downloaded_history)) {
-                            for (d in history) row { FinishedRow(d) { scope.launch { runCatching { Api.historyRemove(pc, d.id) }; history = history.filter { it.id != d.id } } } }
+                            for (d in history) row { FinishedRow(d) { scope.launch { runCatching { Api.historyRemove(pc, d.ids) }; history = history.filter { it.id != d.id } } } }
                         }
                     }
                 }

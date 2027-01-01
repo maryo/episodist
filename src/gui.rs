@@ -6516,11 +6516,13 @@ impl Component for RenameWindow {
                 }
             }
             Msg::HistoryRemove(id) => {
+                // (a season's downloads all of them)
+                let ids: Vec<u64> = self.downloads_history.as_ref().and_then(|h| h.iter().find(|d| d.id == id)).map_or(vec![id], |d| if d.ids.is_empty() { vec![id] } else { d.ids.clone() });
                 if let Some(h) = &mut self.downloads_history {
                     h.retain(|d| d.id != id);
                 }
                 std::thread::spawn(move || {
-                    let _ = episodist::queue::history_remove(id);
+                    let _ = episodist::queue::history_remove(&ids);
                 });
             }
             Msg::HistoryClosed => self.downloads_history = None,

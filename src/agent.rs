@@ -1070,10 +1070,14 @@ fn serve_request(stream: std::net::TcpStream, shared: &Arc<Mutex<Shared>>, metho
         match (method.as_str(), path.as_str()) {
             ("GET", "/state") => Ok(serde_json::to_string(&s.states()).unwrap_or_default()),
             // the downloads done of late (finished.rs), and one taken out: {"id": …}
-            ("GET", "/history") => Ok(serde_json::to_string(&crate::finished::list()).unwrap_or_default()),
+            // (by show and season: a season's torrents one entry; taken out, all of them: {"ids": […]})
+            ("GET", "/history") => Ok(serde_json::to_string(&crate::finished::by_season()).unwrap_or_default()),
             ("POST", "/history/remove") => {
                 let v: serde_json::Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
-                crate::finished::remove(v["id"].as_u64().ok_or("no id")?);
+                let ids: Vec<u64> = v["ids"].as_array().map(|a| a.iter().filter_map(|i| i.as_u64()).collect()).or_else(|| v["id"].as_u64().map(|i| vec![i])).ok_or("no id")?;
+                for id in ids {
+                    crate::finished::remove(id);
+                }
                 Ok("{}".into())
             }
             // these episodes' seasons to go first (a window's or a phone's menu): {"keys": [...]}
