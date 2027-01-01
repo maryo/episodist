@@ -225,9 +225,32 @@ pub fn name_rest(name: &str) -> String {
     }
     let tail = &spaced[from..];
     rest.push_str(if skip_space { tail.strip_prefix(' ').unwrap_or(tail) } else { tail });
-    // (brackets left with nothing in them: "[1080p]", "()")
+    // (a Spanish source's episode number, "Cap.201": the episode's mark once more, nothing new)
+    static CAP: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bcap[ ._]?\d{3,4}\b").unwrap());
+    let rest = CAP.replace_all(&rest, " ");
+    // (a bracket closed whose opening one was before the episode's mark, cut with it: "][Cap")
+    let mut open = 0usize;
+    let rest: String = rest
+        .chars()
+        .filter(|&c| match c {
+            '[' | '(' => {
+                open += 1;
+                true
+            }
+            ']' | ')' if open == 0 => false,
+            ']' | ')' => {
+                open -= 1;
+                true
+            }
+            _ => true,
+        })
+        .collect();
+    // (brackets left with nothing in them: "[1080p]", "()", those in them too: "[[Cap.201]]")
     static EMPTY: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\[\s*\]|\(\s*\)").unwrap());
-    let rest = EMPTY.replace_all(&rest, " ");
+    let mut rest = rest;
+    while EMPTY.is_match(&rest) {
+        rest = EMPTY.replace_all(&rest, " ").into_owned();
+    }
     let rest = SPACES.replace_all(&rest, " ");
     rest.trim_matches(|c: char| c == ' ' || c == '-' || c == '.').to_string()
 }
@@ -615,6 +638,9 @@ mod name_rest_tests {
     #[test]
     fn what_is_left() {
         assert_eq!(name_rest("Tulsa King S04E10 1080p CHS&ENG"), "CHS&ENG");
+        // (the bracket the mark was in closed after it; a Spanish source's episode number)
+        assert_eq!(name_rest("1923 [HDTV][S02E01][[Cap.201]]"), "");
+        assert_eq!(name_rest("1923 [HDTV 720p][S02E05][[Cap.205]] Spa"), "Spa");
         assert_eq!(name_rest("Tulsa King S04e10 Final Vostfr Web H264"), "Final Vostfr");
         assert_eq!(name_rest("Tulsa King S04E10 WEB-DL 1080p x264 DUAL 5.1"), "DUAL");
         assert_eq!(name_rest("Tulsa King S04E01 - E10"), "");
@@ -626,3 +652,4 @@ mod name_rest_tests {
         assert_eq!(name_rest("Show S01 Ita 1080p WEB Final [Eng 720p] (x264 Spa)"), "Ita Final [Eng] (Spa)");
     }
 }
+
