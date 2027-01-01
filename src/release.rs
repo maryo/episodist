@@ -57,7 +57,7 @@ pub struct Info {
 const LANGUAGE_WORDS: &[(&str, &str)] = &[
     ("english", "english"), ("eng", "english"),
     ("german", "german"), ("deutsch", "german"), ("ger", "german"),
-    ("french", "french"), ("fre", "french"), ("fra", "french"), ("truefrench", "french"), ("vff", "french"), ("vf2", "french"), ("vfq", "french"),
+    ("french", "french"), ("fre", "french"), ("fra", "french"), ("truefrench", "french"), ("vff", "french"), ("vf2", "french"), ("vfq", "french"), ("vf", "french"),
     ("italian", "italian"), ("ita", "italian"),
     ("spanish", "spanish"), ("castellano", "spanish"), ("latino", "spanish"), ("esp", "spanish"), ("spa", "spanish"),
     ("czech", "czech"), ("cz", "czech"), ("cze", "czech"), ("czdub", "czech"), ("dabing", "czech"),
@@ -2469,3 +2469,10 @@ mod said_tests {
     }
 }
 
+#[cfg(test)]
+mod vf_tests {
+    #[test]
+    fn version_francaise_is_french() {
+        assert_eq!(super::read("1923 S02E06 Only Gunshots to Guide Us HD VF").languages, vec!["french"]);
+    }
+}
