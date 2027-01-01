@@ -224,16 +224,17 @@ pub fn answer(method: &str, path: &str, body: &[u8], queued: &[(u64, u32, u32)])
                         "missing": missing.iter().map(|m| serde_json::json!({ "episode": m.episode, "title": m.title })).collect::<Vec<_>>(),
                         "options": options.iter().map(|o| {
                             let mut j = option_json(o, chosen.as_ref() == Some(o));
-                            // its releases' pages at their source (one each, by name)
-                            let mut pages: Vec<(String, String)> = Vec::new();
-                            for (_, c) in episodist::missing::option_releases(&search, &ranked, o) {
-                                if let Some(u) = c.release.info_url.clone().filter(|u| u.starts_with("http"))
-                                    && !pages.iter().any(|(t, _)| *t == c.release.title)
-                                {
-                                    pages.push((c.release.title.clone(), u));
+                            // its releases' pages at their source (one each, by name): the episodes each
+                            // brings, its source and size, for the phone's menu of them
+                            let mut pages: Vec<(String, String, Vec<u32>, String, i64)> = Vec::new();
+                            for (e, c) in episodist::missing::option_releases(&search, &ranked, o) {
+                                let Some(u) = c.release.info_url.clone().filter(|u| u.starts_with("http")) else { continue };
+                                match pages.iter_mut().find(|p| p.0 == c.release.title) {
+                                    Some(p) => p.2.push(e),
+                                    None => pages.push((c.release.title.clone(), u, vec![e], c.release.indexer.clone(), c.release.size)),
                                 }
                             }
-                            j["pages"] = serde_json::json!(pages.iter().map(|(t, u)| serde_json::json!({ "title": t, "url": u })).collect::<Vec<_>>());
+                            j["pages"] = serde_json::json!(pages.iter().map(|(t, u, e, i, z)| serde_json::json!({ "title": t, "url": u, "episodes": e, "source": i, "size": z })).collect::<Vec<_>>());
                             // (the group the season's episodes had: the same release)
                             j["same"] = serde_json::json!(group.as_deref().is_some_and(|g| episodist::missing::same_as_library(o, g)));
                             j

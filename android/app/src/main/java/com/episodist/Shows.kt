@@ -27,6 +27,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.background
 import androidx.compose.ui.graphics.Color
@@ -325,12 +326,14 @@ private fun Release(showId: Long, season: Int, o: Options?, picked: Option?, pic
                         val selected = x == picked
                         // (a simple dialog's choice: tapped, taken and closed, no radio button; the one
                         // taken now on a tinted ground)
+                        // (into the dialog's margin, 12 dp each side, as a dialog's list goes across
+                        // it; room inside the tinted ground on both sides, the ↗ and its badge in it)
                         Row(
-                            Modifier.fillMaxWidth()
+                            Modifier.wideBy(12.dp)
                                 .clip(androidx.compose.foundation.shape.RoundedCornerShape(16.dp))
                                 .background(if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
                                 .selectable(selected, role = Role.RadioButton) { pick(x); open = false }
-                                .padding(start = 12.dp, top = 8.dp, bottom = 8.dp),
+                                .padding(start = 12.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(Modifier.weight(1f)) {
@@ -350,14 +353,14 @@ private fun Release(showId: Long, season: Int, o: Options?, picked: Option?, pic
 
 /** ↗: a release's page at its source, opened in the browser; several (one an episode): a menu. */
 @Composable
-private fun PagesButton(pages: List<Pair<String, String>>, nudge: Boolean = true, compact: Boolean = false) {
+private fun PagesButton(pages: List<Page>, nudge: Boolean = true, compact: Boolean = false) {
     val context = androidx.compose.ui.platform.LocalContext.current
     var menu by remember { mutableStateOf(false) }
     val go = { url: String -> runCatching { context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))) } }
     Box {
         val button = (if (nudge) Modifier.offset(x = 12.dp) else Modifier).then(if (compact) Modifier.size(36.dp) else Modifier)
         // (moved right by half its touch area: the icon under the checkboxes above)
-        IconButton({ if (pages.size == 1) go(pages[0].second) else menu = true }, button) {
+        IconButton({ if (pages.size == 1) go(pages[0].url) else menu = true }, button) {
             Icon(Icons.AutoMirrored.Filled.OpenInNew, stringResource(R.string.release_page))
         }
         // (several: how many on a badge over the button's bottom right corner, the icon's arrow at
@@ -370,7 +373,18 @@ private fun PagesButton(pages: List<Pair<String, String>>, nudge: Boolean = true
             contentColor = MaterialTheme.colorScheme.surfaceContainerHigh,
         ) { Text(pages.size.toString()) }
         DropdownMenu(menu, { menu = false }) {
-            for ((title, url) in pages) DropdownMenuItem(text = { Text(title, maxLines = 2, overflow = TextOverflow.Ellipsis) }, onClick = { menu = false; go(url) })
+            // (each: the episodes it brings, its source and size under; not known: its name)
+            for (p in pages) DropdownMenuItem(
+                text = {
+                    if (p.episodes.isEmpty()) Text(p.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    else Column {
+                        Text(if (p.episodes.size == 1) stringResource(R.string.episode_n, p.episodes[0]) else stringResource(R.string.episodes_n, ranges(p.episodes)))
+                        val under = listOfNotNull(p.source.ifEmpty { null }, if (p.size > 0) size(p.size) else null).joinToString(", ")
+                        if (under.isNotEmpty()) Text(under, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                },
+                onClick = { menu = false; go(p.url) },
+            )
         }
     }
 }
@@ -572,4 +586,12 @@ private fun ranges(n: List<Int>): String {
         i = j + 1
     }
     return out.joinToString(", ")
+}
+
+/** The whole width and `by` more on each side (into a dialog's margin). */
+private fun Modifier.wideBy(by: androidx.compose.ui.unit.Dp): Modifier = layout { measurable, constraints ->
+    val extra = by.roundToPx() * 2
+    val wide = constraints.copy(minWidth = constraints.maxWidth + extra, maxWidth = constraints.maxWidth + extra)
+    val placeable = measurable.measure(wide)
+    layout(constraints.maxWidth, placeable.height) { placeable.place(-extra / 2, 0) }
 }
