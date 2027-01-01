@@ -28,6 +28,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.background
 import androidx.compose.ui.graphics.Color
@@ -328,7 +330,11 @@ private fun Release(showId: Long, season: Int, o: Options?, picked: Option?, pic
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).heightIn(max = (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp * 0.75f).dp),
             title = { Text(stringResource(R.string.release_for, season)) },
             text = {
-                Column(Modifier.verticalScroll(rememberScrollState())) {
+                // (opened, scrolled to the one taken: at the top, the order as it is)
+                val scroll = rememberScrollState()
+                var takenAt by remember { mutableStateOf<Int?>(null) }
+                LaunchedEffect(takenAt) { takenAt?.let { scroll.scrollTo(it) } }
+                Column(Modifier.verticalScroll(scroll)) {
                     for (x in o.options) {
                         val selected = x == picked
                         // (a simple dialog's choice: tapped, taken and closed, no radio button; the one
@@ -337,6 +343,7 @@ private fun Release(showId: Long, season: Int, o: Options?, picked: Option?, pic
                         // Internet dialog's tiles; room inside on both sides, the ↗ and its badge in it)
                         Row(
                             Modifier.wideBy(8.dp)
+                                .then(if (selected && takenAt == null) Modifier.onGloballyPositioned { takenAt = it.positionInParent().y.toInt() } else Modifier)
                                 // (rounded less than the Internet dialog's: our rows are three lines high)
                                 .clip(androidx.compose.foundation.shape.RoundedCornerShape(16.dp))
                                 .background(if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)

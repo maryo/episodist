@@ -574,6 +574,15 @@ pub fn read_titled(name: &str, titles: &[String]) -> Info {
     read_for(name, None, titles)
 }
 
+/// The episodes a name says it has by now: "Episodes: 1-7 of 7", "Серии: 1-7 из 7" (first, last).
+fn episodes_said(name: &str) -> Option<(u32, u32)> {
+    static SAID: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bepisodes?\s*:?\s*(\d{1,3})\s*-\s*(\d{1,3})\b").unwrap());
+    let english = english(name);
+    let c = SAID.captures(&english)?;
+    let (a, b): (u32, u32) = (c[1].parse().ok()?, c[2].parse().ok()?);
+    (a >= 1 && b >= a && b - a < 100).then_some((a, b))
+}
+
 /// A Russian name's words of seasons and episodes as English ones ("2 сезон (1-13 из 13)": "2
 /// Season (1-13 of 13)", "Сезон: 4 / Серии: 1-6"), to be read as such.
 fn english(name: &str) -> std::borrow::Cow<'_, str> {
@@ -609,7 +618,10 @@ pub fn read_for(name: &str, show: Option<&str>, titles: &[String]) -> Info {
         // no resolution said ("DVDRip.XviD", "HDTV.x264"): not known (it may be anything)
         Some("?")
     };
-    let source = if has("webdl") || pair("web", "dl") {
+    // ("WEB-DLRip": a WEB-DL encoded again, as Russian sources say it)
+    let source = if has("webdlrip") || pair("web", "dlrip") || has("dlrip") {
+        Some("WEBRip")
+    } else if has("webdl") || pair("web", "dl") {
         Some("WEB-DL")
     } else if has("webrip") || pair("web", "rip") {
         Some("WEBRip")
@@ -1283,6 +1295,13 @@ fn read_release(r: &Release, show: &str, season: u32, prefs: &Prefs) -> Info {
     if info.show.as_deref() == Some(show) && info.season.is_none() {
         info.season = Some(season);
     }
+    // the episodes its name says it has by now ("Episodes: 1-7 of 7", "Серии: 1-7 из 7"): a
+    // source that adds each one as it airs to the same torrent, its date the first one's
+    if info.episodes.is_empty()
+        && let Some((a, b)) = episodes_said(&r.title)
+    {
+        info.episodes = (a..=b).collect();
+    }
     // its sound read from a video's header before (its torrent downloaded once): that, not what
     // its name says (a release whose sound proved not the one wanted not taken again)
     if let Some(sound) = crate::facts::of(&r.title, crate::facts::hash_of(r).as_deref(), r.size).and_then(|f| f.sound).filter(|s| !s.is_empty()) {
@@ -1417,7 +1436,9 @@ pub fn candidates(found: &[Release], show: &str, original: Option<&str>, season:
                 let per_episode = match () {
                     _ if r.size <= 0 || info.season_count().is_none() => 0,
                     _ if held > 0 => r.size / held,
-                    _ => r.size / short.map_or(count, |(f, _)| f.max(1)),
+                    // (as few files as a source says, over them: the pack may hold only so many;
+                    // one file said, not believed: some sources say 1 of any torrent)
+                    _ => r.size / short.filter(|(f, _)| *f > 1).map_or(count, |(f, _)| f),
                 };
                 Candidate { per_episode, release: r.clone(), info, season, short }
             })
@@ -2428,3 +2449,15 @@ mod corpus {
     }
 }
 
+
+
+#[cfg(test)]
+mod said_tests {
+    #[test]
+    fn episodes_said_and_dlrip() {
+        assert_eq!(super::episodes_said("1923: A Yellowstone Origin Story / 1923 / Season: 2 / Episodes: 1-7 of 7 [2025, USA, drama, western, WEB-DLRip] MVO"), Some((1, 7)));
+        assert_eq!(super::episodes_said("Черное зеркало / Black Mirror / Сезон 4 / Серии 1-6 (6) [2017]"), Some((1, 6)));
+        assert_eq!(super::episodes_said("Show S01E01-E03 1080p"), None);
+        assert_eq!(super::read("1923 / Season: 2 / Episodes: 1-7 of 7 [2025, WEB-DLRip]").source, Some("WEBRip"));
+    }
+}
