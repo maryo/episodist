@@ -1248,6 +1248,7 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
     let mut lengths: std::collections::HashMap<i32, f64> = std::collections::HashMap::new();
     // (how it goes logged a minute apart)
     let mut logged = Instant::now();
+    let mut logged_why = Instant::now();
     // how far the current episode was whole from its start, when (the last minute)
     let mut grew: std::collections::VecDeque<(Instant, i64)> = std::collections::VecDeque::new();
     let mut resume_saved = Instant::now();
@@ -1336,6 +1337,10 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
             }
             // (no stall while paused)
             since = Instant::now();
+            // (the speeds measured anew: the time paused counted in, the start seemed to grow
+            // slowly a minute after going on, not playable)
+            came.clear();
+            grew.clear();
         }
         let have = handle.file_progress(false)?;
         let done: i64 = picked.iter().map(|(i, _)| have.get(*i as usize).copied().unwrap_or(0)).sum();
@@ -1367,9 +1372,31 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
             grew.pop_front();
         }
         let start_rate = match (grew.front(), grew.back()) {
-            (Some((t0, w0)), Some((t1, w1))) if !paused && t1.duration_since(*t0) >= Duration::from_secs(20) => (w1 - w0) as f64 / t1.duration_since(*t0).as_secs_f64(),
+            (Some((t0, w0)), Some((t1, w1))) if !paused && t1.duration_since(*t0) >= Duration::from_secs(10) => (w1 - w0) as f64 / t1.duration_since(*t0).as_secs_f64(),
             _ => 0.0,
         };
+        // not playable yet: why, each 5 s (a minute apart it came whole, at 30 MB/s)
+        if !paused && logged_why.elapsed() >= Duration::from_secs(5)
+            && let Some((i, to)) = picked.iter().find(|(i, to)| is_video(to) && !plays_now.contains(to) && have.get(*i as usize).copied().unwrap_or(0) < files[*i as usize].1)
+        {
+            logged_why = Instant::now();
+            let f = &entries[*i as usize];
+            let (first, last) = ((f.offset / piece) as i32, ((f.offset + f.size - 1) / piece) as i32);
+            let ends: Vec<i32> = (first..(first + 8).min(last + 1)).chain(last.saturating_sub(3).max(first)..=last).filter(|p| !handle.have_piece(*p).unwrap_or(false)).collect();
+            let mut at = first;
+            while at <= last && handle.have_piece(at).unwrap_or(false) {
+                at += 1;
+            }
+            crate::log(&format!(
+                "download: not playable yet{}: ends missing {ends:?}, whole from its start {} MB (gap at piece {at}), it grows {:.1} MB/s, all {:.1} MB/s, {} of {} MB come",
+                if to.exists() { " (named)" } else { "" },
+                (((at as i64) * piece - f.offset).clamp(0, f.size)) >> 20,
+                start_rate / 1e6,
+                rate / 1e6,
+                have.get(*i as usize).copied().unwrap_or(0) >> 20,
+                f.size >> 20
+            ));
+        }
         // how it goes, a minute apart (in the log): what is there from the start without a gap
         // against all that came, and who sends it (to tell why gaps stay)
         if logged.elapsed() >= Duration::from_secs(60) {
