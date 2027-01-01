@@ -357,7 +357,10 @@ private fun PagesButton(pages: List<Pair<String, String>>, nudge: Boolean = true
     Box {
         // (moved right by half its touch area: the icon under the checkboxes above)
         IconButton({ if (pages.size == 1) go(pages[0].second) else menu = true }, (if (nudge) Modifier.offset(x = 12.dp) else Modifier).then(if (compact) Modifier.size(36.dp) else Modifier)) {
-            Icon(Icons.AutoMirrored.Filled.OpenInNew, stringResource(R.string.release_page))
+            // (several: how many on a badge, a menu of them; one: its page at once)
+            if (pages.size > 1) BadgedBox(badge = { Badge { Text(pages.size.toString()) } }) {
+                Icon(Icons.AutoMirrored.Filled.OpenInNew, stringResource(R.string.release_page))
+            } else Icon(Icons.AutoMirrored.Filled.OpenInNew, stringResource(R.string.release_page))
         }
         DropdownMenu(menu, { menu = false }) {
             for ((title, url) in pages) DropdownMenuItem(text = { Text(title, maxLines = 2, overflow = TextOverflow.Ellipsis) }, onClick = { menu = false; go(url) })
