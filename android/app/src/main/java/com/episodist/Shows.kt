@@ -214,9 +214,10 @@ fun ShowScreen(pc: Pc, show: Show, checkedAtFirst: Set<Int>, snackbar: SnackbarH
                             val on = subtitles[l] == true
                             ListItem(
                                 headlineContent = { Text(language(l)) },
-                                trailingContent = { Switch(on, null) },
+                                // (a check box, as the seasons above: both chosen for the download)
+                                trailingContent = { Checkbox(on, null) },
                                 colors = rowColors(),
-                                modifier = Modifier.toggleable(on, role = Role.Switch) { subtitles[l] = it },
+                                modifier = Modifier.toggleable(on, role = Role.Checkbox) { subtitles[l] = it },
                             )
                         }
                     }
