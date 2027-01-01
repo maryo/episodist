@@ -8890,6 +8890,8 @@ impl Component for RenameWindow {
                                 glyph_text("\u{E768}", 10.0, green.clone()).vertical_alignment(VerticalAlignment::Center).into(),
                                 TextBlock::new().text(playable.to_string()).foreground(green.clone()).vertical_alignment(VerticalAlignment::Center).into(),
                             ] as Vec<View>)
+                            // (paused: grey, what is there plays, nothing more comes)
+                            .opacity(if paused { 0.45 } else { 1.0 })
                             .tip(format!("{} {playable}", tr("Lze přehrát:", "Can be played already:")))
                             .into(),
                     );
