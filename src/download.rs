@@ -1531,6 +1531,10 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
             told.push(i);
             let Some(tracks) = crate::sync::audio_languages(&path) else { continue };
             let known: Vec<String> = tracks.iter().flatten().cloned().collect();
+            // (kept: looked for again, its sound known, not guessed from its name)
+            if !known.is_empty() {
+                crate::facts::remember_sound(release, Some(&hash), &known);
+            }
             // none saying a language: cannot be told, kept
             if !known.is_empty() && !known.iter().any(|l| sound.contains(l)) && tracks.iter().all(Option::is_some) {
                 let _ = manager.session().remove_torrent(&handle, RemoveFlags::DELETE_PARTFILE);

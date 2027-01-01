@@ -108,6 +108,8 @@ pub fn known(r: &Release) -> Option<Swarm> {
 /// read, or not yet; empty: its files' names say none).
 pub fn holds(r: &Release) -> Option<Vec<(u32, u32)>> {
     INSIDE.lock().unwrap().get(&key(r)).filter(|(t, _)| t.elapsed() < KEPT).and_then(|(_, h)| h.clone())
+        // (read another time: kept on the disk)
+        .or_else(|| crate::facts::of(&r.title, crate::facts::hash_of(r).as_deref()).and_then(|f| f.holds))
 }
 
 /// Whether a release's files are being read now.
@@ -236,6 +238,7 @@ fn ask_one(r: &Release, list: bool) {
     let listed = |files: Vec<(String, i64)>| {
         let episodes = episodes_in(&files);
         crate::log(&format!("swarm: {}: {} files, episodes {episodes:?}", r.title, files.len()));
+        crate::facts::remember_holds(&r.title, crate::facts::hash_of(r).as_deref(), &episodes);
         INSIDE.lock().unwrap().insert(k.clone(), (Instant::now(), Some(episodes)));
         learned();
     };

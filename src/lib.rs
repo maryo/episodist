@@ -20,6 +20,7 @@ pub mod release;
 pub mod missing;
 pub mod download;
 pub mod swarm;
+pub mod facts;
 pub mod queue;
 pub mod remote;
 

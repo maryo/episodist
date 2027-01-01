@@ -3039,16 +3039,8 @@ impl RenameWindow {
             } else {
                 Vec::new()
             };
-            // the releases to try instead (sound not the one wanted): the others with its episode
-            let alternatives: Vec<episodist::prowlarr::Release> = match self.hunts.get(&(k.0, k.1)) {
-                Some(hunt @ SeasonSearch::Done { found, show: name, language, .. }) => episodist::release::ranked(&episodist::swarm::apply(found), name, language.as_deref(), k.1, &[k.2], &search_prefs(&self.config.torrents.prefs, hunt))
-                    .into_iter()
-                    .filter(|c| c.release.title != release.title && (c.info.is_season_pack() || c.info.episodes.contains(&k.2)))
-                    .map(|c| c.release)
-                    .take(5)
-                    .collect(),
-                _ => Vec::new(),
-            };
+            // (no releases to try instead: the one chosen only, see the agent's run_job)
+            let alternatives: Vec<episodist::prowlarr::Release> = Vec::new();
             let entry = match by_show.iter_mut().find(|(s, _)| s.id == show.id) {
                 Some(e) => e,
                 None => {

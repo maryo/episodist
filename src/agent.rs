@@ -652,14 +652,17 @@ fn run_job(shared: &Arc<Mutex<Shared>>, job: Job, control: Arc<Control>) {
     let subs = subtitle_worker(&job);
     let seen: std::cell::RefCell<std::collections::HashSet<PathBuf>> = Default::default();
     let told_files = std::cell::Cell::new(false);
-    // the release, then those to try instead when its sound is not the one wanted
+    // (what its sound proved not to be: the release fails, see below)
     let mut set_aside: Vec<PathBuf> = Vec::new();
     let mut outcome: Option<Result<(String, download::Outcome), String>> = None;
     // (one failing for a while: the job is tried again later, not failed)
     let mut transient = false;
     // (a release whose files were in error, fixed: tried again at once, once)
     let mut fixed = false;
-    let releases: Vec<_> = std::iter::once(job.release.clone()).chain(job.alternatives.iter().cloned()).collect();
+    // (the release chosen only: never another one in its place unasked, not even when its sound
+    // is not the one wanted; it fails then, saying so, and another is chosen by hand.
+    // `alternatives` of jobs queued before: not tried)
+    let releases: Vec<_> = vec![job.release.clone()];
     let mut at = 0;
     while let Some(release) = releases.get(at).cloned() {
         at += 1;

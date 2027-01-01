@@ -71,6 +71,33 @@ const LANGUAGE_WORDS: &[(&str, &str)] = &[
     ("swedish", "swedish"), ("danish", "danish"), ("norwegian", "norwegian"), ("finnish", "finnish"),
 ];
 
+/// A sound track's language code ("en", "cze") as the names say languages ("english", "czech").
+fn language_of_code(code: &str) -> Option<&'static str> {
+    Some(match code.to_lowercase().as_str() {
+        "en" | "eng" => "english",
+        "cs" | "cze" | "ces" => "czech",
+        "sk" | "slo" | "slk" => "slovak",
+        "de" | "ger" | "deu" => "german",
+        "fr" | "fre" | "fra" => "french",
+        "it" | "ita" => "italian",
+        "es" | "spa" => "spanish",
+        "pl" | "pol" => "polish",
+        "ru" | "rus" => "russian",
+        "hu" | "hun" => "hungarian",
+        "pt" | "por" => "portuguese",
+        "nl" | "dut" | "nld" => "dutch",
+        "tr" | "tur" => "turkish",
+        "ja" | "jpn" => "japanese",
+        "ko" | "kor" => "korean",
+        "hi" | "hin" => "hindi",
+        "sv" | "swe" => "swedish",
+        "da" | "dan" => "danish",
+        "no" | "nor" | "nb" | "nob" => "norwegian",
+        "fi" | "fin" => "finnish",
+        _ => return None,
+    })
+}
+
 impl Info {
     /// The dynamic ranges it plays in: "SDR", "HDR10", "Dolby Vision" (Dolby Vision with HDR10
     /// beside: both, whichever a player has).
@@ -1255,6 +1282,14 @@ fn read_release(r: &Release, show: &str, season: u32, prefs: &Prefs) -> Info {
     }
     if info.show.as_deref() == Some(show) && info.season.is_none() {
         info.season = Some(season);
+    }
+    // its sound read from a video's header before (its torrent downloaded once): that, not what
+    // its name says (a release whose sound proved not the one wanted not taken again)
+    if let Some(sound) = crate::facts::of(&r.title, crate::facts::hash_of(r).as_deref()).and_then(|f| f.sound).filter(|s| !s.is_empty()) {
+        info.languages = sound.iter().filter_map(|c| language_of_code(c)).collect();
+        info.languages.dedup();
+        info.multi = sound.len() > 1;
+        info.dubbed = false;
     }
     // every season: the ones begun when it was published (none known: as many as there are)
     if let Some((first, u32::MAX)) = info.seasons {
