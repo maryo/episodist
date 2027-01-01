@@ -322,7 +322,10 @@ private fun Release(showId: Long, season: Int, o: Options?, picked: Option?, pic
         AlertDialog(
             onDismissRequest = { open = false },
             properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            // (at most 75 % of the app's height, about as the Internet dialog is high (69 % of the whole
+            // screen, the system's bars in it): the screen behind it still seen, a dialog; a
+            // longer list scrolls)
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).heightIn(max = (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp * 0.75f).dp),
             title = { Text(stringResource(R.string.release_for, season)) },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
@@ -334,7 +337,8 @@ private fun Release(showId: Long, season: Int, o: Options?, picked: Option?, pic
                         // Internet dialog's tiles; room inside on both sides, the ↗ and its badge in it)
                         Row(
                             Modifier.wideBy(8.dp)
-                                .clip(androidx.compose.foundation.shape.RoundedCornerShape(28.dp))
+                                // (rounded less than the Internet dialog's: our rows are three lines high)
+                                .clip(androidx.compose.foundation.shape.RoundedCornerShape(16.dp))
                                 .background(if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
                                 .selectable(selected, role = Role.RadioButton) { pick(x); open = false }
                                 .padding(start = 20.dp, end = 14.dp, top = 12.dp, bottom = 12.dp),
