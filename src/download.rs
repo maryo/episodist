@@ -1366,7 +1366,11 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
             }
             ((at as i64) * piece - f.offset).clamp(0, f.size)
         });
-        if let Some(w) = whole_start {
+        // (paused: not measured; it grew nothing then, and 20 s on that was taken as too slow: an
+        // episode playable lost its icon while paused, and after going on until measured again)
+        if let Some(w) = whole_start
+            && !paused
+        {
             grew.push_back((now, w));
         }
         while grew.front().is_some_and(|(t, _)| now.duration_since(*t) > Duration::from_secs(60)) {

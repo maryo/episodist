@@ -160,13 +160,10 @@ private fun GroupCard(pc: Pc, g: Group) {
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                // (folded: how many episodes play already, as the Windows table has it; unfolded,
-                // each episode says it)
-                val plays = g.jobs.sumOf { j -> (j.status as? Status.Going)?.let { st -> j.targets.count { t -> t.isNotEmpty() && st.playable.any { it.startsWith(t) } } } ?: 0 }
-                if (!open && plays > 0) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Icon(Icons.Outlined.PlayCircle, stringResource(R.string.playable), tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
-                    Text(plays.toString(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
-                }
+                // (folded: whether one can start watching, the icon alone; unfolded, each episode
+                // says it)
+                val plays = g.jobs.any { j -> (j.status as? Status.Going)?.let { st -> j.targets.any { t -> t.isNotEmpty() && st.playable.any { it.startsWith(t) } } } == true }
+                if (!open && plays) Icon(Icons.Outlined.PlayCircle, stringResource(R.string.playable), tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
                 // (its speed beside its percentage, while it goes)
                 // (and the time left at it: "3,0 MB/s · 12 min")
                 if (going.isNotEmpty() && !paused && going.any { !it.metadata }) Text(rate(rateNow) + (if (rateNow > 0 && total > done) " · " + left((total - done) / rateNow) else ""), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
