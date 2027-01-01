@@ -1192,17 +1192,10 @@ impl Picture {
     /// (four stars 0.7 to 0.9: 4 to 0.8, 4.5 from it); on its resolution's scale (1080p and
     /// above up to five; 720p its own stars made smaller, up to two; lower one).
     pub fn half_stars(ratio: f64, quality: Option<&str>) -> u8 {
-        let half = match ratio {
-            r if r < 0.175 => 2,
-            r if r < 0.35 => 3,
-            r if r < 0.425 => 4,
-            r if r < 0.5 => 5,
-            r if r < 0.6 => 6,
-            r if r < 0.7 => 7,
-            r if r < 0.8 => 8,
-            r if r < 0.9 => 9,
-            _ => 10,
-        };
+        // (each half star down 22 % fewer bits: the picture grows as the log of them, not in
+        // step; five from the ideal; so on a corpus of 4800 releases spread, not most at one
+        // and a half or five)
+        let half = HALF_STEPS.iter().position(|t| ratio >= *t).map_or(2, |i| 10 - i as u8);
         // (720p on its own scale made smaller, not cut: its best two stars, as a weak 1080p; a
         // very good one one and a half; lower resolutions one)
         match quality {
@@ -1212,18 +1205,22 @@ impl Picture {
         }
     }
 
-    /// From the bit rate over the ideal one.
+    /// From the bit rate over the ideal one (the whole stars of half_stars).
     pub fn of(ratio: f64) -> Picture {
         match ratio {
-            r if r < 0.35 => Picture::Poor,
-            r if r < 0.5 => Picture::Fair,
-            r if r < 0.7 => Picture::Good,
-            r if r < 0.9 => Picture::VeryGood,
+            r if r < HALF_STEPS[6] => Picture::Poor,
+            r if r < HALF_STEPS[4] => Picture::Fair,
+            r if r < HALF_STEPS[2] => Picture::Good,
+            r if r < HALF_STEPS[0] => Picture::VeryGood,
             r if r <= 2.0 => Picture::Excellent,
             _ => Picture::NeedlesslyBig,
         }
     }
 }
+
+/// Where each half star begins, in bit rate over the ideal one, the best first: five from the
+/// ideal, each half star down 22 % fewer bits (0.78 of the one above).
+const HALF_STEPS: [f64; 8] = [1.0, 0.78, 0.608, 0.475, 0.370, 0.289, 0.225, 0.176];
 
 /// A WEB-DL, the service's stream as it sent it, counted as this many times its bit rate: the
 /// service's encoder, from the master, beats an encoding of the stream again at the same bit rate
@@ -1720,8 +1717,8 @@ pub fn rank_but_seeders(c: &Candidate, original: Option<&str>, prefs: &Prefs, pi
     (picture_tier(c, prefs), quality, sound, std::cmp::Reverse((a, b, d, e, picture, g, h, i, j)))
 }
 
-/// Under this share of the ideal bit rate a picture is poor (two stars or fewer).
-const GOOD_PICTURE: f64 = 0.5;
+/// Under this share of the ideal bit rate a picture is poor (two and a half stars or fewer).
+const GOOD_PICTURE: f64 = HALF_STEPS[4];
 
 /// Where a release stands before its resolution is looked at: 0 a good picture (or not known);
 /// 1 a resolution above every allowed one, with a good picture, in a dynamic range listed (a 4K
@@ -1964,10 +1961,10 @@ mod tests {
             Choice::Picked { episodes, .. } => assert_eq!(episodes[0].1.info.group.as_deref(), Some("GrpB")),
             other => panic!("{other:?}"),
         }
-        // (8-bit listed first: the 8-bit one, both of five stars)
+        // (8-bit listed first: still the 10-bit one, half a star better at the same size)
         let eight_first = Prefs { codecs: vec!["H.264".into(), "H.265 8bit".into(), "H.265 10bit".into()], ..Prefs::default() };
         match choose(&found, "Show", Some("English"), 1, &[2], &eight_first, None) {
-            Choice::Picked { episodes, .. } => assert_eq!(episodes[0].1.info.group.as_deref(), Some("GrpD")),
+            Choice::Picked { episodes, .. } => assert_eq!(episodes[0].1.info.group.as_deref(), Some("GrpC")),
             other => panic!("{other:?}"),
         }
         // …and 10-bit first when listed so
@@ -2545,5 +2542,45 @@ mod vf_tests {
     #[test]
     fn version_francaise_is_french() {
         assert_eq!(super::read("1923 S02E06 Only Gunshots to Guide Us HD VF").languages, vec!["french"]);
+    }
+}
+
+#[cfg(test)]
+mod corpus_stars {
+    /// The stars of a corpus of real releases (tmp/corpus: corpus.jsonl, runtimes.json), written
+    /// to tmp/corpus/stars.tsv: quality, source, codec, encoded, Mb/s, ratio, half stars, title.
+    #[test]
+    #[ignore]
+    fn corpus() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tmp/corpus");
+        let runtimes: std::collections::HashMap<String, Option<u32>> = serde_json::from_str(&std::fs::read_to_string(dir.join("runtimes.json")).unwrap()).unwrap();
+        let mut by: std::collections::BTreeMap<(String, u32, u64), Vec<crate::prowlarr::Release>> = Default::default();
+        for l in std::fs::read_to_string(dir.join("corpus.jsonl")).unwrap().lines() {
+            let v: serde_json::Value = serde_json::from_str(l).unwrap();
+            let (show, season, tvmaze) = (v["show"].as_str().unwrap_or("").to_string(), v["season"].as_u64().unwrap_or(1) as u32, v["tvmaze"].as_u64().unwrap_or(0));
+            let r = crate::prowlarr::Release { title: v["title"].as_str().unwrap_or("").to_string(), size: v["size"].as_i64().unwrap_or(0), seeders: v["seeders"].as_i64(), ..Default::default() };
+            by.entry((show, season, tvmaze)).or_default().push(r);
+        }
+        let mut out = String::new();
+        for ((show, season, tvmaze), found) in by {
+            let runtime = runtimes.get(&tvmaze.to_string()).copied().flatten();
+            let prefs = super::Prefs { runtime, qualities: vec!["2160p".into(), "1080p".into(), "720p".into(), "480p".into()], ..super::Prefs::default() };
+            let wanted: Vec<u32> = (1..=40).collect();
+            for c in super::candidates(&found, &show, None, season, &wanted, &prefs) {
+                let (Some(r), Some(mbps)) = (c.picture_ratio(runtime), c.video_mbps(runtime)) else { continue };
+                out.push_str(&format!(
+                    "{}\t{}\t{}\t{}\t{:.2}\t{:.3}\t{}\t{}\n",
+                    c.info.quality.unwrap_or("?"),
+                    c.info.source.unwrap_or("-"),
+                    c.info.codec.unwrap_or("-"),
+                    c.info.encoded,
+                    mbps,
+                    r,
+                    c.half_stars(runtime).unwrap_or(0),
+                    c.release.title
+                ));
+            }
+        }
+        std::fs::write(dir.join("stars.tsv"), out).unwrap();
     }
 }
