@@ -1387,9 +1387,15 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
             while at <= last && handle.have_piece(at).unwrap_or(false) {
                 at += 1;
             }
+            // (ends missing: up again, libtorrent may have set them back to the file's level; else
+            // only a minute on, the end came a minute late)
+            if !ends.is_empty() {
+                ends_first(&priorities);
+            }
             crate::log(&format!(
-                "download: not playable yet{}: ends missing {ends:?}, whole from its start {} MB (gap at piece {at}), it grows {:.1} MB/s, all {:.1} MB/s, {} of {} MB come",
+                "download: not playable yet{}: ends missing {ends:?} (levels {:?}), whole from its start {} MB (gap at piece {at}), it grows {:.1} MB/s, all {:.1} MB/s, {} of {} MB come",
                 if to.exists() { " (named)" } else { "" },
+                ends.iter().map(|p| handle.piece_priority(*p).unwrap_or(255)).collect::<Vec<_>>(),
                 (((at as i64) * piece - f.offset).clamp(0, f.size)) >> 20,
                 start_rate / 1e6,
                 rate / 1e6,
@@ -1622,6 +1628,8 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
         if reseq.is_some_and(|at| Instant::now() >= at) {
             reseq = None;
             resequence(&priorities);
+            // (the files' levels applied by now, the ends set back to them: up again)
+            ends_first(&priorities);
         }
         // the piece the current and the next episodes' starts wait for, held up by a slow peer
         // (in order, the rest goes on past it, the start stays: not playable, the next episode not
