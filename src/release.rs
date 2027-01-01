@@ -1227,7 +1227,7 @@ impl Picture {
 /// A WEB-DL, the service's stream as it sent it, counted as this many times its bit rate: the
 /// service's encoder, from the master, beats an encoding of the stream again at the same bit rate
 /// (no step: the same bit rate half a star or so above an encoded one, not one and a half).
-const STREAM_AS_SENT: f64 = 1.3;
+const STREAM_AS_SENT: f64 = 1.2;
 
 impl Candidate {
     /// Its picture's bit rate, as H.264 would need for the same (H.265 about 1.5 times fewer
@@ -1270,7 +1270,7 @@ impl Candidate {
     }
 
     /// Its picture's bit rate over the ideal one (None: its size not known). A WEB-DL, the
-    /// service's own stream as sent: its bit rate counted 1.3 times (see STREAM_AS_SENT).
+    /// service's own stream as sent: its bit rate counted 1.2 times (see STREAM_AS_SENT).
     /// Encoded again (a WEBRip, a WEB-DL "x265"): by its bit rate, four and a half stars at most.
     pub fn picture_ratio(&self, runtime: Option<u32>) -> Option<f64> {
         let r = self.video_mbps(runtime)? / self.ideal_mbps();
