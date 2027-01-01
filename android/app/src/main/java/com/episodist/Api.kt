@@ -54,7 +54,7 @@ data class Season(val number: Int, val episodes: List<Episode>) {
 }
 
 /** A release to choose for a season: a group in a quality (as the PC's dialog has them). */
-data class Option(val group: String, val quality: String, val desc: String, val count: Int, val perEpisode: Long?, val seeders: Long?, val several: Boolean, val chosen: Boolean, val same: Boolean = false, val picture: String? = null, val rest: String? = null, val pages: List<Pair<String, String>> = emptyList(), val seedersBy: String = "source", val knownOf: Pair<Int, Int> = 0 to 0, val said: Long? = null, val short: Pair<Int, Int>? = null, val community: String? = null)
+data class Option(val group: String, val quality: String, val desc: String, val count: Int, val perEpisode: Long?, val seeders: Long?, val several: Boolean, val chosen: Boolean, val same: Boolean = false, val picture: String? = null, val rest: String? = null, val pages: List<Pair<String, String>> = emptyList(), val seedersBy: String = "source", val knownOf: Pair<Int, Int> = 0 to 0, val said: Long? = null, val short: Pair<Int, Int>? = null, val community: String? = null, val has: List<Int> = emptyList(), val torrents: Int = 1)
 
 /** A season's releases looked for: the episodes missing, the options; or why none. */
 /** What the PC tells as it changes. */
@@ -275,7 +275,9 @@ object Api {
                     x.optJSONArray("known_of")?.let { it.optInt(0) to it.optInt(1) } ?: (0 to 0),
                     if (x.isNull("said")) null else x.optLong("said"),
                     x.optJSONArray("short")?.let { it.optInt(0) to it.optInt(1) },
-                    x.optString("community").takeIf { it.isNotEmpty() && it != "null" })
+                    x.optString("community").takeIf { it.isNotEmpty() && it != "null" },
+                    x.optJSONArray("has")?.let { h -> (0 until h.length()).map { h.getInt(it) } } ?: emptyList(),
+                    x.optInt("torrents", 1))
             },
             whyCode = o.optString("why_code").ifEmpty { null },
             address = o.optString("address").ifEmpty { null },

@@ -27,6 +27,8 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.background
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.LocalFocusManager
@@ -321,16 +323,21 @@ private fun Release(showId: Long, season: Int, o: Options?, picked: Option?, pic
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     for (x in o.options) {
                         val selected = x == picked
+                        // (a simple dialog's choice: tapped, taken and closed, no radio button; the one
+                        // taken now on a tinted ground)
                         Row(
-                            Modifier.fillMaxWidth().selectable(selected, role = Role.RadioButton) { pick(x); open = false }.padding(vertical = 10.dp),
+                            Modifier.fillMaxWidth()
+                                .clip(androidx.compose.foundation.shape.RoundedCornerShape(16.dp))
+                                .background(if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
+                                .selectable(selected, role = Role.RadioButton) { pick(x); open = false }
+                                .padding(start = 12.dp, top = 8.dp, bottom = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            RadioButton(selected, null)
-                            Column(Modifier.padding(start = 16.dp).weight(1f)) {
-                                OptionLines(x, o.missing.size)
+                            Column(Modifier.weight(1f)) {
+                                OptionLines(x, o.missing.size, if (selected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface)
                             }
                             // its page at its source (several, one an episode: a menu of them)
-                            x.pages.takeIf { it.isNotEmpty() }?.let { PagesButton(it, nudge = false) }
+                            x.pages.takeIf { it.isNotEmpty() }?.let { PagesButton(it, nudge = false, compact = true) }
                         }
                     }
                 }
@@ -343,13 +350,13 @@ private fun Release(showId: Long, season: Int, o: Options?, picked: Option?, pic
 
 /** ↗: a release's page at its source, opened in the browser; several (one an episode): a menu. */
 @Composable
-private fun PagesButton(pages: List<Pair<String, String>>, nudge: Boolean = true) {
+private fun PagesButton(pages: List<Pair<String, String>>, nudge: Boolean = true, compact: Boolean = false) {
     val context = androidx.compose.ui.platform.LocalContext.current
     var menu by remember { mutableStateOf(false) }
     val go = { url: String -> runCatching { context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))) } }
     Box {
         // (moved right by half its touch area: the icon under the checkboxes above)
-        IconButton({ if (pages.size == 1) go(pages[0].second) else menu = true }, if (nudge) Modifier.offset(x = 12.dp) else Modifier) {
+        IconButton({ if (pages.size == 1) go(pages[0].second) else menu = true }, (if (nudge) Modifier.offset(x = 12.dp) else Modifier).then(if (compact) Modifier.size(36.dp) else Modifier)) {
             Icon(Icons.AutoMirrored.Filled.OpenInNew, stringResource(R.string.release_page))
         }
         DropdownMenu(menu, { menu = false }) {
@@ -397,6 +404,8 @@ private fun optionFacts(o: Option, of: Int, grey: Color = MaterialTheme.colorSch
     if (o.same) parts += stringResource(R.string.same_as_yours) to false
     // (a pack that may hold only some: as many files as said; else what it has, when it lacks some)
     if (o.short != null) parts += pluralStringResource(R.plurals.only_files_n, o.short.first, o.short.first) + " " + pluralStringResource(R.plurals.for_episodes_n, o.short.second, o.short.second) to false
+    // (lacking some: which it has, short: "jen díl 5", "jen díly 1–3, 5")
+    else if (o.count < of && o.has.isNotEmpty()) parts += (if (o.has.size == 1) stringResource(R.string.only_episode, o.has[0]) else stringResource(R.string.only_episodes, ranges(o.has))) to false
     else if (o.count < of) parts += stringResource(R.string.has_missing_of, o.count, of) to false
     // seeders: asked who shares them all, as many (the fewest when several); else about as many,
     // as the source says or some were found to have; an old torrent's number, dimmer
@@ -539,4 +548,18 @@ private fun airsWhen(at: Long): String {
         1 -> stringResource(R.string.airs_tomorrow, clock)
         else -> pluralStringResource(R.plurals.airs_in_days, days, days)
     }
+}
+
+/** Episodes' numbers short: "1–3, 5". */
+private fun ranges(n: List<Int>): String {
+    val sorted = n.sorted()
+    val out = mutableListOf<String>()
+    var i = 0
+    while (i < sorted.size) {
+        var j = i
+        while (j + 1 < sorted.size && sorted[j + 1] == sorted[j] + 1) j++
+        out += if (j > i + 1) "${sorted[i]}–${sorted[j]}" else if (j == i + 1) "${sorted[i]}, ${sorted[j]}" else "${sorted[i]}"
+        i = j + 1
+    }
+    return out.joinToString(", ")
 }

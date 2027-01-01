@@ -35,6 +35,10 @@ pub struct SeasonOption {
     pub desc: String,
     /// How many of the episodes it has
     pub count: usize,
+    /// Which of the episodes missing it has (their numbers)
+    pub has: Vec<u32>,
+    /// How many torrents it is downloaded from (1: a pack, or one episode)
+    pub torrents: usize,
     /// Its average size an episode (bytes; None: not known)
     pub per_episode: Option<i64>,
     /// How good its picture likely is (by its bit rate; None: its size not known)
@@ -87,10 +91,11 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
         let g = c.info.group.clone().unwrap_or_else(|| format!("={}", c.release.title));
         // (one group's releases of another source or codec: another option)
         let kind = kind_of(c);
-        if out.iter().any(|o| o.group.eq_ignore_ascii_case(&g) && o.quality == kind) {
+        if out.iter().any(|o| same_group(&o.group, &g) && o.quality == kind) {
             continue;
         }
-        let count = numbers.iter().filter(|&&e| option_has(c, e) || ranked.iter().any(|d| same_option(d, &g, &kind) && option_has(d, e))).count();
+        let has: Vec<u32> = numbers.iter().copied().filter(|&e| option_has(c, e) || ranked.iter().any(|d| same_option(d, &g, &kind) && option_has(d, e))).collect();
+        let count = has.len();
         // (no quality said: nothing written, its absence says it)
         let shown_quality = (q != "?").then_some(q);
         let sound = sound_label(&c.info);
@@ -130,7 +135,8 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
         let picture = (!rates.is_empty() && rates.len() == taken.len()).then(|| crate::release::Picture::of(rates.iter().sum::<f64>() / rates.len() as f64).capped(c.info.quality));
         let short = taken.iter().find_map(|t| t.short);
         let community = taken.iter().find_map(|t| t.info.community.clone());
-        out.push(SeasonOption { group: g, community, quality: kind, desc, count, per_episode, picture, seeders, several: taken.len() > 1, seeders_by, known_of, said, short });
+        let torrents = taken.len();
+        out.push(SeasonOption { group: g, community, quality: kind, desc, count, has, torrents, per_episode, picture, seeders, several: taken.len() > 1, seeders_by, known_of, said, short });
     }
     // the order (the first one is the one chosen), each step deciding only between those alike in
     // the ones before: one known not to be had whole (a release nobody shares) last; the
@@ -139,7 +145,7 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
     // their order (a weak one after a higher one with a very good picture); from four stars the codec preferred, then the better picture (under four:
     // the picture first); then as ranked (range, source, sound, groups, seeders)
     let library = if let SeasonSearch::Done { group, .. } = hunt { group.clone() } else { None };
-    let place = |o: &SeasonOption| ranked.iter().position(|c| c.info.group.clone().unwrap_or_else(|| format!("={}", c.release.title)).eq_ignore_ascii_case(&o.group) && kind_of(c) == o.quality);
+    let place = |o: &SeasonOption| ranked.iter().position(|c| same_group(&c.info.group.clone().unwrap_or_else(|| format!("={}", c.release.title)), &o.group) && kind_of(c) == o.quality);
     let key = |o: &SeasonOption| {
         let first = place(o).map(|i| &ranked[i]);
         let dead = o.seeders == Some(0);
@@ -257,10 +263,30 @@ pub fn name_rest(name: &str) -> String {
 
 pub fn same_option(c: &crate::release::Candidate, group: &str, kind: &str) -> bool {
     match group.strip_prefix('=') {
-        // a release without a group: itself
-        Some(title) => c.info.group.is_none() && c.release.title == title,
+        // a release without a group: those named as it is but for the episode ("1923 [HDTV
+        // 720p][S02E05][[Cap.205]]", "…[S02E06][[Cap.206]]": one uploader's, one after the other)
+        Some(title) => c.info.group.is_none() && kind_of(c) == kind && no_group_stem(&c.release.title) == no_group_stem(title),
         None => kind_of(c) == kind && c.info.group.as_deref().is_some_and(|g| g.eq_ignore_ascii_case(group)),
     }
+}
+
+/// Whether two options' groups are one: by name (case aside); without a group (`=` and a
+/// release's name), their names but for the episode.
+fn same_group(a: &str, b: &str) -> bool {
+    match (a.strip_prefix('='), b.strip_prefix('=')) {
+        (Some(x), Some(y)) => no_group_stem(x) == no_group_stem(y),
+        (None, None) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    }
+}
+
+/// A release's name without what says its episode ("S02E05", "2x05", "E05", "Cap.205"), small
+/// letters, the rest as it is: releases without a group named so are one uploader's.
+fn no_group_stem(title: &str) -> String {
+    use std::sync::LazyLock;
+    static MARK: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bS\d{1,2}[ ._-]?E\d{1,3}(?:[ ._-]*-?E?\d{1,3})*\b|\b\d{1,2}x\d{1,3}\b|\bE\d{1,3}\b|\bcap[ ._]?\d{3,4}\b|\bep(?:isode)?[ ._]?\d{1,3}\b").unwrap());
+    let cut = MARK.replace_all(title, " ");
+    cut.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
 /// A candidate's quality, source, codec, picture and sound ("1080p|WEB-DL|H.264||multi"): with its
@@ -640,6 +666,9 @@ mod name_rest_tests {
         assert_eq!(name_rest("Tulsa King S04E10 1080p CHS&ENG"), "CHS&ENG");
         // (the bracket the mark was in closed after it; a Spanish source's episode number)
         assert_eq!(name_rest("1923 [HDTV][S02E01][[Cap.201]]"), "");
+        // (one uploader's releases without a group: one name but for the episode)
+        assert_eq!(super::no_group_stem("1923 [HDTV 720p][S02E05][[Cap.205]]"), super::no_group_stem("1923 [HDTV 720p][S02E06][[Cap.206]]"));
+        assert_ne!(super::no_group_stem("1923 [HDTV 720p][S02E05][[Cap.205]]"), super::no_group_stem("1923 [HDTV][S02E05][[Cap.205]]"));
         assert_eq!(name_rest("1923 [HDTV 720p][S02E05][[Cap.205]] Spa"), "Spa");
         assert_eq!(name_rest("Tulsa King S04e10 Final Vostfr Web H264"), "Final Vostfr");
         assert_eq!(name_rest("Tulsa King S04E10 WEB-DL 1080p x264 DUAL 5.1"), "DUAL");
