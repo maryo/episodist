@@ -197,11 +197,14 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
         // torrent's, as told), then fewer torrents (a pack before an episode each))
         let group_of_picture = picture_group.get(&(o.group.clone(), o.quality.clone())).copied().unwrap_or(i64::MIN);
         let ranked_so = first.map(|c| crate::release::rank_but_seeders(c, language.as_deref(), prefs, group_of_picture));
+        // (alike in stars and codec: the range and source wanted before a finer bit rate (81 or 89
+        // % of the ideal hardly seen; HDR a TV cannot show, or a stream encoded again, are))
+        let taste = first.map(|c| std::cmp::Reverse(crate::release::taste(c, prefs)));
         // (a sound wanted more, of three stars at least: before a better picture: dubbed ones are
         // few, one who wants them takes a fair picture for it)
         let sound = first.and_then(|c| c.info.sound_rank(&prefs.sounds, language.as_deref())).unwrap_or(usize::MAX);
         let sound_first = if stars >= 3 { sound } else { usize::MAX };
-        (dead, !ours, std::cmp::Reverse(count), enough, sound_first, resolution, picture, ranked_so, std::cmp::Reverse(o.seeders.unwrap_or(-1)), o.torrents, place(o).unwrap_or(usize::MAX))
+        (dead, !ours, std::cmp::Reverse(count), enough, sound_first, resolution, picture, taste, ranked_so, std::cmp::Reverse(o.seeders.unwrap_or(-1)), o.torrents, place(o).unwrap_or(usize::MAX))
     };
     out.sort_by_key(|o| key(o));
     (out, ranked)

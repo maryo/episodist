@@ -1191,8 +1191,11 @@ impl Picture {
     }
 }
 
-/// A WEB-DL's stream as sent in full, from this part of the ideal bit rate (5 Mb/s of 1080p's 9).
-const FULL_STREAM: f64 = 5.0 / 9.0;
+/// A WEB-DL's stream as sent in full, from this part of the ideal bit rate (2.7 Mb/s of 1080p's
+/// 9, 1.2 of 720p's 4): the services encode each episode for its content (a calm one 3–4 Mb/s
+/// in 1080p H.264, their best), so a WEB-DL of a reasonable bit rate is what they give in full;
+/// under it, suspect (less by as much).
+const FULL_STREAM: f64 = 0.3;
 
 impl Candidate {
     /// Its picture's bit rate, as H.264 would need for the same (H.265 about 1.5 times fewer
@@ -1235,7 +1238,7 @@ impl Candidate {
     }
 
     /// Its picture's bit rate over the ideal one (None: its size not known). A WEB-DL, the
-    /// service's own stream, as sent in full (a 1080p one from 5 Mb/s, 5/9 of the ideal): at
+    /// service's own stream, as sent in full (a 1080p one from 2.7 Mb/s, see FULL_STREAM): at
     /// least very good (0.7), as good as the service gives; better only by its own bit rate (a
     /// BluRay with more bits still beats it). A WEBRip, a stream encoded again: very good at most.
     pub fn picture_ratio(&self, runtime: Option<u32>) -> Option<f64> {
@@ -1977,11 +1980,11 @@ mod tests {
         assert_eq!(i.ranges(), vec!["HDR10", "Dolby Vision"]);
         assert_eq!(read("Show.S01E01.2160p.WEB-DL.DV.H.265-X").ranges(), vec!["Dolby Vision"]);
         assert_eq!(read("Show.S01E01.1080p.WEB-DL.H.264-X").ranges(), vec!["SDR"]);
-        // a poor allowed one (1080p, 900 MB H.264) after a good 4K one in HDR10; a Dolby Vision
-        // alone one not listed after both
+        // a poor allowed one (1080p, 600 MB H.264: under what a service sends in full) after a good
+        // 4K one in HDR10; a Dolby Vision alone one not listed after both
         let prefs = Prefs { runtime: Some(45), ranges: vec!["SDR".into(), "HDR10".into()], ..Prefs::default() };
         let found = vec![
-            rel("Show.S01E01.1080p.WEB-DL.H264-POOR", 900, 90),
+            rel("Show.S01E01.1080p.WEB-DL.H264-POOR", 600, 90),
             rel("Show.S01E01.2160p.WEB-DL.HDR.H265-UHDGrp", 12000, 30),
             rel("Show.S01E01.2160p.WEB-DL.DV.H265-DVONLY", 12000, 30),
         ];
