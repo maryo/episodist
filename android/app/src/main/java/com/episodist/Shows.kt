@@ -358,7 +358,7 @@ private fun PagesButton(pages: List<Pair<String, String>>, nudge: Boolean = true
         // (moved right by half its touch area: the icon under the checkboxes above)
         IconButton({ if (pages.size == 1) go(pages[0].second) else menu = true }, (if (nudge) Modifier.offset(x = 12.dp) else Modifier).then(if (compact) Modifier.size(36.dp) else Modifier)) {
             // (several: how many on a badge, a menu of them; one: its page at once)
-            if (pages.size > 1) BadgedBox(badge = { Badge { Text(pages.size.toString()) } }) {
+            if (pages.size > 1) BadgedBox(badge = { Badge(containerColor = MaterialTheme.colorScheme.secondaryContainer, contentColor = MaterialTheme.colorScheme.onSecondaryContainer) { Text(pages.size.toString()) } }) {
                 Icon(Icons.AutoMirrored.Filled.OpenInNew, stringResource(R.string.release_page))
             } else Icon(Icons.AutoMirrored.Filled.OpenInNew, stringResource(R.string.release_page))
         }
