@@ -1191,11 +1191,11 @@ impl Picture {
     }
 }
 
-/// A WEB-DL's stream as sent in full, from this part of the ideal bit rate (2.7 Mb/s of 1080p's
-/// 9, 1.2 of 720p's 4): the services encode each episode for its content (a calm one 3–4 Mb/s
+/// A WEB-DL's stream as sent in full, from this part of the ideal bit rate (a third: 3 Mb/s of 1080p's
+/// 9, 1.3 of 720p's 4): the services encode each episode for its content (a calm one 3–4 Mb/s
 /// in 1080p H.264, their best), so a WEB-DL of a reasonable bit rate is what they give in full;
 /// under it, suspect (less by as much).
-const FULL_STREAM: f64 = 0.3;
+const FULL_STREAM: f64 = 1.0 / 3.0;
 
 impl Candidate {
     /// Its picture's bit rate, as H.264 would need for the same (H.265 about 1.5 times fewer
@@ -1238,7 +1238,7 @@ impl Candidate {
     }
 
     /// Its picture's bit rate over the ideal one (None: its size not known). A WEB-DL, the
-    /// service's own stream, as sent in full (a 1080p one from 2.7 Mb/s, see FULL_STREAM): at
+    /// service's own stream, as sent in full (a 1080p one from 3 Mb/s, see FULL_STREAM): at
     /// least very good (0.7), as good as the service gives; better only by its own bit rate (a
     /// BluRay with more bits still beats it). A WEBRip, a stream encoded again: very good at most.
     pub fn picture_ratio(&self, runtime: Option<u32>) -> Option<f64> {
