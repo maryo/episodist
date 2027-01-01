@@ -1535,7 +1535,9 @@ fn score(c: &Candidate, prefs: &Prefs, group: Option<&str>) -> Score {
         picture,
         codec,
         range_rank(&prefs.ranges, &c.info),
-        source_rank(&prefs.sources, c.info.source),
+        // ("WEB" with the stream's own codec, "H264", not encoded by its group: a WEB-DL, as the
+        // scene says it since 2020; judged so for its picture too)
+        source_rank(&prefs.sources, if c.info.source == Some("WEB") && !c.info.encoded { Some("WEB-DL") } else { c.info.source }),
         !c.info.dubbed,
         seeders,
     )
