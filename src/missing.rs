@@ -84,17 +84,21 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
     let found = &crate::swarm::apply(found);
     let ranked = crate::release::ranked(found, show, language.as_deref(), season, &numbers, &crate::release::any_quality(prefs));
     let mut out: Vec<SeasonOption> = Vec::new();
-    for c in &ranked {
+    // (each one's kind, once for all: see `kinds`)
+    let kinds = kinds(&ranked, missing);
+    let of_option = |g: &str, kind: &str| -> Vec<&crate::release::Candidate> { ranked.iter().zip(&kinds).filter(|(d, k)| same_option(d, k, g, kind)).map(|(d, _)| d).collect() };
+    for (c, kind) in ranked.iter().zip(&kinds) {
         // (a release without a group in its name: an option of its own, not lumped with other
         // such ones: "=" and its name for the group)
         let Some(q) = c.info.quality else { continue };
         let g = c.info.group.clone().unwrap_or_else(|| format!("={}", c.release.title));
         // (one group's releases of another source or codec: another option)
-        let kind = kind_of(c);
+        let kind = kind.clone();
         if out.iter().any(|o| same_group(&o.group, &g) && o.quality == kind) {
             continue;
         }
-        let has: Vec<u32> = numbers.iter().copied().filter(|&e| option_has(c, e) || ranked.iter().any(|d| same_option(d, &g, &kind) && option_has(d, e))).collect();
+        let members = of_option(&g, &kind);
+        let has: Vec<u32> = numbers.iter().copied().filter(|&e| option_has(c, e) || members.iter().any(|d| option_has(d, e))).collect();
         let count = has.len();
         // (no quality said: nothing written, its absence says it)
         let shown_quality = (q != "?").then_some(q);
@@ -103,7 +107,7 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
         // its releases (the best of each episode): an average size an episode, the fewest seeders
         let mut taken: Vec<&crate::release::Candidate> = Vec::new();
         for &e in &numbers {
-            if let Some(d) = ranked.iter().find(|d| same_option(d, &g, &kind) && option_has(d, e))
+            if let Some(d) = members.iter().copied().find(|d| option_has(d, e))
                 && !taken.iter().any(|t| std::ptr::eq(*t, d))
             {
                 taken.push(d);
@@ -147,7 +151,7 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
     // their order (a weak one after a higher one with a very good picture); from four stars the codec preferred, then the better picture (under four:
     // the picture first); then as ranked (range, source, sound, groups, seeders)
     let library = if let SeasonSearch::Done { group, .. } = hunt { group.clone() } else { None };
-    let place = |o: &SeasonOption| ranked.iter().position(|c| same_group(&c.info.group.clone().unwrap_or_else(|| format!("={}", c.release.title)), &o.group) && kind_of(c) == o.quality);
+    let place = |o: &SeasonOption| ranked.iter().zip(&kinds).position(|(c, k)| same_group(&c.info.group.clone().unwrap_or_else(|| format!("={}", c.release.title)), &o.group) && *k == o.quality);
     let key = |o: &SeasonOption| {
         let first = place(o).map(|i| &ranked[i]);
         let dead = o.seeders == Some(0);
@@ -263,13 +267,52 @@ pub fn name_rest(name: &str) -> String {
     rest.trim_matches(|c: char| c == ' ' || c == '-' || c == '.').to_string()
 }
 
-pub fn same_option(c: &crate::release::Candidate, group: &str, kind: &str) -> bool {
+/// Whether a candidate (of the kind `its`, see `kinds`) is of an option (its group and kind).
+fn same_option(c: &crate::release::Candidate, its: &str, group: &str, kind: &str) -> bool {
     match group.strip_prefix('=') {
         // a release without a group: those named as it is but for the episode ("1923 [HDTV
         // 720p][S02E05][[Cap.205]]", "…[S02E06][[Cap.206]]": one uploader's, one after the other)
-        Some(title) => c.info.group.is_none() && kind_of(c) == kind && no_group_stem(&c.release.title) == no_group_stem(title),
-        None => kind_of(c) == kind && c.info.group.as_deref().is_some_and(|g| g.eq_ignore_ascii_case(group)),
+        Some(title) => c.info.group.is_none() && its == kind && no_group_stem(&c.release.title) == no_group_stem(title),
+        None => its == kind && c.info.group.as_deref().is_some_and(|g| g.eq_ignore_ascii_case(group)),
     }
+}
+
+/// Each candidate's kind (`kind_of`), one group's releases of one kind told apart further by
+/// their bit rates where those are sure: an episode alone (not a pack: how many episodes it
+/// holds may not be known), its size and that episode's length known (TVmaze's, not the show's
+/// usual one: a long finale). One more than 1.5 times another's: another encoding, another
+/// option ("…|~1"); a rate not sure: of the first one of its kind. Computed once for all who
+/// tell options by it (their releases the same ones everywhere).
+fn kinds(ranked: &[crate::release::Candidate], missing: &[MissingEpisode]) -> Vec<String> {
+    let rate = |c: &crate::release::Candidate| -> Option<f64> {
+        if c.info.is_season_pack() || c.info.episodes.len() != 1 || c.release.size <= 0 {
+            return None;
+        }
+        let minutes = missing.iter().find(|m| m.episode == c.info.episodes[0])?.runtime? as f64;
+        (minutes > 0.0).then(|| c.release.size as f64 * 8.0 / (minutes * 60.0))
+    };
+    // (the rates each group and kind's options began with, in the ranking's order)
+    let mut anchors: std::collections::HashMap<(String, String), Vec<f64>> = std::collections::HashMap::new();
+    ranked
+        .iter()
+        .map(|c| {
+            let base = kind_of(c);
+            let group = match &c.info.group {
+                Some(g) => g.to_lowercase(),
+                None => format!("={}", no_group_stem(&c.release.title)),
+            };
+            let Some(r) = rate(c) else { return base };
+            let list = anchors.entry((group, base.clone())).or_default();
+            let at = match list.iter().position(|a| r.max(*a) <= 1.5 * r.min(*a)) {
+                Some(i) => i,
+                None => {
+                    list.push(r);
+                    list.len() - 1
+                }
+            };
+            if at == 0 { base } else { format!("{base}|~{at}") }
+        })
+        .collect()
 }
 
 /// Whether two options' groups are one: by name (case aside); without a group (`=` and a
@@ -361,9 +404,10 @@ pub fn season_option(_hunt: &SeasonSearch, options: &[SeasonOption], picked: Opt
 /// What an option gives the season's missing episodes: (episode, its release), the best of each.
 pub fn option_releases(hunt: &SeasonSearch, ranked: &[crate::release::Candidate], option: &SeasonOption) -> Vec<(u32, crate::release::Candidate)> {
     let SeasonSearch::Done { missing, .. } = hunt else { return Vec::new() };
+    let kinds = kinds(ranked, missing);
     missing
         .iter()
-        .filter_map(|m| ranked.iter().find(|c| same_option(c, &option.group, &option.quality) && option_has(c, m.episode)).map(|c| (m.episode, c.clone())))
+        .filter_map(|m| ranked.iter().zip(&kinds).find(|(c, k)| same_option(c, k, &option.group, &option.quality) && option_has(c, m.episode)).map(|(c, _)| (m.episode, c.clone())))
         .collect()
 }
 
@@ -698,3 +742,33 @@ mod name_rest_tests {
     }
 }
 
+
+#[cfg(test)]
+mod kinds_tests {
+    use super::{MissingEpisode, kinds};
+    use crate::prowlarr::Release;
+    use crate::release::Candidate;
+
+    fn cand(title: &str, mb: i64) -> Candidate {
+        let release = Release { title: title.into(), size: mb * 1_000_000, ..Default::default() };
+        Candidate { per_episode: release.size, info: crate::release::read(title), release, season: 1, short: None }
+    }
+
+    #[test]
+    fn bit_rates_tell_encodings_apart() {
+        let missing: Vec<MissingEpisode> = (1..=3).map(|e| MissingEpisode { episode: e, title: String::new(), runtime: Some(if e == 3 { 90 } else { 45 }) }).collect();
+        let ranked = vec![
+            cand("Show S01E01 1080p WEB-DL H.264-GRP", 3000),
+            // (an episode twice as long, twice as big: the same encoding)
+            cand("Show S01E03 1080p WEB-DL H.264-GRP", 6000),
+            // (a third of the rate: another one)
+            cand("Show S01E02 1080p WEB-DL H.264-GRP", 1000),
+            // (a pack: not sure, of the first)
+            cand("Show S01 1080p WEB-DL H.264-GRP", 9000),
+        ];
+        let k = kinds(&ranked, &missing);
+        assert_eq!(k[0], k[1]);
+        assert_ne!(k[0], k[2]);
+        assert_eq!(k[0], k[3]);
+    }
+}
