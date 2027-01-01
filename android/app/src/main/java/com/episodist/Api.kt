@@ -17,7 +17,8 @@ import java.net.URLEncoder
 
 /** The PC paired with: its address and port, the key it gave this phone, its name. */
 data class Pc(val host: String, val port: Int, val key: String, val name: String) {
-    val base get() = "http://$host:$port"
+    /** (the address that answered last, when not the one paired: away from home, a VPN's) */
+    val base get() = "http://${Reach.host ?: host}:$port"
 }
 
 /** An episode: show (TVmaze id), season, episode. */
@@ -82,6 +83,7 @@ object Api {
     private const val PREFS = "pc"
 
     fun load(context: Context): Pc? {
+        Reach.init(context)
         val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val key = p.getString("key", null) ?: return null
         return Pc(p.getString("host", "") ?: "", p.getInt("port", 8471), key, p.getString("name", "") ?: "")
@@ -111,8 +113,28 @@ object Api {
     }
 
     /** A request to the PC; its answer's text, or an ApiError with what it said. */
+    /** The PC's other addresses (see Reach), asked of it and kept. */
+    suspend fun learnAddresses(pc: Pc) {
+        val a = runCatching { JSONObject(call(pc, "GET", "/api/addresses")).getJSONArray("addresses") }.getOrNull() ?: return
+        Reach.learn((0 until a.length()).map { a.getString(it) })
+    }
+
+    /** A connection to the PC: at the address that answered last; not reached, at another it has
+     * (Reach.find), kept then. */
+    private fun reaching(pc: Pc, path: String, method: String, body: String?, readTimeout: Int): HttpURLConnection {
+        // (a body sent connects: not reached, thrown by open itself)
+        try {
+            val c = open(pc.base + path, pc.key, method, body, readTimeout)
+            c.connect()
+            return c
+        } catch (e: java.io.IOException) {
+            if (!Reach.find(pc)) throw e
+            return open(pc.base + path, pc.key, method, body, readTimeout)
+        }
+    }
+
     private suspend fun call(pc: Pc, method: String, path: String, body: String? = null, readTimeout: Int = 30_000): String = withContext(Dispatchers.IO) {
-        val c = open(pc.base + path, pc.key, method, body, readTimeout)
+        val c = reaching(pc, path, method, body, readTimeout)
         try {
             val code = c.responseCode
             val text = (if (code < 400) c.inputStream else c.errorStream)?.bufferedReader()?.readText() ?: ""
@@ -184,7 +206,7 @@ object Api {
     /** What the PC tells as it changes: the downloads, or a season's options anew (its releases'
      * seeders learned). A lost connection ends it. */
     fun events(pc: Pc): Flow<Event> = callbackFlow {
-        val c = open(pc.base + "/events", pc.key, "GET", null, readTimeout = 60_000)
+        val c = reaching(pc, "/events", "GET", null, readTimeout = 60_000)
         try {
             if (c.responseCode >= 400) throw ApiError("HTTP ${c.responseCode}")
             c.inputStream.bufferedReader().use { r ->
@@ -361,5 +383,40 @@ object Api {
             else -> Status.Waiting
         }
         else -> Status.Waiting
+    }
+}
+
+/** The PC's addresses besides the one paired (its home network's): a VPN's as Tailscale's (100.x),
+ * asked of it (GET /api/addresses) and kept. A request not reaching the PC tries each (a short
+ * look: its port answers); the one that does is used then, the paired one tried first again as the
+ * app starts. */
+object Reach {
+    @Volatile var host: String? = null
+    private var prefs: android.content.SharedPreferences? = null
+
+    fun init(context: Context) {
+        if (prefs == null) prefs = context.getSharedPreferences("reach", Context.MODE_PRIVATE)
+    }
+
+    private fun known(): List<String> = prefs?.getString("addresses", "")?.split(',')?.filter { it.isNotBlank() } ?: emptyList()
+
+    fun learn(addresses: List<String>) {
+        // (a VPN's first: it reaches the PC from anywhere)
+        val sorted = addresses.sortedBy { if (it.startsWith("100.")) 0 else 1 }
+        prefs?.edit()?.putString("addresses", sorted.joinToString(","))?.apply()
+    }
+
+    /** Another address answering (the PC's port open there, 2 s): used from now. */
+    fun find(pc: Pc): Boolean {
+        val tried = host ?: pc.host
+        for (a in listOf(pc.host) + known()) {
+            if (a == tried) continue
+            val ok = runCatching { java.net.Socket().use { it.connect(java.net.InetSocketAddress(a, pc.port), 2_000) } }.isSuccess
+            if (ok) {
+                host = a.takeIf { it != pc.host }
+                return true
+            }
+        }
+        return false
     }
 }

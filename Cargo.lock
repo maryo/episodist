@@ -331,6 +331,7 @@ dependencies = [
  "clap",
  "deunicode",
  "frostwire-rlibtorrent",
+ "if-addrs",
  "libc",
  "matroska-demuxer",
  "mdns-sd",

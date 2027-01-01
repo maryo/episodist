@@ -276,6 +276,20 @@ pub fn answer(method: &str, path: &str, body: &[u8], queued: &[(u64, u32, u32)])
             Ok(serde_json::json!({}))
         })(),
         // the library's episodes told new since (Unix seconds; see news.rs)
+        // the PC's addresses (IPv4; the home network's, a VPN's as Tailscale's 100.x): a phone
+        // tries them when the one it has does not answer (away from home)
+        ("GET", "/api/addresses") => {
+            let all: Vec<String> = if_addrs::get_if_addrs()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|i| !i.is_loopback())
+                .filter_map(|i| match i.ip() {
+                    std::net::IpAddr::V4(a) if !a.is_link_local() => Some(a.to_string()),
+                    _ => None,
+                })
+                .collect();
+            Ok(serde_json::json!({ "addresses": all }))
+        }
         ("GET", "/api/news") => {
             let since: u64 = query(path, "since").and_then(|v| v.parse().ok()).unwrap_or(0);
             Ok(crate::news::since(since))

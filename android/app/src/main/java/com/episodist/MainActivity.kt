@@ -226,6 +226,8 @@ fun Main(pc: Pc, unpair: () -> Unit) {
     // a show opened (from Shows or Missing), the seasons to check in it
     var opened by remember { mutableStateOf<Pair<Show, Set<Int>>?>(null) }
     val jobs by remember(pc) { Watcher.jobs(context, pc) }.collectAsState()
+    // (the PC's other addresses learned, for away from home)
+    LaunchedEffect(pc) { Api.learnAddresses(pc) }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     // (the system's back: from a show to the list)
