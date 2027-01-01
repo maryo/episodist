@@ -18,6 +18,65 @@ static SEARCHES: Mutex<Option<HashMap<(u64, u32), SeasonSearch>>> = Mutex::new(N
 /// The library's shows missing aired episodes, as last looked (and whether it is looked at now).
 static LIBRARY: Mutex<(Option<Vec<serde_json::Value>>, bool)> = Mutex::new((None, false));
 
+/// The shows known (the library's, found as it is looked at; those opened): told at once as a
+/// name is typed, by its start (TVmaze matches whole words only: "unforgot" finds nothing), kept
+/// in shows.json in the work folder (as `show_json` tells them), by their TVmaze id.
+static KNOWN_SHOWS: Mutex<Option<Vec<serde_json::Value>>> = Mutex::new(None);
+
+fn known_shows_file() -> Option<std::path::PathBuf> {
+    episodist::download::work_dir().map(|d| d.join("shows.json"))
+}
+
+fn with_known_shows<T>(f: impl FnOnce(&mut Vec<serde_json::Value>) -> T) -> T {
+    let mut k = KNOWN_SHOWS.lock().unwrap();
+    let list = k.get_or_insert_with(|| known_shows_file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default());
+    f(list)
+}
+
+/// A show known from now on (its name, year…: as it is now).
+fn remember_show(show: &Show) {
+    let json = show_json(show);
+    with_known_shows(|list| {
+        if let Some(i) = list.iter().position(|s| s["id"] == json["id"]) {
+            if list[i] == json {
+                return;
+            }
+            list[i] = json;
+        } else {
+            list.push(json);
+        }
+        let Some(f) = known_shows_file() else { return };
+        let aside = f.with_extension("json.new");
+        if std::fs::write(&aside, serde_json::to_string(&list).unwrap_or_default()).is_ok() {
+            let _ = std::fs::rename(&aside, &f);
+        }
+    });
+}
+
+/// The shows known whose name (one of its words) starts as typed ("unforgot": Unforgotten;
+/// "king tul": none; "tulsa k": Tulsa King), those whose name starts so first.
+fn known_as_typed(typed: &str) -> Vec<serde_json::Value> {
+    let t = episodist::naming::norm(typed);
+    if t.is_empty() {
+        return Vec::new();
+    }
+    with_known_shows(|list| {
+        let mut found: Vec<(bool, serde_json::Value)> = list
+            .iter()
+            .filter_map(|s| {
+                let n = episodist::naming::norm(s["name"].as_str().unwrap_or(""));
+                if n.starts_with(&t) {
+                    Some((true, s.clone()))
+                } else {
+                    format!(" {n}").contains(&format!(" {t}")).then(|| (false, s.clone()))
+                }
+            })
+            .collect();
+        found.sort_by_key(|(first, s)| (!*first, s["name"].as_str().unwrap_or("").to_string()));
+        found.into_iter().map(|(_, s)| s).take(8).collect()
+    })
+}
+
 fn config() -> Config {
     Config::default_path().and_then(|p| Config::load(&p).ok()).unwrap_or_default()
 }
@@ -89,13 +148,26 @@ pub fn answer(method: &str, path: &str, body: &[u8], queued: &[(u64, u32, u32)])
             if q.trim().chars().count() < 2 {
                 return Some(Ok(serde_json::json!([])));
             }
-            client().search_typed(q.trim()).map(|found| serde_json::Value::Array(found.iter().map(show_json).collect())).map_err(|e| format!("{e:#}"))
+            // (the shows known first, as typed; then TVmaze's, those not among them)
+            let known = known_as_typed(q.trim());
+            let found = client().search_typed(q.trim()).map_err(|e| format!("{e:#}"));
+            match found {
+                Ok(found) => {
+                    let mut all = known;
+                    all.extend(found.iter().map(show_json).filter(|s| !all.iter().any(|k| k["id"] == s["id"])).collect::<Vec<_>>());
+                    Ok(serde_json::Value::Array(all))
+                }
+                // (TVmaze not answering: the known ones still)
+                Err(_) if !known.is_empty() => Ok(serde_json::Value::Array(known)),
+                Err(e) => Err(e),
+            }
         }
         // a show's seasons: their episodes (aired or not), those had, those missing
         ("GET", "/api/show") => (|| {
             let id: u64 = query(path, "id").and_then(|v| v.parse().ok()).ok_or("no show id")?;
             let client = client();
             let show = client.show(id).map_err(|e| format!("{e:#}"))?;
+            remember_show(&show);
             let episodes = client.episodes(id).map_err(|e| format!("{e:#}"))?;
             let mut seasons: Vec<u32> = episodes.iter().filter(|e| e.season > 0 && e.number.is_some()).map(|e| e.season).collect();
             seasons.sort_unstable();
@@ -313,6 +385,7 @@ fn library_missing(c: &Config, queued: &[(u64, u32, u32)]) -> Vec<serde_json::Va
             None => client.search(&hint.name).ok().and_then(|f| f.into_iter().find(|s| episodist::naming::norm(&s.name) == episodist::naming::norm(&hint.name) && hint.year.is_none_or(|y| s.year() == Some(y)))),
         };
         let Some(show) = show else { continue };
+        remember_show(&show);
         let Ok(episodes) = client.episodes(show.id) else { continue };
         let aired: Vec<(u32, u32)> = episodes.iter().filter(|e| e.season > 0 && e.aired()).filter_map(|e| Some((e.season, e.number?))).collect();
         let mut seasons: Vec<u32> = aired.iter().map(|(s, _)| *s).collect();
