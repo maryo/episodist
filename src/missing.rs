@@ -132,7 +132,9 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
         let said = if taken.iter().all(|t| t.release.said.is_some()) { taken.iter().filter_map(|t| t.release.said).min() } else { None };
         // how good its picture is: its releases' bit rates against the ideal one, on average
         let rates: Vec<f64> = taken.iter().filter_map(|t| t.picture_ratio(prefs.runtime)).collect();
-        let picture = (!rates.is_empty() && rates.len() == taken.len()).then(|| crate::release::Picture::of(rates.iter().sum::<f64>() / rates.len() as f64).capped(c.info.quality));
+        // (its resolution not known: none told, its picture cannot be judged; its place among the
+        // others as before)
+        let picture = (!rates.is_empty() && rates.len() == taken.len() && c.info.quality != Some("?")).then(|| crate::release::Picture::of(rates.iter().sum::<f64>() / rates.len() as f64).capped(c.info.quality));
         let short = taken.iter().find_map(|t| t.short);
         let community = taken.iter().find_map(|t| t.info.community.clone());
         let torrents = taken.len();
