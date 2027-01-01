@@ -2167,9 +2167,13 @@ namespace {
 			if (m_dirty) update_pieces();
 			TORRENT_ASSERT(!m_dirty);
 
-			for (auto i = m_pieces.begin();
-				i != m_pieces.end() && piece_priority(*i) == top_priority; ++i)
+			// Episodist: every top priority piece, not only those at the front of m_pieces. It
+			// is sorted by priority times availability, so a top priority piece many peers have
+			// (a video's end, which players fetch first) sorts after lower priority pieces few
+			// have; the loop stopped there and such a piece came only when the cursor got to it.
+			for (auto i = m_pieces.begin(); i != m_pieces.end(); ++i)
 			{
+				if (piece_priority(*i) != top_priority) continue;
 				if (!is_piece_free(*i, pieces)) continue;
 
 				ret |= picker_log_alert::prio_sequential_pieces;

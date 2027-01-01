@@ -378,9 +378,11 @@ fn session() -> Result<&'static SessionManager> {
             let mut pack = SettingsPack::new();
             pack.set_bool(settings::bools::ENABLE_DHT, true)?;
             pack.set_int(settings::ints::ACTIVE_DOWNLOADS, 5)?;
-            // a block (16 kB) not come from a peer in 20 s asked of another (libtorrent waits 60 s:
-            // a slow peer held a hole that long)
-            pack.set_int(settings::ints::REQUEST_TIMEOUT, 20)?;
+            // a peer sending nothing for 5 s while asked for blocks: snubbed, its blocks asked of
+            // others (libtorrent: at most 60 s, adapting to the peer; a slow peer held a hole that
+            // long; Torrest, a player over libtorrent, 2 s; not a peer slow but steady: it keeps
+            // the clock going)
+            pack.set_int(settings::ints::REQUEST_TIMEOUT, 5)?;
             pack.set_bool(settings::bools::DONT_COUNT_SLOW_TORRENTS, true)?;
             // (what the router says of the port, the port listened on: in the log)
             pack.set_int(settings::ints::ALERT_MASK, (rlibtorrent::AlertCategory::ERROR | rlibtorrent::AlertCategory::PORT_MAPPING | rlibtorrent::AlertCategory::STATUS | rlibtorrent::AlertCategory::PEER | rlibtorrent::AlertCategory::STORAGE).bits() as i64)?;
