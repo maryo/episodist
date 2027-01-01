@@ -52,7 +52,46 @@ const PER_OPTION: usize = 4;
 /// How many options are asked about (those with some release to ask about, the best first).
 const ASKED_OPTIONS: usize = 20;
 
-static KNOWN: LazyLock<Mutex<HashMap<String, (Instant, Swarm)>>> = LazyLock::new(Default::default);
+static KNOWN: LazyLock<Mutex<HashMap<String, (Instant, Swarm)>>> = LazyLock::new(|| Mutex::new(load_known()));
+
+/// Where what was learned of the swarms is kept over a restart (what is still young, see KEPT):
+/// swarm.json in the work folder, apart from the torrents' facts (removed: all asked anew).
+fn known_file() -> Option<std::path::PathBuf> {
+    crate::download::work_dir().map(|d| d.join("swarm.json"))
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// What was learned before (the agent started anew): those young enough, as old as they are.
+fn load_known() -> HashMap<String, (Instant, Swarm)> {
+    let saved: HashMap<String, (u64, Swarm)> = known_file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let now = unix_now();
+    saved
+        .into_iter()
+        .filter_map(|(k, (at, s))| {
+            let age = Duration::from_secs(now.saturating_sub(at));
+            (age < KEPT).then(|| Instant::now().checked_sub(age).map(|t| (k, (t, s))))?
+        })
+        .collect()
+}
+
+/// Keeps what is learned (the answers only: not those being asked, nor those failed), the
+/// young ones.
+fn save_known(known: &HashMap<String, (Instant, Swarm)>) {
+    let now = unix_now();
+    let saved: HashMap<&String, (u64, Swarm)> = known
+        .iter()
+        .filter(|(_, (t, s))| t.elapsed() < KEPT && matches!(s, Swarm::Tracker { .. } | Swarm::Met { done: true, .. }))
+        .map(|(k, (t, s))| (k, (now.saturating_sub(t.elapsed().as_secs()), *s)))
+        .collect();
+    let Some(f) = known_file() else { return };
+    let aside = f.with_extension("json.new");
+    if std::fs::write(&aside, serde_json::to_string(&saved).unwrap_or_default()).is_ok() {
+        let _ = std::fs::rename(&aside, &f);
+    }
+}
 /// The episodes a release's torrent holds, its files' names read (season, episode); being read
 /// (None), or read.
 static INSIDE: LazyLock<Mutex<HashMap<String, (Instant, Held)>>> = LazyLock::new(Default::default);
@@ -223,7 +262,15 @@ fn claim(r: &Release) -> bool {
 fn ask_one(r: &Release, list: bool) {
     let k = key(r);
     let set = |s: Swarm| {
-        let changed = KNOWN.lock().unwrap().insert(k.clone(), (Instant::now(), s)).map(|(_, old)| old) != Some(s);
+        let changed = {
+            let mut known = KNOWN.lock().unwrap();
+            let changed = known.insert(k.clone(), (Instant::now(), s)).map(|(_, old)| old) != Some(s);
+            // (an answer: kept over a restart)
+            if changed && matches!(s, Swarm::Tracker { .. } | Swarm::Met { done: true, .. }) {
+                save_known(&known);
+            }
+            changed
+        };
         if changed {
             learned();
         }

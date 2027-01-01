@@ -93,7 +93,8 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
         let count = numbers.iter().filter(|&&e| option_has(c, e) || ranked.iter().any(|d| same_option(d, &g, &kind) && option_has(d, e))).count();
         // (no quality said: nothing written, its absence says it)
         let shown_quality = (q != "?").then_some(q);
-        let desc = [shown_quality, c.info.source, c.info.codec, c.info.picture_kind()].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let sound = sound_label(&c.info);
+        let desc = [shown_quality, c.info.source, c.info.codec, c.info.picture_kind(), sound.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ");
         // its releases (the best of each episode): an average size an episode, the fewest seeders
         let mut taken: Vec<&crate::release::Candidate> = Vec::new();
         for &e in &numbers {
@@ -239,9 +240,40 @@ pub fn same_option(c: &crate::release::Candidate, group: &str, kind: &str) -> bo
     }
 }
 
-/// A candidate's quality, source and codec ("1080p|WEB-DL|H.264"): with its group, an option.
+/// A candidate's quality, source, codec, picture and sound ("1080p|WEB-DL|H.264||multi"): with its
+/// group, an option (one group's releases of other sound another option: a season of one option
+/// does not mix dubbed episodes with the original ones).
 pub fn kind_of(c: &crate::release::Candidate) -> String {
-    format!("{}|{}|{}|{}", c.info.quality.unwrap_or(""), c.info.source.unwrap_or(""), c.info.codec.unwrap_or(""), c.info.picture_kind().unwrap_or(""))
+    format!("{}|{}|{}|{}|{}", c.info.quality.unwrap_or(""), c.info.source.unwrap_or(""), c.info.codec.unwrap_or(""), c.info.picture_kind().unwrap_or(""), sound_of(&c.info))
+}
+
+/// What its name (or its header, read before) says of its sound: "multi", "dub:czech",
+/// "italian"; nothing said: "" (the original).
+fn sound_of(i: &crate::release::Info) -> String {
+    if i.multi {
+        return "multi".into();
+    }
+    let langs = i.languages.join("+");
+    if i.dubbed { format!("dub:{langs}") } else { langs }
+}
+
+/// Its sound as an option's description says it: "MULTi", "CZ dabing", "ITA"; the original: none.
+fn sound_label(i: &crate::release::Info) -> Option<String> {
+    if i.multi {
+        return Some("MULTi".into());
+    }
+    let short = |l: &str| match l {
+        "czech" => "CZ".to_string(),
+        "slovak" => "SK".to_string(),
+        l => l.chars().take(3).collect::<String>().to_uppercase(),
+    };
+    let langs = i.languages.iter().map(|l| short(l)).collect::<Vec<_>>().join(" ");
+    match (i.dubbed, langs.is_empty()) {
+        (true, true) => Some("dabing".into()),
+        (true, false) => Some(format!("{langs} dabing")),
+        (false, true) => None,
+        (false, false) => Some(langs),
+    }
 }
 
 /// Whether a candidate has an episode of the season looked for: a pack all of them, unless its
