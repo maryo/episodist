@@ -1533,7 +1533,7 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
             let known: Vec<String> = tracks.iter().flatten().cloned().collect();
             // (kept: looked for again, its sound known, not guessed from its name)
             if !known.is_empty() {
-                crate::facts::remember_sound(release, Some(&hash), &known);
+                crate::facts::remember_sound(release, Some(&hash), files.iter().map(|f| f.1).sum(), &known);
             }
             // none saying a language: cannot be told, kept
             if !known.is_empty() && !known.iter().any(|l| sound.contains(l)) && tracks.iter().all(Option::is_some) {

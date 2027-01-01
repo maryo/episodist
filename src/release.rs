@@ -1285,7 +1285,7 @@ fn read_release(r: &Release, show: &str, season: u32, prefs: &Prefs) -> Info {
     }
     // its sound read from a video's header before (its torrent downloaded once): that, not what
     // its name says (a release whose sound proved not the one wanted not taken again)
-    if let Some(sound) = crate::facts::of(&r.title, crate::facts::hash_of(r).as_deref()).and_then(|f| f.sound).filter(|s| !s.is_empty()) {
+    if let Some(sound) = crate::facts::of(&r.title, crate::facts::hash_of(r).as_deref(), r.size).and_then(|f| f.sound).filter(|s| !s.is_empty()) {
         info.languages = sound.iter().filter_map(|c| language_of_code(c)).collect();
         info.languages.dedup();
         info.multi = sound.len() > 1;

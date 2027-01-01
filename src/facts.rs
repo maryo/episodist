@@ -16,6 +16,9 @@ const KEPT_DAYS: u64 = 90;
 pub struct Facts {
     /// When last learned (Unix seconds)
     pub seen: u64,
+    /// Its size (bytes; 0: not known): by its title alone, the same one only as big (5 %)
+    #[serde(default)]
+    pub size: i64,
     /// The episodes its files hold (season, episode); None: not read
     #[serde(default)]
     pub holds: Option<Vec<(u32, u32)>>,
@@ -70,21 +73,33 @@ fn keys(title: &str, hash: Option<&str>) -> Vec<String> {
     hash.filter(|h| !h.is_empty()).map(|h| format!("h:{}", h.to_lowercase())).into_iter().chain(std::iter::once(format!("t:{title}"))).collect()
 }
 
-/// What is known of a release's torrent (None: nothing, or long ago): by its hash first, else its
-/// title.
-pub fn of(title: &str, hash: Option<&str>) -> Option<Facts> {
+/// Whether two sizes are of one torrent: 5 % apart at most (sources round them, each its own
+/// way: Knaben and EXT apart by a few per cent); one not known: yes.
+fn same_size(a: i64, b: i64) -> bool {
+    a <= 0 || b <= 0 || (a - b).abs() * 20 <= a.max(b)
+}
+
+/// What is known of a release's torrent (None: nothing, or long ago): by its hash first; else
+/// its title, as big as it (5 %: another torrent of the same name is not it).
+pub fn of(title: &str, hash: Option<&str>, size: i64) -> Option<Facts> {
     let oldest = now().saturating_sub(KEPT_DAYS * 86_400);
-    with(|m| keys(title, hash).iter().find_map(|k| m.get(k).filter(|f| f.seen >= oldest).cloned()))
+    with(|m| {
+        let by_hash = hash.filter(|h| !h.is_empty()).and_then(|h| m.get(&format!("h:{}", h.to_lowercase()))).filter(|f| f.seen >= oldest).cloned();
+        by_hash.or_else(|| m.get(&format!("t:{title}")).filter(|f| f.seen >= oldest && same_size(f.size, size)).cloned())
+    })
 }
 
 /// Something learned, kept under its hash and its title both.
-fn learn(title: &str, hash: Option<&str>, change: impl Fn(&mut Facts)) {
+fn learn(title: &str, hash: Option<&str>, size: i64, change: impl Fn(&mut Facts)) {
     with(|m| {
-        // (what one of its keys knew, the others know too)
-        let before = keys(title, hash).iter().find_map(|k| m.get(k).cloned()).unwrap_or_default();
+        // (what one of its keys knew of it, the others know too: by its title, of its size only)
+        let before = keys(title, hash).iter().find_map(|k| m.get(k).filter(|f| k.starts_with("h:") || same_size(f.size, size)).cloned()).unwrap_or_default();
         let mut f = before;
         change(&mut f);
         f.seen = now();
+        if size > 0 {
+            f.size = size;
+        }
         for k in keys(title, hash) {
             m.insert(k, f.clone());
         }
@@ -93,22 +108,29 @@ fn learn(title: &str, hash: Option<&str>, change: impl Fn(&mut Facts)) {
 }
 
 /// The episodes its files hold, read.
-pub fn remember_holds(title: &str, hash: Option<&str>, holds: &[(u32, u32)]) {
-    learn(title, hash, |f| f.holds = Some(holds.to_vec()));
+pub fn remember_holds(title: &str, hash: Option<&str>, size: i64, holds: &[(u32, u32)]) {
+    learn(title, hash, size, |f| f.holds = Some(holds.to_vec()));
 }
 
 /// The languages its sound tracks say, read from a video's header.
-pub fn remember_sound(title: &str, hash: Option<&str>, sound: &[String]) {
+pub fn remember_sound(title: &str, hash: Option<&str>, size: i64, sound: &[String]) {
     let mut s = sound.to_vec();
     s.sort();
     s.dedup();
-    learn(title, hash, |f| f.sound = Some(s.clone()));
+    learn(title, hash, size, |f| f.sound = Some(s.clone()));
 }
 
 #[cfg(test)]
 mod tests {
     use super::hash_of;
     use crate::prowlarr::Release;
+
+    #[test]
+    fn sizes() {
+        assert!(super::same_size(4_200_000_000, 4_400_000_000));
+        assert!(!super::same_size(4_000_000_000, 4_400_000_000));
+        assert!(super::same_size(0, 4_400_000_000));
+    }
 
     #[test]
     fn hashes() {
