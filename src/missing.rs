@@ -325,10 +325,16 @@ pub fn option_rest(o: &SeasonOption) -> Option<String> {
     }
     use std::sync::LazyLock;
     static MARK: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bS\d{1,2}[ ._-]?E\d{1,3}(?:[ ._-]*-?E?\d{1,3})*\b|\b\d{1,2}x\d{1,3}\b").unwrap());
-    let after = MARK.find(title).map_or("", |m| &title[m.end()..]);
+    let (before, after) = MARK.find(title).map_or((title, ""), |m| (&title[..m.start()], &title[m.end()..]));
     // (what it is, said in its description already: only where it came from and its languages)
     let said = |w: &str| o.desc.split(' ').any(|d| d.eq_ignore_ascii_case(w));
-    Some(after.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && crate::release::release_word(w) && !said(w)).collect::<Vec<_>>().join(" "))
+    let rest = after.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && crate::release::release_word(w) && !said(w)).collect::<Vec<_>>().join(" ");
+    // (nothing of that, nor a description: what they all begin with, "1923 (2022)", not the first
+    // one's whole name)
+    if rest.is_empty() && o.desc.is_empty() {
+        return Some(before.trim_matches(|c: char| c == ' ' || c == '-' || c == '.' || c == '_').to_string());
+    }
+    Some(rest)
 }
 
 /// Whether two options' groups are one: by name (case aside); without a group (`=` and a
@@ -797,5 +803,8 @@ mod option_rest_tests {
         assert_eq!(super::option_rest(&o).as_deref(), Some("PrimeWire"));
         o.torrents = 1;
         assert_eq!(super::option_rest(&o).as_deref(), Some("Only Gunshots to Guide Us"));
+        // (no site nor description: what they begin with)
+        let o = super::SeasonOption { group: "=1923 (2022) S02E05- Only Gunshots to Guide Us".into(), torrents: 2, ..Default::default() };
+        assert_eq!(super::option_rest(&o).as_deref(), Some("1923 (2022)"));
     }
 }
