@@ -149,8 +149,8 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
     // library's release (its group and resolution) first, the season not a mixture; more
     // episodes; enough seeders known, then not known, then too few; the resolutions wanted, in
     // their order (a weak one after a higher one with a very good picture); from four stars the codec preferred, then the better picture (under four:
-    // the picture first); then more seeders of the whole, fewer torrents; then as ranked (range,
-    // source, sound, groups, seeders)
+    // the picture first); then as ranked but for the seeders (sound, picture to the tenth, range,
+    // source…), then more seeders of the whole, fewer torrents; then as ranked
     let library = if let SeasonSearch::Done { group, .. } = hunt { group.clone() } else { None };
     let place = |o: &SeasonOption| ranked.iter().zip(&kinds).position(|(c, k)| same_group(&c.info.group.clone().unwrap_or_else(|| format!("={}", c.release.title)), &o.group) && *k == o.quality);
     let key = |o: &SeasonOption| {
@@ -184,13 +184,11 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
             Some((files, episodes)) if episodes > 0 => (o.count as i64 * files / episodes).max(1) as usize,
             _ => o.count,
         };
-        // (then, all these alike: what the settings prefer besides (range, source, not dubbed),
-        // more seeders of the whole (its weakest torrent's, as told), fewer torrents (a pack
-        // before an episode each); then as ranked)
-        let taste = first.map(|c| crate::release::taste(c, prefs));
-        // (the sound wanted first, in the order of the languages wanted)
-        let sound = first.and_then(|c| c.info.sound_rank(&prefs.sounds, language.as_deref())).unwrap_or(usize::MAX);
-        (dead, !ours, std::cmp::Reverse(count), enough, resolution, picture, sound, std::cmp::Reverse(taste), std::cmp::Reverse(o.seeders.unwrap_or(-1)), o.torrents, place(o).unwrap_or(usize::MAX))
+        // (then as its first release is ranked, all of that (the sound wanted, its picture to the
+        // tenth, range, source…) but for its seeders; those of the whole instead (its weakest
+        // torrent's, as told), then fewer torrents (a pack before an episode each))
+        let ranked_so = first.map(|c| crate::release::rank_but_seeders(c, language.as_deref(), prefs));
+        (dead, !ours, std::cmp::Reverse(count), enough, resolution, picture, ranked_so, std::cmp::Reverse(o.seeders.unwrap_or(-1)), o.torrents, place(o).unwrap_or(usize::MAX))
     };
     out.sort_by_key(|o| key(o));
     (out, ranked)

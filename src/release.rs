@@ -1660,6 +1660,16 @@ pub fn ranked(found: &[Release], show: &str, original: Option<&str>, season: u32
     all
 }
 
+/// How `ranked` orders a release, but for its own seeders (the last of its score): an option's
+/// releases told apart by all else as a release is, then by the option's seeders (its weakest
+/// release's) and how many torrents it has.
+pub fn rank_but_seeders(c: &Candidate, original: Option<&str>, prefs: &Prefs) -> impl Ord {
+    let quality = prefs.qualities.iter().position(|q| Some(q.as_str()) == c.info.quality).unwrap_or(usize::MAX);
+    let sound = c.info.sound_rank(&prefs.sounds, original).unwrap_or(usize::MAX);
+    let (a, b, d, e, f, g, h, i, j, _seeders) = score(c, prefs, None);
+    (picture_tier(c, prefs), quality, sound, std::cmp::Reverse((a, b, d, e, f, g, h, i, j)))
+}
+
 /// Under this share of the ideal bit rate a picture is poor (two stars or fewer).
 const GOOD_PICTURE: f64 = 0.5;
 
