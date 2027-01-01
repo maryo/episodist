@@ -1224,11 +1224,10 @@ impl Picture {
     }
 }
 
-/// A WEB-DL's stream as sent in full, from this part of the ideal bit rate (a third: 3 Mb/s of 1080p's
-/// 9, 1.3 of 720p's 4): the services encode each episode for its content (a calm one 3–4 Mb/s
-/// in 1080p H.264, their best), so a WEB-DL of a reasonable bit rate is what they give in full;
-/// under it, suspect (less by as much).
-const FULL_STREAM: f64 = 1.0 / 3.0;
+/// A WEB-DL, the service's stream as it sent it, counted as this many times its bit rate: the
+/// service's encoder, from the master, beats an encoding of the stream again at the same bit rate
+/// (no step: the same bit rate half a star or so above an encoded one, not one and a half).
+const STREAM_AS_SENT: f64 = 1.3;
 
 impl Candidate {
     /// Its picture's bit rate, as H.264 would need for the same (H.265 about 1.5 times fewer
@@ -1271,15 +1270,14 @@ impl Candidate {
     }
 
     /// Its picture's bit rate over the ideal one (None: its size not known). A WEB-DL, the
-    /// service's own stream, as sent in full (a 1080p one from 3 Mb/s, see FULL_STREAM): at
-    /// least very good (0.7), as good as the service gives; better only by its own bit rate (a
-    /// BluRay with more bits still beats it). Encoded again (a WEBRip, a WEB-DL "x265"): by its bit rate, four and a half stars at most.
+    /// service's own stream as sent: its bit rate counted 1.3 times (see STREAM_AS_SENT).
+    /// Encoded again (a WEBRip, a WEB-DL "x265"): by its bit rate, four and a half stars at most.
     pub fn picture_ratio(&self, runtime: Option<u32>) -> Option<f64> {
         let r = self.video_mbps(runtime)? / self.ideal_mbps();
         Some(match self.info.source {
             // (encoded by its group, "x265": no stream as it came, judged by its bit rate; a
             // "WEB" one with the stream's own codec, "H264", is one)
-            Some("WEB-DL") | Some("WEB") if !self.info.encoded => r.max(0.7 * (r / FULL_STREAM).min(1.0)),
+            Some("WEB-DL") | Some("WEB") if !self.info.encoded => r * STREAM_AS_SENT,
             // (a stream encoded again, a WEBRip or a WEB-DL its group encoded ("x265"), alike:
             // from a WEB-DL, or a better one (4K), judged by its bit rate, four and a half stars at
             // most: encoded twice, some is lost; a bigger one not better, so a ceiling)
@@ -1964,10 +1962,10 @@ mod tests {
             Choice::Picked { episodes, .. } => assert_eq!(episodes[0].1.info.group.as_deref(), Some("GrpB")),
             other => panic!("{other:?}"),
         }
-        // (8-bit listed first: still the 10-bit one, half a star better at the same size)
+        // (8-bit listed first: the 8-bit one, both of five stars)
         let eight_first = Prefs { codecs: vec!["H.264".into(), "H.265 8bit".into(), "H.265 10bit".into()], ..Prefs::default() };
         match choose(&found, "Show", Some("English"), 1, &[2], &eight_first, None) {
-            Choice::Picked { episodes, .. } => assert_eq!(episodes[0].1.info.group.as_deref(), Some("GrpC")),
+            Choice::Picked { episodes, .. } => assert_eq!(episodes[0].1.info.group.as_deref(), Some("GrpD")),
             other => panic!("{other:?}"),
         }
         // …and 10-bit first when listed so
