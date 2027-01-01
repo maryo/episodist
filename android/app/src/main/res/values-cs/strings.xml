@@ -72,6 +72,7 @@
     <string name="only_episode">jen díl %1$d</string>
     <string name="only_episodes">jen díly %1$s</string>
     <string name="episodes_n">Díly %1$s</string>
+    <string name="close">Zavřít</string>
     <string name="missing_of">chybí %1$d z %2$d</string>
     <string name="all_had_short">kompletní</string>
     <string name="missing_episode">chybí díl %1$s</string>

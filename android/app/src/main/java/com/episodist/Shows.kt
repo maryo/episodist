@@ -317,8 +317,12 @@ private fun Release(showId: Long, season: Int, o: Options?, picked: Option?, pic
     }
     }
     if (open && o != null) {
+        // (as the quick settings' Internet dialog: nearly the screen's width, the one taken on a
+        // big rounded tile, the others as rows with the same room inside)
         AlertDialog(
             onDismissRequest = { open = false },
+            properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
             title = { Text(stringResource(R.string.release_for, season)) },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
@@ -326,14 +330,14 @@ private fun Release(showId: Long, season: Int, o: Options?, picked: Option?, pic
                         val selected = x == picked
                         // (a simple dialog's choice: tapped, taken and closed, no radio button; the one
                         // taken now on a tinted ground)
-                        // (into the dialog's margin, 12 dp each side, as a dialog's list goes across
-                        // it; room inside the tinted ground on both sides, the ↗ and its badge in it)
+                        // (into the dialog's margin, 8 dp each side: 16 dp from its edge, as the
+                        // Internet dialog's tiles; room inside on both sides, the ↗ and its badge in it)
                         Row(
-                            Modifier.wideBy(12.dp)
-                                .clip(androidx.compose.foundation.shape.RoundedCornerShape(16.dp))
+                            Modifier.wideBy(8.dp)
+                                .clip(androidx.compose.foundation.shape.RoundedCornerShape(28.dp))
                                 .background(if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
                                 .selectable(selected, role = Role.RadioButton) { pick(x); open = false }
-                                .padding(start = 12.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
+                                .padding(start = 20.dp, end = 14.dp, top = 12.dp, bottom = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(Modifier.weight(1f)) {
@@ -346,7 +350,8 @@ private fun Release(showId: Long, season: Int, o: Options?, picked: Option?, pic
                 }
             },
             confirmButton = {},
-            dismissButton = { TextButton({ open = false }) { Text(stringResource(R.string.cancel)) } },
+            // (closed, the one taken kept: nothing to cancel, a release is taken as it is tapped)
+            dismissButton = { TextButton({ open = false }) { Text(stringResource(R.string.close)) } },
         )
     }
 }
