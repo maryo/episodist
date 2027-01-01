@@ -558,6 +558,10 @@ struct Net {
 
 /// (for the log: the current episode's first piece missing from its start, its priority, the
 /// file priorities: told with the swarm's answers)
+/// How many sources send to each torrent now (by its handle's id), from libtorrent's peer info.
+static SENDING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u32, usize>>> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+/// When the peers were last logged (they are asked each 2 s, logged a minute apart).
+static PEERS_LOGGED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 static FIRST_MISSING: std::sync::Mutex<Option<(i32, u8, String)>> = std::sync::Mutex::new(None);
 
 static NET: std::sync::Mutex<Net> = std::sync::Mutex::new(Net { started: None, port: 0, mapped: None, incoming: false });
@@ -614,6 +618,18 @@ impl rlibtorrent::AlertListener for PortLog {
         // the peers, asked a minute apart: who lets us download (unchoked) and how much comes from
         // those that keep us choked (only the pieces they allow: their "allowed fast" set)
         if let AlertKind::PeerInfoList { peers } = &a.kind {
+            // (how many send to us now, each torrent: what a held up piece is told by; asked each
+            // 2 s, logged a minute apart)
+            if let Some(t) = &a.torrent {
+                SENDING.lock().unwrap().insert(t.id(), peers.iter().filter(|p| p.payload_down_speed > 0).count());
+            }
+            {
+                let mut last = PEERS_LOGGED.lock().unwrap();
+                if last.is_some_and(|t| t.elapsed() < Duration::from_secs(55)) {
+                    return;
+                }
+                *last = Some(Instant::now());
+            }
             // (libtorrent's peer_info flags: 0x8 remote_choked, 0x400 seed)
             let choked: Vec<_> = peers.iter().filter(|p| p.flags & 0x8 != 0).collect();
             let open: Vec<_> = peers.iter().filter(|p| p.flags & 0x8 == 0).collect();
@@ -1647,6 +1663,8 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
         // 20 s on, asked anew (a slow peer's requests for it dropped)
         if checked_stuck.elapsed() >= Duration::from_secs(2) {
             checked_stuck = Instant::now();
+            // (who sends now, for the next look: answered as an alert)
+            let _ = handle.post_peer_info();
             let come = handle.status().map_or(0, |s| s.total_wanted_done);
             let watched: Vec<i32> = picked.iter().map(|(i, _)| *i).filter(|i| videos.contains(i) && matches!(priorities.get(*i as usize), Some(&6) | Some(&4))).collect();
             let mut waiting: Vec<i32> = Vec::new();
@@ -1697,11 +1715,13 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
                 // speed a peer sends on average: whatever the torrent, its pieces, its peers), at
                 // least 2 s, with at least a piece's worth come past it meanwhile (faster peers
                 // there: none, a slow swarm is not hurried); 10 s at most
-                let per_peer = rate / f64::from(handle.status().map_or(1, |s| s.num_peers.max(1)));
+                // (the sources sending to us now, not all connected: most send nothing)
+                let sending = SENDING.lock().unwrap().get(&handle.id()).copied().unwrap_or(0).max(1);
+                let per_peer = rate / sending as f64;
                 let limit = if per_peer > 0.0 { Duration::from_secs_f64((3.0 * piece as f64 / per_peer).clamp(2.0, 10.0)) } else { Duration::from_secs(10) };
                 let next = match hold {
                     Hold::Watched if held >= Duration::from_secs(10) || (held >= limit && come - then >= piece) => {
-                        crate::log(&format!("download: piece {p} held up ({} s, limit {:.1} s, {} MB came past it): deadlines for it and the next two", held.as_secs(), limit.as_secs_f64(), (come - then) / 1_000_000));
+                        crate::log(&format!("download: piece {p} held up ({} s, limit {:.1} s from {sending} sending, {} MB came past it): deadlines for it and the next two", held.as_secs(), limit.as_secs_f64(), (come - then) / 1_000_000));
                         deadlines(p);
                         Some(Hold::Told(Instant::now()))
                     }
