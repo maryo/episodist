@@ -76,6 +76,11 @@
     <string name="channel_news">Nové díly</string>
     <string name="note_news">Nové díly v knihovně</string>
     <string name="missing_others">Ostatní</string>
+    <string name="downloaded_history">Staženo</string>
+    <string name="history_remove">Odebrat z historie</string>
+    <string name="done_today">dnes %1$s</string>
+    <string name="done_yesterday">včera %1$s</string>
+    <string name="episodes_range">díly %1$d–%2$d</string>
     <string name="missing_of">chybí %1$d z %2$d</string>
     <string name="all_had_short">kompletní</string>
     <string name="missing_episode">chybí díl %1$s</string>

@@ -193,6 +193,31 @@ pub fn pause(keys: &[Key], on: bool) -> Result<()> {
     post("/pause", serde_json::json!({ "keys": keys, "on": on }))
 }
 
+/// A download done, kept a while for the history (the downloading process's finished.json).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Finished {
+    /// Its id: when it was done, Unix milliseconds
+    pub id: u64,
+    pub show: String,
+    /// The episodes it brought
+    pub keys: Vec<Key>,
+    pub release: String,
+    pub size: i64,
+    /// The folder its episodes went to (the season's)
+    pub folder: String,
+}
+
+/// The downloads done of late, the newest first (from the downloading process).
+pub fn history() -> Result<Vec<Finished>> {
+    let url = format!("{}/history", base().context("the downloading process does not run")?);
+    Ok(agent().get(&url).call().context("the downloading process does not answer")?.into_json()?)
+}
+
+/// One taken out of the history (the files stay).
+pub fn history_remove(id: u64) -> Result<()> {
+    post("/history/remove", serde_json::json!({ "id": id }))
+}
+
 /// These episodes' seasons to go first.
 pub fn first(keys: &[Key]) -> Result<()> {
     post("/first", serde_json::json!({ "keys": keys }))

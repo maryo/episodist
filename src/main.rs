@@ -218,6 +218,7 @@ enum Command {
 }
 
 mod agent;
+mod finished;
 mod news;
 mod phone;
 #[cfg(windows)]

@@ -741,6 +741,9 @@ fn run_job(shared: &Arc<Mutex<Shared>>, job: Job, control: Arc<Control>) {
                 }
                 set(Status::Done);
                 episodist::log(&format!("download: {} {}: done ({title})", job.show, what(&keys)));
+                // (kept for the history: the season's folder, where its episodes went)
+                let folder = job.targets.first().and_then(|t| t.stem.parent()).map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+                crate::finished::add(&job.show, &keys, &job.release.title, job.release.size, &folder);
                 shared.lock().unwrap().finished.push(format!("{} {}", job.show, what(&keys)));
             }
             // a short outage: again in 5, then 10 seconds; then failed, saying who did not answer
@@ -1040,6 +1043,13 @@ fn serve_request(stream: std::net::TcpStream, shared: &Arc<Mutex<Shared>>, metho
         let mut s = shared.lock().unwrap();
         match (method.as_str(), path.as_str()) {
             ("GET", "/state") => Ok(serde_json::to_string(&s.states()).unwrap_or_default()),
+            // the downloads done of late (finished.rs), and one taken out: {"id": …}
+            ("GET", "/history") => Ok(serde_json::to_string(&crate::finished::list()).unwrap_or_default()),
+            ("POST", "/history/remove") => {
+                let v: serde_json::Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+                crate::finished::remove(v["id"].as_u64().ok_or("no id")?);
+                Ok("{}".into())
+            }
             // these episodes' seasons to go first (a window's or a phone's menu): {"keys": [...]}
             ("POST", "/first") => {
                 #[derive(serde::Deserialize)]

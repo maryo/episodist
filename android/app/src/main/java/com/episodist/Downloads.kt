@@ -16,6 +16,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -49,19 +50,77 @@ fun DownloadsScreen(pc: Pc, jobs: List<Job>) {
         .flatMap { j -> j.keys.map { it.season }.distinct().map { s -> Triple(j.keys.first().show, s, j) } }
         .groupBy { it.first to it.second }
         .map { (k, v) -> Group(v.first().third.show, k.first, k.second, v.map { it.third }.distinct()) }
+    // the downloads done of late (the PC keeps 30 days): asked again as one is done
+    val scope = rememberCoroutineScope()
+    var history by remember(pc) { mutableStateOf<List<Api.Finished>>(emptyList()) }
+    val doneCount = jobs.count { it.status is Status.Done }
+    LaunchedEffect(pc, doneCount) { runCatching { Api.history(pc) }.onSuccess { history = it } }
     Column(Modifier.fillMaxSize()) {
         if (!reachable) {
             Text(stringResource(R.string.unreachable), color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(16.dp))
         }
-        if (groups.isEmpty()) {
+        if (groups.isEmpty() && history.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(stringResource(R.string.nothing_downloading), style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         } else {
             LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (groups.isEmpty()) item {
+                    Text(stringResource(R.string.nothing_downloading), Modifier.padding(horizontal = 4.dp, vertical = 8.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
                 items(groups, key = { "${it.showId}/${it.season}" }) { GroupCard(pc, it) }
+                // (the section as the app's others, the cards' margin taken back: as wide as them)
+                if (history.isNotEmpty()) item {
+                    Column(Modifier.layout { m, c ->
+                        val p = m.measure(c.copy(maxWidth = c.maxWidth + 24.dp.roundToPx(), minWidth = 0))
+                        layout(c.maxWidth, p.height) { p.place(-12.dp.roundToPx(), 0) }
+                    }) {
+                        Group(stringResource(R.string.downloaded_history)) {
+                            for (d in history) row { FinishedRow(d) { scope.launch { runCatching { Api.historyRemove(pc, d.id) }; history = history.filter { it.id != d.id } } } }
+                        }
+                    }
+                }
             }
         }
+    }
+}
+
+/** One download done: the show, what it brought, how big, when; held: taken out (the files stay). */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun FinishedRow(d: Api.Finished, remove: () -> Unit) {
+    var menu by remember { mutableStateOf(false) }
+    val seasons = d.keys.map { it.season }.distinct()
+    val eps = d.keys.map { it.episode }.sorted()
+    val what = when {
+        seasons.size == 1 && eps.size == 1 -> "${seasons[0]}×%02d".format(eps[0])
+        seasons.size == 1 -> stringResource(R.string.season_n, seasons[0]) + ", " + stringResource(R.string.episodes_range, eps.first(), eps.last())
+        else -> d.keys.joinToString(", ") { "${it.season}×%02d".format(it.episode) }
+    }
+    Box {
+        ListItem(
+            headlineContent = { Text(d.show, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            supportingContent = { Text("$what, ${size(d.size)}, ${whenDone(d.id)}", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            colors = rowColors(),
+            modifier = Modifier.combinedClickable(onClick = {}, onLongClick = { menu = true }),
+        )
+        DropdownMenu(menu, { menu = false }) {
+            DropdownMenuItem({ Text(stringResource(R.string.history_remove)) }, { menu = false; remove() })
+        }
+    }
+}
+
+/** When a download was done, in the phone's time: "dnes 14:02", "včera 9:15", "28. 12.". */
+@Composable
+private fun whenDone(ms: Long): String {
+    val zone = java.time.ZoneId.systemDefault()
+    val t = java.time.Instant.ofEpochMilli(ms).atZone(zone)
+    val days = java.time.temporal.ChronoUnit.DAYS.between(t.toLocalDate(), java.time.LocalDate.now(zone)).toInt()
+    val clock = t.toLocalTime().format(java.time.format.DateTimeFormatter.ofPattern("H:mm"))
+    return when (days) {
+        0 -> stringResource(R.string.done_today, clock)
+        1 -> stringResource(R.string.done_yesterday, clock)
+        else -> "${t.dayOfMonth}. ${t.monthValue}."
     }
 }
 

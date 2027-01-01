@@ -1770,6 +1770,11 @@ fn take<T>(slot: &Slot<T>) -> Option<T> {
 }
 
 enum Msg {
+    /// The downloads' history: opened (asked of the downloading process), its answer, one taken out, closed
+    HistoryOpen,
+    HistoryLoaded(Vec<episodist::queue::Finished>),
+    HistoryRemove(u64),
+    HistoryClosed,
     Planned(Slot<Result<Planned, String>>),
     Check(usize, usize, bool),
     CheckSubtitle(usize, usize, usize, bool),
@@ -2093,6 +2098,8 @@ struct RenameWindow {
 
     /// The settings dialog is open
     settings: bool,
+    /// The downloads' history shown (its dialog open): what the downloading process keeps
+    history: Option<Vec<episodist::queue::Finished>>,
     /// Bytes in the cache folder (counted when Settings open)
     cache_size: u64,
     /// Settings' tab shown
@@ -4026,6 +4033,85 @@ impl RenameWindow {
         StackPanel::new().grid_row(row).grid_column(1).grid_column_span(2).spacing(6.0).children(parts).into()
     }
 
+    /// The downloads done of late (the downloading process keeps 30 days), the newest first: the
+    /// show, its season and episodes, when, how big; its folder opened, or taken out (the files stay).
+    fn history_view(&self, context: &ViewContext<Self>) -> ContentDialog {
+        let list = self.history.as_deref().unwrap_or_default();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let ago = |id: u64| -> String {
+            let m = now.saturating_sub(id) / 60_000;
+            match m {
+                0 => tr("teď", "now").to_string(),
+                m if m < 60 => format!("{} {m} min", tr("před", "")).trim().to_string() + if czech() { "" } else { " ago" },
+                m if m < 24 * 60 => format!("{} {} h", tr("před", ""), m / 60).trim().to_string() + if czech() { "" } else { " ago" },
+                m if m < 48 * 60 => tr("včera", "yesterday").to_string(),
+                m => format!("{} {} {}", tr("před", ""), m / (24 * 60), tr("dny", "days ago")).trim().to_string(),
+            }
+        };
+        let rows: Vec<View> = if list.is_empty() {
+            vec![TextBlock::new().text(tr("Za posledních 30 dní se nic nestáhlo.", "Nothing downloaded in the last 30 days.")).opacity(0.7).into()]
+        } else {
+            list.iter()
+                .map(|d| -> View {
+                    let mut seasons: Vec<u32> = d.keys.iter().map(|k| k.1).collect();
+                    seasons.sort_unstable();
+                    seasons.dedup();
+                    let mut episodes: Vec<u32> = d.keys.iter().map(|k| k.2).collect();
+                    episodes.sort_unstable();
+                    let what = match (seasons.as_slice(), episodes.as_slice()) {
+                        ([s], [e]) => format!("{s}×{e:02}"),
+                        ([s], [a, .., b]) => format!("{} {s}, {} {a}–{b}", tr("řada", "season"), tr("díly", "episodes")),
+                        _ => d.keys.iter().map(|k| format!("{}×{:02}", k.1, k.2)).collect::<Vec<_>>().join(", "),
+                    };
+                    let line = format!("{what}, {}, {}", size_text(d.size), ago(d.id));
+                    let (folder, id) = (PathBuf::from(&d.folder), d.id);
+                    Grid::new()
+                        .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
+                        .column_spacing(6.0)
+                        .children(vec![
+                            StackPanel::new()
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .children(vec![
+                                    TextBlock::new().text(d.show.clone()).font_weight(FontWeight::SEMI_BOLD).text_trimming(TextTrimming::CharacterEllipsis).into(),
+                                    TextBlock::new().text(line).font_size(12.0).opacity(0.7).text_trimming(TextTrimming::CharacterEllipsis).tip(d.release.clone()).into(),
+                                ] as Vec<View>)
+                                .into(),
+                            Button::new()
+                                .grid_column(1)
+                                .content(FontIcon::new().glyph("\u{E838}").font_size(12.0))
+                                .on_click(context.callback(move |()| Msg::OpenFolder(folder.clone(), None)))
+                                .tip(tr("Otevřít v Průzkumníku", "Open in Explorer"))
+                                .into(),
+                            Button::new()
+                                .grid_column(2)
+                                .content(FontIcon::new().glyph("\u{E711}").font_size(12.0))
+                                .on_click(context.callback(move |()| Msg::HistoryRemove(id)))
+                                .tip(tr("Odebrat z historie (soubory zůstanou)", "Take out of the history (the files stay)"))
+                                .into(),
+                        ] as Vec<View>)
+                        .into()
+                })
+                .collect()
+        };
+        ContentDialog::new()
+            .is_open(true)
+            .title(tr("Staženo", "Downloaded"))
+            .content(Grid::new().width(460.0).rows([GridLength::Auto, GridLength::Auto]).children((
+                ScrollViewer::new()
+                    .max_height((self.height - 170.0).max(160.0))
+                    .margin(Thickness::new(0.0, 0.0, -16.0, 0.0))
+                    .content(StackPanel::new().spacing(10.0).margin(Thickness::new(0.0, 0.0, 16.0, 0.0)).children(rows)),
+                Button::new()
+                    .grid_row(1)
+                    .horizontal_alignment(HorizontalAlignment::Right)
+                    .min_width(SETTINGS_BUTTON)
+                    .margin(Thickness::new(0.0, 16.0, 0.0, 0.0))
+                    .content(tr("Zavřít", "Close"))
+                    .on_click(context.callback(|()| Msg::HistoryClosed)),
+            )))
+            .on_closed(context.callback(|_: ContentDialogResult| Msg::HistoryClosed))
+    }
+
     /// Settings: the context menu entry, the language, generic titles.
     fn settings_view(&self, context: &ViewContext<Self>) -> ContentDialog {
         // the lines of the tab shown (by their place in all of them), and where each goes
@@ -5717,6 +5803,7 @@ impl Component for RenameWindow {
             network: None,
             network_asked: None,
             settings: false,
+            history: None,
             cache_size: 0,
             settings_tab: 0,
             logins: HashMap::new(),
@@ -6416,6 +6503,27 @@ impl Component for RenameWindow {
                 self.config.menu_offer_dismissed = true;
                 let _ = self.config.save(&self.config_path);
             }
+            Msg::HistoryOpen => {
+                self.history = Some(Vec::new());
+                let report = context.completion();
+                std::thread::spawn(move || {
+                    let _ = report.complete(Msg::HistoryLoaded(episodist::queue::history().unwrap_or_default()));
+                });
+            }
+            Msg::HistoryLoaded(list) => {
+                if self.history.is_some() {
+                    self.history = Some(list);
+                }
+            }
+            Msg::HistoryRemove(id) => {
+                if let Some(h) = &mut self.history {
+                    h.retain(|d| d.id != id);
+                }
+                std::thread::spawn(move || {
+                    let _ = episodist::queue::history_remove(id);
+                });
+            }
+            Msg::HistoryClosed => self.history = None,
             Msg::SettingsOpen => {
                 // the router's settings page (its address checked to answer), and whether peers
                 // reach the downloads, asked again
@@ -7331,6 +7439,16 @@ impl Component for RenameWindow {
                     )),
             );
         }
+        // The downloads done (their history): only an icon, as Settings
+        header_parts.push(
+            Button::new()
+                .content(StackPanel::new().orientation(Orientation::Horizontal).children((
+                    FontIcon::new().glyph("\u{E81C}").font_size(14.0),
+                    TextBlock::new().text(""),
+                )))
+                .on_click(context.callback(|()| Msg::HistoryOpen))
+                .tip(tr("Staženo (historie stahování)", "Downloaded (the downloads' history)")),
+        );
         // Settings: only an icon (not used often)
         header_parts.push(
             Button::new()
@@ -9461,6 +9579,8 @@ impl Component for RenameWindow {
             root.content_dialog(self.settings_view(context))
         } else if self.new_show.is_some() {
             root.content_dialog(self.new_show_view(context))
+        } else if self.history.is_some() {
+            root.content_dialog(self.history_view(context))
         } else {
             root.into()
         };
