@@ -2099,7 +2099,7 @@ struct RenameWindow {
     /// The settings dialog is open
     settings: bool,
     /// The downloads' history shown (its dialog open): what the downloading process keeps
-    history: Option<Vec<episodist::queue::Finished>>,
+    downloads_history: Option<Vec<episodist::queue::Finished>>,
     /// Bytes in the cache folder (counted when Settings open)
     cache_size: u64,
     /// Settings' tab shown
@@ -4036,7 +4036,7 @@ impl RenameWindow {
     /// The downloads done of late (the downloading process keeps 30 days), the newest first: the
     /// show, its season and episodes, when, how big; its folder opened, or taken out (the files stay).
     fn history_view(&self, context: &ViewContext<Self>) -> ContentDialog {
-        let list = self.history.as_deref().unwrap_or_default();
+        let list = self.downloads_history.as_deref().unwrap_or_default();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
         let ago = |id: u64| -> String {
             let m = now.saturating_sub(id) / 60_000;
@@ -5803,7 +5803,7 @@ impl Component for RenameWindow {
             network: None,
             network_asked: None,
             settings: false,
-            history: None,
+            downloads_history: None,
             cache_size: 0,
             settings_tab: 0,
             logins: HashMap::new(),
@@ -6504,26 +6504,26 @@ impl Component for RenameWindow {
                 let _ = self.config.save(&self.config_path);
             }
             Msg::HistoryOpen => {
-                self.history = Some(Vec::new());
+                self.downloads_history = Some(Vec::new());
                 let report = context.completion();
                 std::thread::spawn(move || {
                     let _ = report.complete(Msg::HistoryLoaded(episodist::queue::history().unwrap_or_default()));
                 });
             }
             Msg::HistoryLoaded(list) => {
-                if self.history.is_some() {
-                    self.history = Some(list);
+                if self.downloads_history.is_some() {
+                    self.downloads_history = Some(list);
                 }
             }
             Msg::HistoryRemove(id) => {
-                if let Some(h) = &mut self.history {
+                if let Some(h) = &mut self.downloads_history {
                     h.retain(|d| d.id != id);
                 }
                 std::thread::spawn(move || {
                     let _ = episodist::queue::history_remove(id);
                 });
             }
-            Msg::HistoryClosed => self.history = None,
+            Msg::HistoryClosed => self.downloads_history = None,
             Msg::SettingsOpen => {
                 // the router's settings page (its address checked to answer), and whether peers
                 // reach the downloads, asked again
@@ -9579,7 +9579,7 @@ impl Component for RenameWindow {
             root.content_dialog(self.settings_view(context))
         } else if self.new_show.is_some() {
             root.content_dialog(self.new_show_view(context))
-        } else if self.history.is_some() {
+        } else if self.downloads_history.is_some() {
             root.content_dialog(self.history_view(context))
         } else {
             root.into()
