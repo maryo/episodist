@@ -8821,6 +8821,8 @@ impl Component for RenameWindow {
                 playable_now.sort();
                 playable_now.dedup();
                 let playable = playable_now.len();
+                // (not known yet to play on: after going on or starting anew, till measured)
+                let sure = mine.iter().all(|(_, d)| !matches!(d, Downloading::Going(g) if !g.sure && !g.playable.is_empty()));
                 let rate = mine.iter().filter_map(|(_, d)| if let Downloading::Going(g) = d { Some(g.rate) } else { None }).max().unwrap_or(0);
                 let keys: Vec<(u64, u32, u32)> = mine.iter().map(|(k, _)| *k).collect();
                 let paused = keys.iter().all(|k| self.download_paused(*k));
@@ -8890,8 +8892,8 @@ impl Component for RenameWindow {
                                 glyph_text("\u{E768}", 10.0, green.clone()).vertical_alignment(VerticalAlignment::Center).into(),
                                 TextBlock::new().text(playable.to_string()).foreground(green.clone()).vertical_alignment(VerticalAlignment::Center).into(),
                             ] as Vec<View>)
-                            // (paused: grey, what is there plays, nothing more comes)
-                            .opacity(if paused { 0.45 } else { 1.0 })
+                            // (paused, or not known yet to play on: grey; what is there plays)
+                            .opacity(if paused || !sure { 0.45 } else { 1.0 })
                             .tip(format!("{} {playable}", tr("Lze přehrát:", "Can be played already:")))
                             .into(),
                     );

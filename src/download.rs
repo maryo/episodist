@@ -82,6 +82,10 @@ pub struct Progress {
     pub paused: bool,
     /// The videos that can be played already (their start and end there, under their names)
     pub playable: Vec<PathBuf>,
+    /// Whether they are known to play on: their start's growth measured since starting or going
+    /// on (not yet: playable before, grey till measured)
+    #[serde(default)]
+    pub sure: bool,
     /// Each file wanted: where it goes, its bytes there and all of them
     #[serde(default)]
     pub files: Vec<(PathBuf, i64, i64)>,
@@ -1743,6 +1747,7 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
                 metadata: false,
                 paused,
                 playable: plays_now.iter().chain(playable.iter().filter(|p| !is_video(p))).cloned().collect(),
+                sure: !paused && matches!((grew.front(), grew.back()), (Some((t0, _)), Some((t1, _))) if t1.duration_since(*t0) >= Duration::from_secs(5)),
                 // (to the byte, as `done` is: by whole pieces it fell gigabytes behind it)
                 files: picked.iter().map(|(i, to)| (to.clone(), shown(*i), files[*i as usize].1)).collect(),
             });

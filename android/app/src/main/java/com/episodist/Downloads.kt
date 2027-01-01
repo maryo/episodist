@@ -160,11 +160,13 @@ private fun GroupCard(pc: Pc, g: Group) {
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                // (folded: whether one can start watching, the icon alone; unfolded, each episode
-                // says it)
-                val plays = g.jobs.any { j -> (j.status as? Status.Going)?.let { st -> j.targets.any { t -> t.isNotEmpty() && st.playable.any { it.startsWith(t) } } } == true }
-                // (paused: grey, what is there plays, nothing more comes)
-                if (!open && plays) Icon(Icons.Outlined.PlayCircle, stringResource(R.string.playable), tint = if (paused) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
+                // (folded: whether its first episode plays, the icon alone; unfolded, each episode
+                // says it. Paused, or not known yet to play on (after going on, till measured):
+                // grey, what is there plays)
+                val firstOne = g.jobs.flatMap { j -> j.keys.mapIndexedNotNull { i, k -> if (k.season == g.season) Triple(k.episode, j, j.targets.getOrNull(i) ?: "") else null } }.minByOrNull { it.first }
+                val firstPlays = firstOne?.let { (_, j, t) -> j.status is Status.Done || (j.status as? Status.Going)?.playable?.any { t.isNotEmpty() && it.startsWith(t) } == true } == true
+                val firstSure = firstOne?.let { (_, j, _) -> j.status is Status.Done || (!j.paused && (j.status as? Status.Going)?.sure != false) } == true
+                if (!open && firstPlays) Icon(Icons.Outlined.PlayCircle, stringResource(R.string.playable), tint = if (firstSure) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, modifier = Modifier.size(16.dp))
                 // (its speed beside its percentage, while it goes)
                 // (and the time left at it: "3,0 MB/s · 12 min")
                 if (going.isNotEmpty() && !paused && going.any { !it.metadata }) Text(rate(rateNow) + (if (rateNow > 0 && total > done) " · " + left((total - done) / rateNow) else ""), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -208,7 +210,7 @@ private fun GroupCard(pc: Pc, g: Group) {
                             }
                             // (a column each: the ▶ and the percentages under one another)
                             Box(Modifier.size(18.dp)) {
-                                if (playable) Icon(Icons.Outlined.PlayCircle, stringResource(R.string.playable), tint = if (j.paused && j.status !is Status.Done) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                                if (playable) Icon(Icons.Outlined.PlayCircle, stringResource(R.string.playable), tint = if (j.status !is Status.Done && (j.paused || s?.sure == false)) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
                             }
                             val percent = when {
                                 j.status is Status.Done -> "100 %"
