@@ -38,7 +38,7 @@ android {
             signingConfig = signing
             // (the icons' set is big: only those used kept)
             isMinifyEnabled = true
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
         getByName("debug") { if (signing != null) signingConfig = signing }
     }
