@@ -499,7 +499,7 @@ struct Running {
 /// The downloads: each job on its own thread as soon as it is ready, all in one session whose
 /// queue (libtorrent's) lets five download at once. They go in the episodes' order (the show
 /// first queued, its lowest season and episode first): the first goes as fast as it can, the
-/// others only get what it leaves of the line.
+/// others only get what it leaves of the line, once the line is full (see the loop).
 /// The fastest the line was seen (B/s), and when (line.json in the work folder; older than 30 days:
 /// none).
 fn load_peak() -> (f64, std::time::SystemTime) {
@@ -517,11 +517,10 @@ fn save_peak(peak: f64) {
 }
 
 fn work(shared: &Arc<Mutex<Shared>>) {
-    // the line's speed (B/s): the most all of them together reached, slowly forgotten; not below
-    // most of the fastest seen the last 30 days (line.json): after a restart, the first one slow
-    // (a weak swarm), the others were held to the least (256 kB/s) for half an hour
+    // the line's speed (B/s) known at least: the fastest all of them together went (line.json,
+    // 30 days: after a restart as fast as before)
     let (mut peak, mut peak_at) = load_peak();
-    let mut line: f64 = 0.8 * peak;
+    let mut saved = peak;
     let mut running: Vec<Running> = Vec::new();
     let mut told = 0i64;
     loop {
@@ -545,34 +544,37 @@ fn work(shared: &Arc<Mutex<Shared>>) {
             v.into_iter().map(|(i, _, rate)| (i, rate)).collect()
         };
         let total: f64 = ordered.iter().map(|x| x.1).sum();
-        // (each half second: about half of it forgotten in six minutes, not below 80 % of the
-        // fastest seen of late)
-        line = (line * 0.999).max(total).max(0.8 * peak);
-        if total > peak * 1.05 || peak_at.elapsed().is_ok_and(|a| a > Duration::from_secs(30 * 86_400)) {
+        // The line shared only when full. Its speed known at least: the fastest all of them
+        // together went (kept 30 days, line.json). Under 90 % of it, nothing is limited (slow
+        // swarms, not the line: limiting only slowed them). Over it, the first one getting
+        // anything (those before it, getting nothing, too) goes as fast as it can, unlimited;
+        // the others together get what it leaves of the line known and 5 % more: the line
+        // faster, all together go over it, it is known the faster (5 % up each time), the limit
+        // looser, till it is full; full, the first one keeps what it needs.
+        if total > peak || peak_at.elapsed().is_ok_and(|a| a > Duration::from_secs(30 * 86_400)) {
+            if total > saved * 1.05 || peak_at.elapsed().is_ok_and(|a| a > Duration::from_secs(30 * 86_400)) {
+                save_peak(total);
+                saved = total;
+            }
             (peak, peak_at) = (total, std::time::SystemTime::now());
-            save_peak(peak);
         }
-        // The line shared: the first one getting anything (those before it, getting nothing,
-        // too: they take nothing) goes as fast as it can, unlimited; the others together get
-        // only what it leaves of the line known, less a margin (15 % of it) for the first to go
-        // faster into (it does: theirs shrinks; it slows: theirs grows at once). Against the
-        // line known and a tenth more: a faster line is found out (all together going over it,
-        // it grows).
         let lead = ordered.iter().position(|x| x.1 > 0.0).unwrap_or(0);
         let lead_rate = ordered.get(lead).map_or(0.0, |x| x.1);
         let others = ordered.len().saturating_sub(lead + 1);
-        let budget = line * 1.1;
-        let others_limit = (((budget - lead_rate - 0.15 * line).max(0.0)) / others.max(1) as f64).max(256_000.0) as i64;
-        // (the others using all they may: the line may be faster than known, found out slowly:
-        // its estimate up by 0.2 % each half second (the speeds are of the last 30 s: faster, it
-        // would overshoot); too much, they no longer use it all)
         let others_rate: f64 = ordered.iter().skip(lead + 1).map(|x| x.1).sum();
-        if others > 0 && others_rate >= 0.9 * others_limit as f64 * others as f64 {
-            line *= 1.002;
-        }
+        let full = peak > 0.0 && total >= 0.9 * peak;
+        // (0: no limit)
+        let others_limit = if full { (((1.05 * peak - lead_rate).max(0.0)) / others.max(1) as f64).max(256_000.0) as i64 } else { 0 };
         if others > 0 && (others_limit / 1_000_000) != told {
             told = others_limit / 1_000_000;
-            episodist::log(&format!("download: line {:.1} MB/s, the first {:.1}; the others {:.1} MB/s each at most (now {:.1} together)", line / 1e6, lead_rate / 1e6, others_limit as f64 / 1e6, others_rate / 1e6));
+            episodist::log(&format!(
+                "download: line at least {:.1} MB/s, all {:.1}, the first {:.1}; the others {} (now {:.1} together)",
+                peak / 1e6,
+                total / 1e6,
+                lead_rate / 1e6,
+                if full { format!("{:.1} MB/s each at most", others_limit as f64 / 1e6) } else { "not limited".to_string() },
+                others_rate / 1e6
+            ));
         }
         for (rank, (i, _)) in ordered.iter().enumerate() {
             let c = &running[*i].control;
