@@ -517,10 +517,10 @@ fn save_peak(peak: f64) {
 }
 
 fn work(shared: &Arc<Mutex<Shared>>) {
-    // the line's speed (B/s) known at least: the fastest all of them together went (line.json,
-    // 30 days: after a restart as fast as before)
-    let (mut peak, mut peak_at) = load_peak();
-    let mut saved = peak;
+    // the line's speed (B/s) known now (see the loop), and the fastest all of them together went
+    // (line.json, 30 days: after a restart as fast as before)
+    let (mut saved, mut peak_at) = load_peak();
+    let mut peak = saved;
     let mut running: Vec<Running> = Vec::new();
     let mut told = 0i64;
     loop {
@@ -544,19 +544,26 @@ fn work(shared: &Arc<Mutex<Shared>>) {
             v.into_iter().map(|(i, _, rate)| (i, rate)).collect()
         };
         let total: f64 = ordered.iter().map(|x| x.1).sum();
-        // The line shared only when full. Its speed known at least: the fastest all of them
-        // together went (kept 30 days, line.json). Under 90 % of it, nothing is limited (slow
+        // The line shared only when full. Its speed known now (above). Under 90 % of it, nothing is limited (slow
         // swarms, not the line: limiting only slowed them). Over it, the first one getting
         // anything (those before it, getting nothing, too) goes as fast as it can, unlimited;
         // the others together get what it leaves of the line known and 5 % more: the line
         // faster, all together go over it, it is known the faster (5 % up each time), the limit
         // looser, till it is full; full, the first one keeps what it needs.
-        if total > peak || peak_at.elapsed().is_ok_and(|a| a > Duration::from_secs(30 * 86_400)) {
-            if total > saved * 1.05 || peak_at.elapsed().is_ok_and(|a| a > Duration::from_secs(30 * 86_400)) {
-                save_peak(total);
-                saved = total;
-            }
-            (peak, peak_at) = (total, std::time::SystemTime::now());
+        // The line known now: while downloading, half forgotten in 2 minutes (the line slower, or
+        // going up and down: the sharing back within minutes), never under what all go now, and
+        // up at once when they go faster (5 % over it let through: the line faster, found out in
+        // seconds). Nothing going: back to the fastest kept (line.json, 30 days: a new download
+        // not held to a speed forgotten meanwhile).
+        if running.is_empty() {
+            peak = peak.max(saved);
+        } else {
+            // (0.5 ** (0.5 s / 120 s): each half second)
+            peak = (peak * 0.997_116).max(total);
+        }
+        if total > saved * 1.05 || peak_at.elapsed().is_ok_and(|a| a > Duration::from_secs(30 * 86_400)) {
+            save_peak(total);
+            (saved, peak_at) = (total, std::time::SystemTime::now());
         }
         let lead = ordered.iter().position(|x| x.1 > 0.0).unwrap_or(0);
         let lead_rate = ordered.get(lead).map_or(0.0, |x| x.1);
