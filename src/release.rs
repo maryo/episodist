@@ -212,6 +212,13 @@ fn not_a_group(g: &str) -> bool {
         || not_a_group_after_dash(g)
 }
 
+/// A word of what a release is, or where it came from: "1080p", "HEVC", "Ita", "PrimeWire"
+/// (not of an episode's title).
+pub fn release_word(w: &str) -> bool {
+    let lower = w.to_lowercase();
+    tech_word(w) || SITES.contains(&lower.as_str()) || LANGUAGE_WORDS.iter().any(|(word, _)| *word == lower)
+}
+
 /// A word of what a release is ("1080p", "HEVC", "MultiSubs").
 fn tech_word(w: &str) -> bool {
     static WORD: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(&format!(r"(?i)^(?:{TECH_WORDS})$")).unwrap());

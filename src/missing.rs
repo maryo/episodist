@@ -282,13 +282,23 @@ fn same_group(a: &str, b: &str) -> bool {
     }
 }
 
-/// A release's name without what says its episode ("S02E05", "2x05", "E05", "Cap.205"), small
-/// letters, the rest as it is: releases without a group named so are one uploader's.
+/// A release's name without what says its episode ("S02E05", "2x05", "E05", "Cap.205") and its
+/// episode's title: the words before its mark, and after it those of what a release is or where
+/// it came from ("720p", "HDTV", "PrimeWire"), small letters. Releases without a group named so
+/// are one uploader's ("1923 (2022) S02E04- Journey the Rivers of Iron - PrimeWire", "…S02E05-
+/// Only Gunshots to Guide Us - PrimeWire").
 fn no_group_stem(title: &str) -> String {
     use std::sync::LazyLock;
     static MARK: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bS\d{1,2}[ ._-]?E\d{1,3}(?:[ ._-]*-?E?\d{1,3})*\b|\b\d{1,2}x\d{1,3}\b|\bE\d{1,3}\b|\bcap[ ._]?\d{3,4}\b|\bep(?:isode)?[ ._]?\d{1,3}\b").unwrap());
-    let cut = MARK.replace_all(title, " ");
-    cut.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+    let words = |s: &str| s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect::<Vec<_>>();
+    let (before, after) = match MARK.find(title) {
+        Some(m) => (&title[..m.start()], &title[m.end()..]),
+        None => (title, ""),
+    };
+    let after = MARK.replace_all(after, " ");
+    let mut stem = words(before);
+    stem.extend(words(&after).into_iter().filter(|w| crate::release::release_word(w)));
+    stem.join(" ").to_lowercase()
 }
 
 /// A candidate's quality, source, codec, picture and sound ("1080p|WEB-DL|H.264||multi"): with its
@@ -673,6 +683,8 @@ mod name_rest_tests {
         // (one uploader's releases without a group: one name but for the episode)
         assert_eq!(super::no_group_stem("1923 [HDTV 720p][S02E05][[Cap.205]]"), super::no_group_stem("1923 [HDTV 720p][S02E06][[Cap.206]]"));
         assert_ne!(super::no_group_stem("1923 [HDTV 720p][S02E05][[Cap.205]]"), super::no_group_stem("1923 [HDTV][S02E05][[Cap.205]]"));
+        // (the episode's title left out)
+        assert_eq!(super::no_group_stem("1923 (2022) S02E04- Journey the Rivers of Iron - PrimeWire"), super::no_group_stem("1923 (2022) S02E05- Only Gunshots to Guide Us - PrimeWire"));
         assert_eq!(name_rest("1923 [HDTV 720p][S02E05][[Cap.205]] Spa"), "Spa");
         assert_eq!(name_rest("Tulsa King S04e10 Final Vostfr Web H264"), "Final Vostfr");
         assert_eq!(name_rest("Tulsa King S04E10 WEB-DL 1080p x264 DUAL 5.1"), "DUAL");
