@@ -60,6 +60,7 @@ class MainActivity : ComponentActivity() {
         // (opened from a notification of new episodes: the Missing tab)
         opening.value = intent?.getIntExtra("tab", -1)?.takeIf { it >= 0 }
         // the library's new episodes, asked of the PC once a day
+        News.load(this)
         News.schedule(this)
         setContent {
             val dark = androidx.compose.foundation.isSystemInDarkTheme()
@@ -214,6 +215,13 @@ fun Main(pc: Pc, unpair: () -> Unit) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
     val open by opening.collectAsState()
     LaunchedEffect(open) { open?.let { tab = it; opening.value = null } }
+    // (the new episodes looked at: once the Missing tab is left, its badge and marks gone)
+    val unseen by News.unseen.collectAsState()
+    var wasMissing by remember { mutableStateOf(false) }
+    LaunchedEffect(tab) {
+        if (wasMissing && tab != 2) News.seen(context)
+        wasMissing = tab == 2
+    }
     var asking by remember { mutableStateOf(false) }
     // a show opened (from Shows or Missing), the seasons to check in it
     var opened by remember { mutableStateOf<Pair<Show, Set<Int>>?>(null) }
@@ -259,7 +267,12 @@ fun Main(pc: Pc, unpair: () -> Unit) {
                         // (a show opened from a tab: still that tab's)
                         selected = tab == i,
                         onClick = { tab = i; opened = null },
-                        icon = { Icon(if (tab == i) filled else outlined, null) },
+                        icon = {
+                            // (Missing: how many new episodes not looked at yet, as the ↗'s badge)
+                            if (i == 2 && unseen.isNotEmpty() && tab != 2) BadgedBox(badge = { Badge { Text(unseen.size.toString()) } }) {
+                                Icon(if (tab == i) filled else outlined, null)
+                            } else Icon(if (tab == i) filled else outlined, null)
+                        },
                         label = { Text(stringResource(title)) },
                     )
                 }

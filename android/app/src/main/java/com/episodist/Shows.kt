@@ -525,6 +525,7 @@ private fun language(code: String): String = when (code) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MissingScreen(pc: Pc, open: (Show, Set<Int>) -> Unit) {
+    val unseen by News.unseen.collectAsState()
     var looking by remember { mutableStateOf(true) }
     var shows by remember { mutableStateOf<List<Missing>?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -563,8 +564,15 @@ fun MissingScreen(pc: Pc, open: (Show, Set<Int>) -> Unit) {
             if (!shown.isNullOrEmpty()) item {
                 Group(null) {
                     for (m in shown) row {
+                        // (told new and not looked at yet: "nové" beside its name)
+                        val fresh = m.seasons.any { (s, eps, _) -> eps.any { News.key(m.show.id, s, it) in unseen } }
                         ListItem(
-                            headlineContent = { Text(m.show.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            headlineContent = {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(m.show.name, Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (fresh) Text(stringResource(R.string.fresh), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                                }
+                            },
                             supportingContent = {
                                 // "Season 7: episode 6 missing", "Season 2: all missing (13 episodes)"
                                 Text(m.seasons.joinToString("\n") { (s, eps, whole) ->
