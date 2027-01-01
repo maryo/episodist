@@ -389,14 +389,24 @@ private fun PagesButton(pages: List<Page>, nudge: Boolean = true, compact: Boole
             contentColor = MaterialTheme.colorScheme.surfaceContainerHigh,
         ) { Text(pages.size.toString()) }
         DropdownMenu(menu, { menu = false }) {
-            // (each: the episodes it brings, its source and size under; not known: its name)
+            // (each: the episodes it brings and its size on one line, all from one source; from
+            // several, each one's source and size under it; the episodes not known: its name)
+            val oneSource = pages.map { it.source }.distinct().size <= 1
             for (p in pages) DropdownMenuItem(
                 text = {
-                    if (p.episodes.isEmpty()) Text(p.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    else Column {
-                        Text(if (p.episodes.size == 1) stringResource(R.string.episode_n, p.episodes[0]) else stringResource(R.string.episodes_n, ranges(p.episodes)))
-                        val under = listOfNotNull(p.source.ifEmpty { null }, if (p.size > 0) size(p.size) else null).joinToString(", ")
-                        if (under.isNotEmpty()) Text(under, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    val episodes = if (p.episodes.size == 1) stringResource(R.string.episode_n, p.episodes[0]) else if (p.episodes.isNotEmpty()) stringResource(R.string.episodes_n, ranges(p.episodes)) else null
+                    val grey = MaterialTheme.colorScheme.onSurfaceVariant
+                    when {
+                        episodes == null -> Text(p.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        oneSource -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                            Text(episodes, Modifier.weight(1f, fill = false))
+                            if (p.size > 0) Text(size(p.size), style = MaterialTheme.typography.bodySmall, color = grey)
+                        }
+                        else -> Column {
+                            Text(episodes)
+                            val under = listOfNotNull(p.source.ifEmpty { null }, if (p.size > 0) size(p.size) else null).joinToString(", ")
+                            if (under.isNotEmpty()) Text(under, style = MaterialTheme.typography.bodySmall, color = grey)
+                        }
                     }
                 },
                 onClick = { menu = false; go(p.url) },
