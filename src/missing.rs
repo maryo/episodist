@@ -149,7 +149,8 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
     // library's release (its group and resolution) first, the season not a mixture; more
     // episodes; enough seeders known, then not known, then too few; the resolutions wanted, in
     // their order (a weak one after a higher one with a very good picture); from four stars the codec preferred, then the better picture (under four:
-    // the picture first); then as ranked but for the seeders (sound, picture to the tenth, range,
+    // the picture first) (but a sound wanted more, of three stars at least, before the resolution
+    // and the picture); then as ranked but for the seeders (sound, picture to the tenth, range,
     // source…), then more seeders of the whole, fewer torrents; then as ranked
     let library = if let SeasonSearch::Done { group, .. } = hunt { group.clone() } else { None };
     let place = |o: &SeasonOption| ranked.iter().zip(&kinds).position(|(c, k)| same_group(&c.info.group.clone().unwrap_or_else(|| format!("={}", c.release.title)), &o.group) && *k == o.quality);
@@ -196,7 +197,11 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
         // torrent's, as told), then fewer torrents (a pack before an episode each))
         let group_of_picture = picture_group.get(&(o.group.clone(), o.quality.clone())).copied().unwrap_or(i64::MIN);
         let ranked_so = first.map(|c| crate::release::rank_but_seeders(c, language.as_deref(), prefs, group_of_picture));
-        (dead, !ours, std::cmp::Reverse(count), enough, resolution, picture, ranked_so, std::cmp::Reverse(o.seeders.unwrap_or(-1)), o.torrents, place(o).unwrap_or(usize::MAX))
+        // (a sound wanted more, of three stars at least: before a better picture: dubbed ones are
+        // few, one who wants them takes a fair picture for it)
+        let sound = first.and_then(|c| c.info.sound_rank(&prefs.sounds, language.as_deref())).unwrap_or(usize::MAX);
+        let sound_first = if stars >= 3 { sound } else { usize::MAX };
+        (dead, !ours, std::cmp::Reverse(count), enough, sound_first, resolution, picture, ranked_so, std::cmp::Reverse(o.seeders.unwrap_or(-1)), o.torrents, place(o).unwrap_or(usize::MAX))
     };
     out.sort_by_key(|o| key(o));
     (out, ranked)
