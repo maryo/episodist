@@ -5308,7 +5308,7 @@ impl RenameWindow {
                                 parts.push(match o.group.strip_prefix('=') {
                                     // (no group: what it is, and what else its name says)
                                     Some(title) => {
-                                        let rest = episodist::missing::name_rest(title);
+                                        let rest = episodist::missing::option_rest(o).unwrap_or_default();
                                         match (o.desc.is_empty(), rest.is_empty()) {
                                             (false, true) => o.desc.clone(),
                                             (true, true) => title.to_string(),

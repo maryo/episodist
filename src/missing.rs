@@ -23,7 +23,7 @@ pub fn season_groups(ranked: &[crate::release::Candidate], episodes: &[u32]) -> 
 }
 
 /// A release to choose for a season in the "Download a show" dialog: a group in a quality.
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct SeasonOption {
     pub group: String,
     /// Where its group (who signed it) releases, as its first release says ("MIRCrew"): shown
@@ -313,6 +313,22 @@ fn kinds(ranked: &[crate::release::Candidate], missing: &[MissingEpisode]) -> Ve
             if at == 0 { base } else { format!("{base}|~{at}") }
         })
         .collect()
+}
+
+/// What an option without a group says besides what it is, to tell it apart: of one torrent, the
+/// rest of its name (`name_rest`); of several, only the words of what a release is or where it
+/// came from after the episode's mark ("PrimeWire"): the first one's episode title is not theirs.
+pub fn option_rest(o: &SeasonOption) -> Option<String> {
+    let title = o.group.strip_prefix('=')?;
+    if o.torrents <= 1 {
+        return Some(name_rest(title));
+    }
+    use std::sync::LazyLock;
+    static MARK: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bS\d{1,2}[ ._-]?E\d{1,3}(?:[ ._-]*-?E?\d{1,3})*\b|\b\d{1,2}x\d{1,3}\b").unwrap());
+    let after = MARK.find(title).map_or("", |m| &title[m.end()..]);
+    // (what it is, said in its description already: only where it came from and its languages)
+    let said = |w: &str| o.desc.split(' ').any(|d| d.eq_ignore_ascii_case(w));
+    Some(after.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && crate::release::release_word(w) && !said(w)).collect::<Vec<_>>().join(" "))
 }
 
 /// Whether two options' groups are one: by name (case aside); without a group (`=` and a
@@ -770,5 +786,16 @@ mod kinds_tests {
         assert_eq!(k[0], k[1]);
         assert_ne!(k[0], k[2]);
         assert_eq!(k[0], k[3]);
+    }
+}
+
+#[cfg(test)]
+mod option_rest_tests {
+    #[test]
+    fn several_torrents_say_only_where_from() {
+        let mut o = super::SeasonOption { group: "=1923 (2022) S02E05- Only Gunshots to Guide Us - PrimeWire".into(), torrents: 2, ..Default::default() };
+        assert_eq!(super::option_rest(&o).as_deref(), Some("PrimeWire"));
+        o.torrents = 1;
+        assert_eq!(super::option_rest(&o).as_deref(), Some("Only Gunshots to Guide Us"));
     }
 }
