@@ -1178,6 +1178,29 @@ impl Picture {
         if self.stars() > most.stars() { most } else { self }
     }
 
+    /// Its stars in halves (2 to 10), from the bit rate over the ideal one: each star's band split
+    /// (four stars 0.7 to 0.9: 4 to 0.8, 4.5 from it); at most what its resolution can show
+    /// (1080p and above five, 720p two, lower one).
+    pub fn half_stars(ratio: f64, quality: Option<&str>) -> u8 {
+        let half = match ratio {
+            r if r < 0.175 => 2,
+            r if r < 0.35 => 3,
+            r if r < 0.425 => 4,
+            r if r < 0.5 => 5,
+            r if r < 0.6 => 6,
+            r if r < 0.7 => 7,
+            r if r < 0.8 => 8,
+            r if r < 0.9 => 9,
+            _ => 10,
+        };
+        let most = match quality {
+            Some("2160p" | "1440p" | "1080p") => 10,
+            Some("720p") => 4,
+            _ => 2,
+        };
+        half.min(most)
+    }
+
     /// From the bit rate over the ideal one.
     pub fn of(ratio: f64) -> Picture {
         match ratio {
@@ -1247,8 +1270,9 @@ impl Candidate {
             // (encoded by its group, "x265": no stream as it came, judged by its bit rate; a
             // "WEB" one with the stream's own codec, "H264", is one)
             Some("WEB-DL") | Some("WEB") if !self.info.encoded => r.max(0.7 * (r / FULL_STREAM).min(1.0)),
-            // (a stream encoded again: never better than what it was made of, very good at most)
-            Some("WEBRip") => r.min(0.89),
+            // (a stream encoded again: never better than what it was made of, four stars at most,
+            // a WEB-DL's four and a half above it; a bigger one not better, so a ceiling, not less)
+            Some("WEBRip") => r.min(0.79),
             _ => r,
         })
     }
@@ -1257,6 +1281,11 @@ impl Candidate {
     /// rate: more is better up to the ideal; over it alike (a smaller one then as good), over
     /// twice it (a remux, 30 GB an episode) worse the bigger. Not known: as 0.6 of the ideal.
     /// (Steps of a tenth: ones about as big are alike, their seeders decide.)
+    /// Its stars in halves (see Picture::half_stars; None: its size not known).
+    pub fn half_stars(&self, runtime: Option<u32>) -> Option<u8> {
+        self.picture_ratio(runtime).map(|r| Picture::half_stars(r, self.info.quality))
+    }
+
     pub fn picture(&self, runtime: Option<u32>) -> i64 {
         (self.picture_value(runtime) * 10.0).round() as i64
     }
@@ -1509,7 +1538,7 @@ pub fn why_not(r: &Release, show: &str, original: Option<&str>, season: u32, wan
 /// stars) before a worse one, among those the codec preferred (with its bit depth, as listed)
 /// before the better picture, among worse ones the better picture first (see
 /// `Candidate::picture`); then source, preferred groups, original sound, seeders.
-type Score = (i8, bool, bool, i64, i64, i64, i64, i64, bool, i64);
+type Score = (i8, bool, i64, i64, i64, i64, i64, i64, bool, i64);
 
 /// Where a release's source is in `sources` (higher is better); an entry may name several sharing
 /// one place ("WEB-DL / BluRay": the codec then decides between them).
@@ -1532,9 +1561,9 @@ fn score(c: &Candidate, prefs: &Prefs, group: Option<&str>) -> Score {
     let seeders = c.release.seeders.unwrap_or(0);
     let picture = c.picture(prefs.runtime);
     let codec = codec_rank(&prefs.codecs, &c.info);
-    // a very good picture (four stars, 0.7 of the ideal) or better: the codec preferred first,
-    // then the better picture; under it the better picture first
-    let very_good = c.picture_ratio(prefs.runtime).is_some_and(|r| Picture::of(r).capped(c.info.quality).stars() >= 4);
+    // the more stars (in halves) first; alike in them, the codec preferred (the better picture by
+    // half a star goes before it: it is seen)
+    let half = c.half_stars(prefs.runtime).map_or(0, i64::from);
     (
         // enough seeders known first, then not known (may come), then too few known
         match c.release.seeders {
@@ -1546,8 +1575,8 @@ fn score(c: &Candidate, prefs: &Prefs, group: Option<&str>) -> Score {
             let (want, quality) = crate::missing::library_parts(want);
             g.is_some_and(|g| g.eq_ignore_ascii_case(want)) && quality.is_none_or(|q| c.info.quality == Some(q))
         }),
-        very_good,
-        if very_good { codec } else { 0 },
+        half,
+        codec,
         picture,
         codec,
         range_rank(&prefs.ranges, &c.info),
@@ -1924,9 +1953,10 @@ mod tests {
             Choice::Picked { episodes, .. } => assert_eq!(episodes[0].1.info.group.as_deref(), Some("GrpB")),
             other => panic!("{other:?}"),
         }
+        // (8-bit listed first: still the 10-bit one, half a star better at the same size)
         let eight_first = Prefs { codecs: vec!["H.264".into(), "H.265 8bit".into(), "H.265 10bit".into()], ..Prefs::default() };
         match choose(&found, "Show", Some("English"), 1, &[2], &eight_first, None) {
-            Choice::Picked { episodes, .. } => assert_eq!(episodes[0].1.info.group.as_deref(), Some("GrpD")),
+            Choice::Picked { episodes, .. } => assert_eq!(episodes[0].1.info.group.as_deref(), Some("GrpC")),
             other => panic!("{other:?}"),
         }
         // …and 10-bit first when listed so
@@ -2183,14 +2213,16 @@ mod cut_names {
     }
 
     #[test]
-    fn codec_preferred_over_a_better_picture_from_four_stars() {
+    fn more_stars_before_the_codec_preferred_alike_the_codec() {
         let prefs = Prefs { codecs: vec!["H.264".into(), "H.265 8bit".into(), "H.265 10bit".into()], runtime: Some(45), ..Prefs::default() };
         let order = |a: (&str, i64), b: (&str, i64)| -> String {
             let found = [rel(a.0, a.1, 50), rel(b.0, b.1, 50)];
             ranked(&found, "Show", None, 1, &[1], &prefs)[0].release.title.clone()
         };
-        // H.264 of four stars (7 Mb/s) before H.265 10-bit of five
-        assert_eq!(order(("Show.S01E01.1080p.BluRay.x264-GrpA", 2362), ("Show.S01E01.1080p.BluRay.x265.10bit-GrpB", 1900)), "Show.S01E01.1080p.BluRay.x264-GrpA");
+        // H.265 10-bit of five stars before H.264 of four (7 Mb/s): the better picture is seen
+        assert_eq!(order(("Show.S01E01.1080p.BluRay.x264-GrpA", 2362), ("Show.S01E01.1080p.BluRay.x265.10bit-GrpB", 1900)), "Show.S01E01.1080p.BluRay.x265.10bit-GrpB");
+        // alike in stars (five both): the H.264 preferred
+        assert_eq!(order(("Show.S01E01.1080p.BluRay.x264-GrpA", 3200), ("Show.S01E01.1080p.BluRay.x265.10bit-GrpB", 1900)), "Show.S01E01.1080p.BluRay.x264-GrpA");
         // of three stars (5.5 Mb/s): the five stars first
         assert_eq!(order(("Show.S01E01.1080p.BluRay.x264-GrpA", 1856), ("Show.S01E01.1080p.BluRay.x265.10bit-GrpB", 1900)), "Show.S01E01.1080p.BluRay.x265.10bit-GrpB");
         // one codec: the better picture
@@ -2450,8 +2482,8 @@ mod cut_names {
             rel("Show.S01.1080p.BluRay.x264-DEPTH", 9000, 40),
         ];
         let order: Vec<String> = ranked(&found, "Show", Some("English"), 1, &[1, 2], &prefs).into_iter().filter_map(|c| c.info.group).collect();
-        // (as good a picture: the codec first, then the source)
-        assert_eq!(order, vec!["DEPTH", "BBB", "AAA"]);
+        // (five stars both, the codec preferred first; a WEBRip four at most)
+        assert_eq!(order, vec!["DEPTH", "AAA", "BBB"]);
     }
 }
 

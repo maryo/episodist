@@ -16,6 +16,7 @@ import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.automirrored.filled.StarHalf
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.ui.semantics.contentDescription
@@ -437,7 +438,7 @@ private fun OptionLines(o: Option, of: Int, text: Color = MaterialTheme.colorSch
             if (noGroup) Text(what, Modifier.weight(1f).alignByBaseline(), style = small, color = grey, maxLines = 1, onTextLayout = { cut = it.getLineEnd(0, visibleEnd = true) })
             else Text(if (o.community != null) "${o.group} (${o.community})" else o.group, Modifier.weight(1f).alignByBaseline(), style = MaterialTheme.typography.bodyLarge, color = text, maxLines = 1, overflow = TextOverflow.Ellipsis)
             // (a little higher still: looks in the middle of the capitals)
-            PictureStars(o.picture, Modifier.alignBy { it.measuredHeight * 7 / 8 }.offset(y = (-1).dp))
+            PictureStars(o.picture, o.halfStars, Modifier.alignBy { it.measuredHeight * 7 / 8 }.offset(y = (-1).dp))
         }
         val rest = if (noGroup) cut?.let { what.substring(it.coerceAtMost(what.length)).trimStart() } ?: "" else what
         if (rest.isNotEmpty()) Text(rest, style = small, color = grey, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -487,7 +488,7 @@ private fun optionFacts(o: Option, of: Int, grey: Color = MaterialTheme.colorSch
 /** How good its picture likely is (by its bit rate, the codec counted in): "★★★★☆", said in
  * words to a screen reader ("needlessly big" is said among the facts). Not known: nothing. */
 @Composable
-private fun PictureStars(picture: String?, modifier: Modifier = Modifier) {
+private fun PictureStars(picture: String?, halfStars: Int?, modifier: Modifier = Modifier) {
     val (stars, said) = when (picture) {
         "poor" -> 1 to R.string.picture_poor
         "fair" -> 2 to R.string.picture_fair
@@ -502,12 +503,19 @@ private fun PictureStars(picture: String?, modifier: Modifier = Modifier) {
         modifier.padding(start = 8.dp).semantics(mergeDescendants = true) { contentDescription = description },
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        // (in halves when told: "4.5" a half star, as Google Play)
+        val halves = halfStars ?: (stars * 2)
         repeat(5) { i ->
+            val icon = when {
+                halves >= (i + 1) * 2 -> Icons.Filled.Star
+                halves == i * 2 + 1 -> Icons.AutoMirrored.Filled.StarHalf
+                else -> Icons.Outlined.StarOutline
+            }
             Icon(
-                if (i < stars) Icons.Filled.Star else Icons.Outlined.StarOutline,
+                icon,
                 null,
                 Modifier.size(16.dp),
-                tint = if (i < stars) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                tint = if (halves > i * 2) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
             )
         }
     }

@@ -43,6 +43,9 @@ pub struct SeasonOption {
     pub per_episode: Option<i64>,
     /// How good its picture likely is (by its bit rate; None: its size not known)
     pub picture: Option<crate::release::Picture>,
+    /// The same in halves of a star (2 to 10)
+    #[serde(default)]
+    pub half_stars: Option<u8>,
     /// The fewest seeders of its releases (None: not known), and whether it is several releases
     pub seeders: Option<i64>,
     pub several: bool,
@@ -139,10 +142,11 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
         // (its resolution not known: none told, its picture cannot be judged; its place among the
         // others as before)
         let picture = (!rates.is_empty() && rates.len() == taken.len() && c.info.quality != Some("?")).then(|| crate::release::Picture::of(rates.iter().sum::<f64>() / rates.len() as f64).capped(c.info.quality));
+        let half_stars = picture.map(|_| crate::release::Picture::half_stars(rates.iter().sum::<f64>() / rates.len() as f64, c.info.quality));
         let short = taken.iter().find_map(|t| t.short);
         let community = taken.iter().find_map(|t| t.info.community.clone());
         let torrents = taken.len();
-        out.push(SeasonOption { group: g, community, quality: kind, desc, count, has, torrents, per_episode, picture, seeders, several: taken.len() > 1, seeders_by, known_of, said, short });
+        out.push(SeasonOption { group: g, community, quality: kind, desc, count, has, torrents, per_episode, picture, half_stars, seeders, several: taken.len() > 1, seeders_by, known_of, said, short });
     }
     // the order (the first one is the one chosen), each step deciding only between those alike in
     // the ones before: one known not to be had whole (a release nobody shares) last; the
@@ -186,7 +190,10 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
             _ => (3, rank(quality)),
         };
         let codec = first.map_or(i64::MIN, |c| crate::release::codec_rank(&prefs.codecs, &c.info));
-        let picture = if stars >= 4 { (0, -codec, -stars) } else { (1, -stars, -codec) };
+        // (the more stars in halves first; alike, the codec preferred: half a star better goes
+        // before it)
+        let half = o.half_stars.map_or(0, i64::from);
+        let picture = (-half, -codec, -stars);
         // (a pack that may not be whole: as many episodes as its files, likely)
         let count = match o.short {
             Some((files, episodes)) if episodes > 0 => (o.count as i64 * files / episodes).max(1) as usize,

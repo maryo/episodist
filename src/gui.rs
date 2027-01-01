@@ -765,23 +765,20 @@ fn release_facts(c: &episodist::release::Candidate, runtime: Option<u32>) -> Str
     if c.per_episode > 0 {
         size_facts(c.per_episode, picture, &mut parts);
     }
-    if let Some(p) = picture {
-        parts.push(picture_text(p));
+    if picture.is_some()
+        && let Some(h) = c.half_stars(runtime)
+    {
+        parts.push(picture_text(h));
     }
     parts.join(", ")
 }
 
-/// How good a picture likely is, as said beside what a release is: "★★★☆☆" (five the most).
-fn picture_text(p: episodist::release::Picture) -> String {
-    use episodist::release::Picture;
-    let stars = match p {
-        Picture::Poor => 1,
-        Picture::Fair => 2,
-        Picture::Good => 3,
-        Picture::VeryGood => 4,
-        Picture::Excellent | Picture::NeedlesslyBig => 5,
-    };
-    format!("{}{}", "★".repeat(stars), "☆".repeat(5 - stars))
+/// How good a picture likely is, as said beside what a release is, its stars in halves (2 to 10):
+/// "★★★★⯪" (five the most; the half star from Segoe UI Symbol, as the others).
+fn picture_text(half_stars: u8) -> String {
+    let whole = (half_stars / 2) as usize;
+    let half = half_stars % 2 == 1;
+    format!("{}{}{}", "★".repeat(whole), if half { "⯪" } else { "" }, "☆".repeat(5 - whole - usize::from(half)))
 }
 
 /// Whether Windows draws a mammoth (🦣, Emoji 13): Windows 11 (build 22000) on, not 10.
@@ -5431,8 +5428,8 @@ impl RenameWindow {
                                     },
                                 });
                                 // (how good its picture likely is, by its bit rate: beside what it is)
-                                if let Some(p) = o.picture {
-                                    parts[0] = format!("{} {}", parts[0], picture_text(p));
+                                if let Some(h) = o.half_stars {
+                                    parts[0] = format!("{} {}", parts[0], picture_text(h));
                                 }
                                 // (the group the season's episodes came from)
                                 if n.groups.get(&season).is_some_and(|g| episodist::missing::same_as_library(o, g)) {
