@@ -1273,16 +1273,17 @@ impl Candidate {
     /// Its picture's bit rate over the ideal one (None: its size not known). A WEB-DL, the
     /// service's own stream, as sent in full (a 1080p one from 3 Mb/s, see FULL_STREAM): at
     /// least very good (0.7), as good as the service gives; better only by its own bit rate (a
-    /// BluRay with more bits still beats it). A WEBRip, a stream encoded again: very good at most.
+    /// BluRay with more bits still beats it). Encoded again (a WEBRip, a WEB-DL "x265"): by its bit rate, four and a half stars at most.
     pub fn picture_ratio(&self, runtime: Option<u32>) -> Option<f64> {
         let r = self.video_mbps(runtime)? / self.ideal_mbps();
         Some(match self.info.source {
             // (encoded by its group, "x265": no stream as it came, judged by its bit rate; a
             // "WEB" one with the stream's own codec, "H264", is one)
             Some("WEB-DL") | Some("WEB") if !self.info.encoded => r.max(0.7 * (r / FULL_STREAM).min(1.0)),
-            // (a stream encoded again: never better than what it was made of, four stars at most,
-            // a WEB-DL's four and a half above it; a bigger one not better, so a ceiling, not less)
-            Some("WEBRip") => r.min(0.79),
+            // (a stream encoded again, a WEBRip or a WEB-DL its group encoded ("x265"), alike:
+            // from a WEB-DL, or a better one (4K), judged by its bit rate, four and a half stars at
+            // most: encoded twice, some is lost; a bigger one not better, so a ceiling)
+            Some("WEBRip") | Some("WEB-DL") | Some("WEB") => r.min(0.89),
             _ => r,
         })
     }
