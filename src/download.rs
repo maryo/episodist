@@ -1653,8 +1653,13 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
                 }
             }
             // (pieces there now, or no longer waited for: back to as they were)
-            stuck.retain(|p, (_, hold, _)| {
+            stuck.retain(|p, (since, hold, then)| {
                 let keep = waiting.contains(p);
+                // (how long a piece waited for, and how much came past it meanwhile: what is
+                // usual, to tell a held up one)
+                if !keep && handle.have_piece(*p).unwrap_or(false) && since.elapsed() >= Duration::from_secs(1) {
+                    crate::log(&format!("download: piece {p} came, waited for {:.0} s, {} MB came past it", since.elapsed().as_secs_f64(), (come - *then) / 1_000_000));
+                }
                 // (the next two keep theirs: they come next anyway)
                 if !keep && *hold != Hold::Watched {
                     let _ = handle.reset_piece_deadline(*p);
@@ -1679,9 +1684,15 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
                         }
                     }
                 };
+                // held up: waited 3 times as long as a piece takes from one peer (its size at the
+                // speed a peer sends on average: whatever the torrent, its pieces, its peers), at
+                // least 2 s, with at least a piece's worth come past it meanwhile (faster peers
+                // there: none, a slow swarm is not hurried); 10 s at most
+                let per_peer = rate / f64::from(handle.status().map_or(1, |s| s.num_peers.max(1)));
+                let limit = if per_peer > 0.0 { Duration::from_secs_f64((3.0 * piece as f64 / per_peer).clamp(2.0, 10.0)) } else { Duration::from_secs(10) };
                 let next = match hold {
-                    Hold::Watched if held >= Duration::from_secs(10) || come - then >= 100_000_000 => {
-                        crate::log(&format!("download: piece {p} held up ({} s, {} MB came past it): deadlines for it and the next two", held.as_secs(), (come - then) / 1_000_000));
+                    Hold::Watched if held >= Duration::from_secs(10) || (held >= limit && come - then >= piece) => {
+                        crate::log(&format!("download: piece {p} held up ({} s, limit {:.1} s, {} MB came past it): deadlines for it and the next two", held.as_secs(), limit.as_secs_f64(), (come - then) / 1_000_000));
                         deadlines(p);
                         Some(Hold::Told(Instant::now()))
                     }
