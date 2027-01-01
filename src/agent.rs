@@ -500,9 +500,28 @@ struct Running {
 /// queue (libtorrent's) lets five download at once. They go in the episodes' order (the show
 /// first queued, its lowest season and episode first): the first goes as fast as it can, the
 /// others only get what it leaves of the line.
+/// The fastest the line was seen (B/s), and when (line.json in the work folder; older than 30 days:
+/// none).
+fn load_peak() -> (f64, std::time::SystemTime) {
+    let v: Option<serde_json::Value> = queue::dir().and_then(|d| std::fs::read_to_string(d.join("line.json")).ok()).and_then(|t| serde_json::from_str(&t).ok());
+    let at = v.as_ref().and_then(|v| v["at"].as_u64()).map_or(std::time::UNIX_EPOCH, |s| std::time::UNIX_EPOCH + Duration::from_secs(s));
+    let peak = v.and_then(|v| v["peak"].as_f64()).unwrap_or(0.0);
+    if at.elapsed().is_ok_and(|a| a > Duration::from_secs(30 * 86_400)) { (0.0, std::time::SystemTime::now()) } else { (peak, at) }
+}
+
+fn save_peak(peak: f64) {
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    if let Some(d) = queue::dir() {
+        let _ = std::fs::write(d.join("line.json"), serde_json::json!({ "peak": peak, "at": at }).to_string());
+    }
+}
+
 fn work(shared: &Arc<Mutex<Shared>>) {
-    // the line's speed (B/s): the most all of them together reached, slowly forgotten
-    let mut line: f64 = 0.0;
+    // the line's speed (B/s): the most all of them together reached, slowly forgotten; not below
+    // most of the fastest seen the last 30 days (line.json): after a restart, the first one slow
+    // (a weak swarm), the others were held to the least (256 kB/s) for half an hour
+    let (mut peak, mut peak_at) = load_peak();
+    let mut line: f64 = 0.8 * peak;
     let mut running: Vec<Running> = Vec::new();
     let mut told = 0i64;
     loop {
@@ -526,8 +545,13 @@ fn work(shared: &Arc<Mutex<Shared>>) {
             v.into_iter().map(|(i, _, rate)| (i, rate)).collect()
         };
         let total: f64 = ordered.iter().map(|x| x.1).sum();
-        // (each half second: about half of it forgotten in six minutes)
-        line = (line * 0.999).max(total);
+        // (each half second: about half of it forgotten in six minutes, not below 80 % of the
+        // fastest seen of late)
+        line = (line * 0.999).max(total).max(0.8 * peak);
+        if total > peak * 1.05 || peak_at.elapsed().is_ok_and(|a| a > Duration::from_secs(30 * 86_400)) {
+            (peak, peak_at) = (total, std::time::SystemTime::now());
+            save_peak(peak);
+        }
         // The line shared: the first one getting anything (those before it, getting nothing,
         // too: they take nothing) goes as fast as it can, unlimited; the others together get
         // only what it leaves of the line known, less a margin (15 % of it) for the first to go
