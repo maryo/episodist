@@ -561,33 +561,30 @@ fun MissingScreen(pc: Pc, open: (Show, Set<Int>) -> Unit) {
             if (looking && list.isNullOrEmpty()) item { Note(stringResource(R.string.looking_library)) }
             if (list != null && list.isEmpty() && !looking) item { Note(stringResource(R.string.nothing_missing)) }
             val shown = list?.filter { filter.isBlank() || fold(it.show.name).contains(fold(filter.trim())) }
-            if (!shown.isNullOrEmpty()) item {
-                Group(null) {
-                    for (m in shown) row {
-                        // (told new and not looked at yet: "nové" beside its name)
-                        val fresh = m.seasons.any { (s, eps, _) -> eps.any { News.key(m.show.id, s, it) in unseen } }
-                        ListItem(
-                            headlineContent = {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text(m.show.name, Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    if (fresh) Text(stringResource(R.string.fresh), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-                                }
-                            },
-                            supportingContent = {
-                                // "Season 7: episode 6 missing", "Season 2: all missing (13 episodes)"
-                                Text(m.seasons.joinToString("\n") { (s, eps, whole) ->
-                                    res.getString(R.string.season_n, s) + ": " + when {
-                                        whole -> res.getQuantityString(R.plurals.whole_missing, eps.size, eps.size)
-                                        eps.size == 1 -> res.getString(R.string.missing_episode, eps[0].toString())
-                                        else -> res.getString(R.string.missing_episodes, episodes(eps))
-                                    }
-                                })
-                            },
-                            colors = rowColors(),
-                            modifier = Modifier.clickable { open(m.show, m.seasons.map { it.first }.toSet()) },
-                        )
-                    }
-                }
+            // (those told new and not looked at yet on top, by themselves; the rest as ever)
+            val (fresh, rest) = (shown ?: emptyList()).partition { m -> m.seasons.any { (s, eps, _) -> eps.any { News.key(m.show.id, s, it) in unseen } } }
+            val missingRow: @Composable (Missing) -> Unit = { m ->
+                ListItem(
+                    headlineContent = { Text(m.show.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    supportingContent = {
+                        // "Season 7: episode 6 missing", "Season 2: all missing (13 episodes)"
+                        Text(m.seasons.joinToString("\n") { (s, eps, whole) ->
+                            res.getString(R.string.season_n, s) + ": " + when {
+                                whole -> res.getQuantityString(R.plurals.whole_missing, eps.size, eps.size)
+                                eps.size == 1 -> res.getString(R.string.missing_episode, eps[0].toString())
+                                else -> res.getString(R.string.missing_episodes, episodes(eps))
+                            }
+                        })
+                    },
+                    colors = rowColors(),
+                    modifier = Modifier.clickable { open(m.show, m.seasons.map { it.first }.toSet()) },
+                )
+            }
+            if (fresh.isNotEmpty()) item {
+                Group(stringResource(R.string.channel_news)) { for (m in fresh) row { missingRow(m) } }
+            }
+            if (rest.isNotEmpty()) item {
+                Group(if (fresh.isNotEmpty()) stringResource(R.string.missing_others) else null) { for (m in rest) row { missingRow(m) } }
             }
         }
     }

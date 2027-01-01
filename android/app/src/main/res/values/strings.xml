@@ -75,7 +75,7 @@
     <string name="close">Close</string>
     <string name="channel_news">New episodes</string>
     <string name="note_news">New episodes in the library</string>
-    <string name="fresh">new</string>
+    <string name="missing_others">Others</string>
     <string name="missing_of">%1$d of %2$d missing</string>
     <string name="all_had_short">complete</string>
     <string name="missing_episode">episode %1$s missing</string>

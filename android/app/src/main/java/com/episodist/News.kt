@@ -61,7 +61,7 @@ class NewsWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         val now = System.currentTimeMillis() / 1000
         val day = now / 86_400
         // (today's asked already, or not 4:30 UTC yet: nothing asked)
-        if (p.getLong("asked_day", -1) == day || now % 86_400 < 4 * 3600 + 30 * 60) return Result.success()
+        if (p.getLong("asked_on", -1) == day || now % 86_400 < 4 * 3600 + 30 * 60) return Result.success()
         val pc = Api.load(applicationContext) ?: return Result.success()
         val since = p.getLong("since", 0)
         val (looked, news) = runCatching { Api.news(pc, since) }.getOrElse { return Result.success() }
@@ -71,7 +71,7 @@ class NewsWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         // (the first time: what was told before, not told again)
         if (since > 0 && news.isNotEmpty()) tell(news)
         p.edit().putLong("since", maxOf(newest, if (since == 0L) looked else since)).apply {
-            if (todayLooked) putLong("asked_day", day)
+            if (todayLooked) putLong("asked_on", day)
         }.apply()
         return Result.success()
     }
