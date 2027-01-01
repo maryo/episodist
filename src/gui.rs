@@ -637,12 +637,12 @@ fn episode_progress(g: &episodist::download::Progress, stem: Option<&Path>) -> e
     one
 }
 
-/// The time left, short: "1 h 5 min", "12 min", "< 1 min".
+/// The time left, short: "1 h 5 min", "12 min", "40 s".
 fn left_text(secs: u64) -> String {
     match secs {
         s if s >= 3600 => format!("{} h {} min", s / 3600, s % 3600 / 60),
         s if s >= 60 => format!("{} min", s / 60),
-        _ => tr("< 1 min", "< 1 min").to_string(),
+        s => format!("{s} s"),
     }
 }
 
@@ -5493,7 +5493,7 @@ impl RenameWindow {
                     Some(pictures) => {
                         let t = if pictures { tr("torrent má obrázkové", "the torrent has them in pictures") } else { tr("torrent je má", "the torrent has them") };
                         Some(match status {
-                            Some(s) if !s.is_empty() => format!("{s} · {t}"),
+                            Some(s) if !s.is_empty() => format!("{s}, {t}"),
                             _ => t.to_string(),
                         })
                     }
@@ -8898,9 +8898,9 @@ impl Component for RenameWindow {
                             .into(),
                     );
                 }
-                // (its speed, and the time left at it: "3,0 MB/s · 12 min")
+                // (its speed, and the time left at it: "3,0 MB/s, 12 min")
                 let speed = if coming {
-                    let left = (rate > 0 && total > done).then(|| left_text((total - done) as u64 / rate as u64)).map(|t| format!(" · {t}")).unwrap_or_default();
+                    let left = (rate > 0 && total > done).then(|| left_text((total - done) as u64 / rate as u64)).map(|t| format!(", {t}")).unwrap_or_default();
                     format!("{}{left}", episodist::download::rate_text(rate, czech()))
                 } else {
                     String::new()
@@ -8975,7 +8975,7 @@ impl Component for RenameWindow {
                                     head_middle(tr("Řada", "Season"), 1),
                                     head_middle(tr("Dílů", "Episodes"), 2),
                                     head(tr("Průběh", "Progress"), 3),
-                                    head(tr("Rychlost · zbývá", "Speed · left"), 4),
+                                    head(tr("Rychlost, zbývá", "Speed, left"), 4),
                                     head(tr("Stav", "State"), 5),
                                 ] as Vec<View>)
                                 .into(),

@@ -160,17 +160,17 @@ private fun GroupCard(pc: Pc, g: Group) {
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                // (its speed beside its percentage, while it goes)
+                // (and the time left at it: "3,0 MB/s, 12 min")
+                if (going.isNotEmpty() && !paused && going.any { !it.metadata }) Text(rate(rateNow) + (if (rateNow > 0 && total > done) ", " + left((total - done) / rateNow) else ""), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 // (folded: whether its first episode plays, the icon alone; unfolded, each episode
                 // says it. Paused, or not known yet to play on (after going on, till measured):
                 // grey, what is there plays)
                 val firstOne = g.jobs.flatMap { j -> j.keys.mapIndexedNotNull { i, k -> if (k.season == g.season) Triple(k.episode, j, j.targets.getOrNull(i) ?: "") else null } }.minByOrNull { it.first }
                 val firstPlays = firstOne?.let { (_, j, t) -> j.status is Status.Done || (j.status as? Status.Going)?.playable?.any { t.isNotEmpty() && it.startsWith(t) } == true } == true
                 val firstSure = firstOne?.let { (_, j, _) -> j.status is Status.Done || (!j.paused && (j.status as? Status.Going)?.sure != false) } == true
-                if (!open && firstPlays) Icon(Icons.Outlined.PlayCircle, stringResource(R.string.playable), tint = if (firstSure) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, modifier = Modifier.size(16.dp))
-                // (its speed beside its percentage, while it goes)
-                // (and the time left at it: "3,0 MB/s · 12 min")
-                if (going.isNotEmpty() && !paused && going.any { !it.metadata }) Text(rate(rateNow) + (if (rateNow > 0 && total > done) " · " + left((total - done) / rateNow) else ""), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (going.isNotEmpty() && total > 0) Text("${done * 100 / total} %", Modifier.width(PERCENT), style = MaterialTheme.typography.bodySmall, textAlign = androidx.compose.ui.text.style.TextAlign.End)
+                // (the ▶ where the episodes' are, right beside the percentage)
+                if (going.isNotEmpty() && total > 0) PlayPercent(!open && firstPlays, firstSure, "${done * 100 / total} %")
             }
             // (paused: the bar grey)
             if (going.isNotEmpty() && total > 0) LinearProgressIndicator(
@@ -208,16 +208,12 @@ private fun GroupCard(pc: Pc, g: Group) {
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
-                            // (a column each: the ▶ and the percentages under one another)
-                            Box(Modifier.size(18.dp)) {
-                                if (playable) Icon(Icons.Outlined.PlayCircle, stringResource(R.string.playable), tint = if (j.status !is Status.Done && (j.paused || s?.sure == false)) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                            }
                             val percent = when {
                                 j.status is Status.Done -> "100 %"
                                 file != null && file.third > 0 -> "${file.second * 100 / file.third} %"
                                 else -> ""
                             }
-                            Text(percent, Modifier.width(PERCENT), style = MaterialTheme.typography.bodySmall, textAlign = androidx.compose.ui.text.style.TextAlign.End)
+                            PlayPercent(playable, j.status is Status.Done || (!j.paused && s?.sure != false), percent)
                         }
                     }
                 }
@@ -235,9 +231,19 @@ private fun GroupCard(pc: Pc, g: Group) {
     }
 }
 
-/** The time left, short: "1 h 5 min", "12 min", "< 1 min". */
+/** The time left, short: "1 h 5 min", "12 min", "40 s". */
 fun left(secs: Long): String = when {
     secs >= 3600 -> "${secs / 3600} h ${secs % 3600 / 60} min"
     secs >= 60 -> "${secs / 60} min"
-    else -> "< 1 min"
+    else -> "$secs s"
+}
+
+/** A percentage with the ▶ right before it when the episode plays (grey: paused, or not known yet
+ * to play on), its place kept when not: the same column folded and unfolded. */
+@Composable
+private fun PlayPercent(plays: Boolean, sure: Boolean, percent: String) {
+    Row(Modifier.width(PERCENT + 22.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End)) {
+        if (plays) Icon(Icons.Outlined.PlayCircle, stringResource(R.string.playable), tint = if (sure) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, modifier = Modifier.size(18.dp))
+        Text(percent, style = MaterialTheme.typography.bodySmall)
+    }
 }
