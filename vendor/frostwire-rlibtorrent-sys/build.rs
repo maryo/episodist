@@ -92,6 +92,9 @@ fn main() {
         panic!("libtorrent sources not found at {lt_dir:?}: set RLT_LIBTORRENT_DIR to a libtorrent 2.1 checkout")
     });
     println!("cargo:rerun-if-changed=libtorrent/REVISION");
+    // (Episodist: its sources changed here, see ../frostwire-rlibtorrent/EPISODIST.md: built anew)
+    println!("cargo:rerun-if-changed=libtorrent/src");
+    println!("cargo:rerun-if-changed=libtorrent/include");
     println!("cargo:rerun-if-changed=build_support.rs");
     if env::var("CARGO_FEATURE_WEBTORRENT").is_ok()
         && !lt_dir.join("deps/libdatachannel/CMakeLists.txt").exists()
