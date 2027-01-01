@@ -1908,6 +1908,8 @@ enum Msg {
     Download,
     /// Pause (true) or go on with these episodes' downloads
     DownloadPause(Vec<(u64, u32, u32)>, bool),
+    /// Watching the library for new episodes, on or off
+    WatchNew(bool),
     /// These downloads' seasons to go first (the line theirs first)
     DownloadFirst(Vec<(u64, u32, u32)>),
     /// Cancel these episodes' downloads (what came of them goes)
@@ -4022,7 +4024,7 @@ impl RenameWindow {
             1 => vec![1, 2],
             2 => vec![4, 10, 11, 12, 5, 6, 7],
             3 if !self.torrents_on() => vec![27],
-            3 => vec![27, 20, 26, 21, 22, 28, 23, 29, 24, 25, 34],
+            3 => vec![27, 20, 26, 35, 21, 22, 28, 23, 29, 24, 25, 34],
             4 if !self.config.remote.enabled => vec![30],
             4 => vec![30, 31, 32, 33],
             _ => vec![0, 3, 8, 9],
@@ -4427,6 +4429,18 @@ impl RenameWindow {
                             .tip(wrap(tr(
                                 "Stahování běží na pozadí (ikona v oznamovací oblasti, když se něco stahuje) a po zavření oken pokračuje. Zaškrtnuté: spouští se i po přihlášení, bez otevření Episodistu, takže rozjeté stahování pokračuje a půjde ovládat z telefonu. Končí s odhlášením. (Úloha v Plánovači úloh Windows.)",
                                 "Downloads run in the background (an icon in the notification area while something downloads) and go on when the windows close. Checked: they also start after logging in, without opening Episodist, so downloads going on continue and can be controlled from a phone. They end with logging out. (A task in Windows' Task Scheduler.)",
+                            ), 50))
+                            .into()),
+                        (35, CheckBox::new()
+                            .grid_row(at(35))
+                            .grid_column(1)
+                            .grid_column_span(2)
+                            .is_checked(self.config.watch.new_episodes)
+                            .content(tr("Upozorňovat na nové díly seriálů v knihovně", "Tell of new episodes of the library's shows"))
+                            .on_is_checked_changed(context.callback(|v: Option<bool>| Msg::WatchNew(v.unwrap_or(false))))
+                            .tip(wrap(tr(
+                                "Jednou denně (ve 4:00 UTC, nebo hned po spuštění, když počítač tou dobou neběžel) se knihovna porovná s TVmaze. Nově vyšlé díly, které v ní chybí, se ohlásí v oznamovací oblasti a v telefonu (tiché oznámení). Nic se samo nestahuje.",
+                                "Once a day (at 4:00 UTC, or as soon as the computer runs after) the library is compared with TVmaze. Episodes newly aired that it lacks are told in the notification area and on the phone (a quiet notification). Nothing is downloaded by itself.",
                             ), 50))
                             .into()),
                         (21, heading(tr("Kvalita", "Quality")).grid_row(at(21)).vertical_alignment(VerticalAlignment::Center).into()),
@@ -7022,6 +7036,10 @@ impl Component for RenameWindow {
                 if url.starts_with("https://") || url.starts_with("http://") {
                     let _ = std::process::Command::new("explorer").arg(url).spawn();
                 }
+            }
+            Msg::WatchNew(on) => {
+                self.config.watch.new_episodes = on;
+                let _ = self.config.save(&self.config_path);
             }
             Msg::Autostart(on) => {
                 let done = if on { crate::autostart::enable() } else { crate::autostart::disable() };

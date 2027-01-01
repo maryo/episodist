@@ -38,6 +38,11 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
+    /// The episodes queued (running or failed): not missing, for the library's look.
+    pub(crate) fn queued_keys(&self) -> Vec<Key> {
+        self.entries.iter().filter(|e| e.state.status.is_running() || matches!(e.state.status, Status::Failed(_))).flat_map(|e| e.job.keys.clone()).collect()
+    }
+
     /// The jobs as told: a show's in the episodes' order (whenever each was sent), the shows in
     /// the order first queued.
     pub(crate) fn states(&self) -> Vec<JobState> {
@@ -284,6 +289,8 @@ pub(crate) fn run() -> anyhow::Result<()> {
         let shared = shared.clone();
         std::thread::spawn(move || work(&shared));
     }
+    // the library's new episodes, each day
+    crate::news::start(shared.clone());
     tray(&shared);
     drop(lock);
     Ok(())

@@ -114,6 +114,12 @@ unsafe fn tick(t: &mut Tray) {
         let running = s.states().iter().any(|j| j.status.is_running());
         (running, tip(&s), std::mem::take(&mut s.finished), std::mem::take(&mut s.failed))
     };
+    // (new episodes of the library: told as a download done is, the icon shown for it a while)
+    let news = std::mem::take(&mut *crate::news::TOLD.lock().unwrap());
+    if !news.is_empty() && !t.shown {
+        unsafe { show(t, true) };
+        t.idle_since = Some(Instant::now());
+    }
     if running {
         t.idle_since = None;
         if !t.shown {
@@ -122,7 +128,7 @@ unsafe fn tick(t: &mut Tray) {
     } else if t.shown {
         // a little longer, for the note of the last one
         let since = *t.idle_since.get_or_insert_with(Instant::now);
-        if since.elapsed().as_secs() >= 15 && finished.is_empty() && failed.is_empty() {
+        if since.elapsed().as_secs() >= 15 && finished.is_empty() && failed.is_empty() && news.is_empty() {
             unsafe { show(t, false) };
         }
     }
@@ -131,7 +137,7 @@ unsafe fn tick(t: &mut Tray) {
     }
     let mut d = data(t.hwnd);
     d.uFlags = NIF_TIP;
-    wide(&if running { text } else { tr("Episodist: staženo", "Episodist: downloaded").to_string() }, &mut d.szTip);
+    wide(&if running { text } else if !news.is_empty() { "Episodist".to_string() } else { tr("Episodist: staženo", "Episodist: downloaded").to_string() }, &mut d.szTip);
     // (a failure said first: it needs the user)
     if !failed.is_empty() {
         d.uFlags |= NIF_INFO;
@@ -143,6 +149,11 @@ unsafe fn tick(t: &mut Tray) {
         d.dwInfoFlags = NIIF_INFO;
         wide(tr("Staženo", "Downloaded"), &mut d.szInfoTitle);
         wide(&finished.join("\n"), &mut d.szInfo);
+    } else if !news.is_empty() {
+        d.uFlags |= NIF_INFO;
+        d.dwInfoFlags = NIIF_INFO;
+        wide(tr("Nové díly", "New episodes"), &mut d.szInfoTitle);
+        wide(&news.join("\n"), &mut d.szInfo);
     }
     let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) };
 }

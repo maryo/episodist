@@ -77,7 +77,7 @@ fn known_as_typed(typed: &str) -> Vec<serde_json::Value> {
     })
 }
 
-fn config() -> Config {
+pub(crate) fn config() -> Config {
     Config::default_path().and_then(|p| Config::load(&p).ok()).unwrap_or_default()
 }
 
@@ -275,6 +275,11 @@ pub fn answer(method: &str, path: &str, body: &[u8], queued: &[(u64, u32, u32)])
             episodist::swarm::ask_whole(option_releases(search, &ranked, &option).into_iter().map(|(_, c)| c.release).collect());
             Ok(serde_json::json!({}))
         })(),
+        // the library's episodes told new since (Unix seconds; see news.rs)
+        ("GET", "/api/news") => {
+            let since: u64 = query(path, "since").and_then(|v| v.parse().ok()).unwrap_or(0);
+            Ok(crate::news::since(since))
+        }
         // the library's shows missing aired episodes (looked at in the background; `refresh`
         // looks again)
         ("GET", "/api/missing") => {
@@ -371,7 +376,7 @@ fn download(c: &Config, body: &[u8]) -> Result<serde_json::Value, String> {
 /// The library's shows (its show folders, told as the window tells them: a show remembered, else
 /// TVmaze by the folder's name) with the aired episodes their seasons lack, and the aired
 /// seasons after the last one there.
-fn library_missing(c: &Config, queued: &[(u64, u32, u32)]) -> Vec<serde_json::Value> {
+pub(crate) fn library_missing(c: &Config, queued: &[(u64, u32, u32)]) -> Vec<serde_json::Value> {
     let (Some(lib), Ok(_)) = (library(c), rules(c)) else { return Vec::new() };
     let client = episodist::tvmaze::new_client(false);
     let mut out = Vec::new();

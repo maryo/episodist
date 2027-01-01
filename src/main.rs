@@ -218,6 +218,7 @@ enum Command {
 }
 
 mod agent;
+mod news;
 mod phone;
 #[cfg(windows)]
 mod agent_tray;

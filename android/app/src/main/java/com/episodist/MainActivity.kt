@@ -40,6 +40,7 @@ val pairingLink = MutableStateFlow<Uri?>(null)
 class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        intent.getIntExtra("tab", -1).takeIf { it >= 0 }?.let { opening.value = it }
         linked(intent)
     }
 
@@ -56,6 +57,10 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= 37) asked += "android.permission.ACCESS_LOCAL_NETWORK"
         if (asked.isNotEmpty()) requestPermissions(asked.toTypedArray(), 1)
         linked(intent)
+        // (opened from a notification of new episodes: the Missing tab)
+        opening.value = intent?.getIntExtra("tab", -1)?.takeIf { it >= 0 }
+        // the library's new episodes, asked of the PC once a day
+        News.schedule(this)
         setContent {
             val dark = androidx.compose.foundation.isSystemInDarkTheme()
             val colors = if (Build.VERSION.SDK_INT >= 31) {
@@ -65,6 +70,9 @@ class MainActivity : ComponentActivity() {
         }
     }
 }
+
+/** A tab to open, asked by a notification (new episodes: Missing). */
+val opening = kotlinx.coroutines.flow.MutableStateFlow<Int?>(null)
 
 @Composable
 fun App() {
@@ -204,6 +212,8 @@ fun Pairing(link: Uri?, done: (Pc?) -> Unit) {
 fun Main(pc: Pc, unpair: () -> Unit) {
     val context = LocalContext.current
     var tab by rememberSaveable { mutableIntStateOf(0) }
+    val open by opening.collectAsState()
+    LaunchedEffect(open) { open?.let { tab = it; opening.value = null } }
     var asking by remember { mutableStateOf(false) }
     // a show opened (from Shows or Missing), the seasons to check in it
     var opened by remember { mutableStateOf<Pair<Show, Set<Int>>?>(null) }

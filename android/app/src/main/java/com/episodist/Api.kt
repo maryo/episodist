@@ -212,6 +212,18 @@ object Api {
         awaitClose { c.disconnect() }
     }.flowOn(Dispatchers.IO)
 
+    /** An episode the PC told new (news.rs). */
+    data class NewEpisode(val id: Long, val show: String, val season: Int, val episode: Int, val at: Long)
+
+    /** When the PC last looked at the library, and the episodes it told new since `since`. */
+    suspend fun news(pc: Pc, since: Long): Pair<Long, List<NewEpisode>> {
+        val o = JSONObject(call(pc, "GET", "/api/news?since=$since"))
+        val a = o.optJSONArray("news") ?: JSONArray()
+        return o.optLong("looked") to (0 until a.length()).map { i ->
+            a.getJSONObject(i).let { NewEpisode(it.getLong("id"), it.optString("show"), it.getInt("season"), it.getInt("episode"), it.getLong("at")) }
+        }
+    }
+
     suspend fun pause(pc: Pc, keys: List<Key>, on: Boolean) {
         call(pc, "POST", "/pause", JSONObject().put("keys", JSONArray(keys.map { it.json() })).put("on", on).toString())
     }

@@ -29,6 +29,21 @@ pub struct Config {
     pub shows: BTreeMap<String, ShowRef>,
     pub advanced: Advanced,
     pub remote: Remote,
+    pub watch: Watch,
+}
+
+/// Watching the library: each day (at 6:00, or as soon as the agent runs after) the episodes
+/// aired that its shows lack, the new ones told (the tray, the phones).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Watch {
+    pub new_episodes: bool,
+}
+
+impl Default for Watch {
+    fn default() -> Self {
+        Watch { new_episodes: true }
+    }
 }
 
 /// The phone app: the downloads controlled from the local network (never from the internet), by
@@ -66,6 +81,7 @@ impl Default for Config {
             shows: BTreeMap::new(),
             advanced: Advanced::default(),
             remote: Remote::default(),
+            watch: Watch::default(),
         }
     }
 }
