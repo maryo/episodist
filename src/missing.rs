@@ -15,7 +15,7 @@ pub fn season_groups(ranked: &[crate::release::Candidate], episodes: &[u32]) -> 
             continue;
         }
         let n = episodes.iter().filter(|e| ranked.iter().any(|d| (d.info.is_season_pack() || d.info.episodes.contains(e)) && d.info.group.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(&g)))).count();
-        let desc = [c.info.quality, c.info.source, c.info.codec].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let desc = [c.info.quality, c.info.source, c.info.codec_label()].into_iter().flatten().collect::<Vec<_>>().join(" ");
         out.push((g, desc, n));
     }
     out.sort_by_key(|(_, _, n)| std::cmp::Reverse(*n));
@@ -106,7 +106,7 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
         // (no quality said: nothing written, its absence says it)
         let shown_quality = (q != "?").then_some(q);
         let sound = sound_label(&c.info);
-        let desc = [shown_quality, c.info.source, c.info.codec, c.info.picture_kind(), sound.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let desc = [shown_quality, c.info.source, c.info.codec_label(), c.info.picture_kind(), sound.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ");
         // its releases (the best of each episode): an average size an episode, the fewest seeders
         let mut taken: Vec<&crate::release::Candidate> = Vec::new();
         for &e in &numbers {

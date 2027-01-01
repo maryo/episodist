@@ -99,6 +99,16 @@ fn language_of_code(code: &str) -> Option<&'static str> {
 }
 
 impl Info {
+    /// Its codec as said to people: "x264", "x265" when its group encoded it (not the stream or
+    /// disc as it came: judged by its bit rate alone), else "H.264", "H.265"…
+    pub fn codec_label(&self) -> Option<&'static str> {
+        match (self.codec, self.encoded) {
+            (Some("H.264"), true) => Some("x264"),
+            (Some("H.265"), true) => Some("x265"),
+            (c, _) => c,
+        }
+    }
+
     /// The dynamic ranges it plays in: "SDR", "HDR10", "Dolby Vision" (Dolby Vision with HDR10
     /// beside: both, whichever a player has).
     pub fn ranges(&self) -> Vec<&'static str> {
