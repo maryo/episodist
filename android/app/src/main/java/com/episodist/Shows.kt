@@ -167,7 +167,8 @@ fun ShowScreen(pc: Pc, show: Show, checkedAtFirst: Set<Int>, snackbar: SnackbarH
             error = unreachable
         }
     }
-    val list = seasons
+    // (a season none of whose episodes aired yet: not shown, nothing to do with it)
+    val list = seasons?.filter { s -> s.episodes.any { it.aired } }
     if (list == null) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             error?.let { Note(it, error = true) } ?: CircularProgressIndicator()
@@ -188,19 +189,24 @@ fun ShowScreen(pc: Pc, show: Show, checkedAtFirst: Set<Int>, snackbar: SnackbarH
                         val aired = s.episodes.count { it.aired }
                         val missing = s.missing.size
                         val enabled = can && missing > 0
+                        // (on one line, short, at its right: most seasons are missing whole or had
+                        // whole, so a whole one says just how many episodes it brings)
                         val state = when {
-                            aired == 0 -> stringResource(R.string.not_aired)
-                            missing == 0 -> stringResource(R.string.all_had)
-                            missing == aired -> pluralStringResource(R.plurals.whole_missing, missing, missing)
-                            else -> stringResource(R.string.had_of, aired - missing, aired)
+                            missing == 0 -> stringResource(R.string.all_had_short)
+                            missing == aired -> pluralStringResource(R.plurals.n_episodes, missing, missing)
+                            else -> stringResource(R.string.missing_of, missing, aired)
                         }
                         val on = checked[s.number] == true
                         // (greyed when there is nothing to download, as a setting that changes nothing)
                         val dim = Modifier.alpha(if (enabled) 1f else 0.38f)
                         ListItem(
                             headlineContent = { Text(stringResource(R.string.season_n, s.number), dim) },
-                            supportingContent = { Text(state, dim) },
-                            trailingContent = { Checkbox(on, null, enabled = enabled) },
+                            trailingContent = {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    Text(state, dim, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Checkbox(on, null, enabled = enabled)
+                                }
+                            },
                             colors = rowColors(),
                             modifier = Modifier.toggleable(on, enabled = enabled, role = Role.Checkbox) { toggle(s.number) },
                         )

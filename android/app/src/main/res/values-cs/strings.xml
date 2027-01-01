@@ -35,7 +35,6 @@
     <string name="cancel_download_text">Co se stáhlo, se smaže.</string>
     <string name="search_hint">Název seriálu</string>
     <string name="no_shows">Žádný seriál toho jména.</string>
-    <string name="not_aired">zatím nevyšla</string>
     <string name="searching">Hledám vydání…</string>
     <string name="nothing_found">Nic nenalezeno.</string>
     <string name="release">Vydání</string>
@@ -68,8 +67,8 @@
     <string name="no_scanner">Skener QR kódů tu není k dispozici. Naskenujte kód aplikací Fotoaparát, Episodist se otevře sám.</string>
     <string name="seasons">Řady</string>
     <string name="more">Další možnosti</string>
-    <string name="all_had">všechny díly máte</string>
-    <string name="had_of">máte %1$d z %2$d dílů</string>
+    <string name="missing_of">chybí %1$d z %2$d</string>
+    <string name="all_had_short">máte všechny</string>
     <string name="missing_episode">chybí díl %1$s</string>
     <string name="missing_episodes">chybí díly %1$s</string>
     <string name="has_missing_one">obsahuje chybějící díl</string>

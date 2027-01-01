@@ -35,7 +35,6 @@
     <string name="cancel_download_text">What has come of it is removed.</string>
     <string name="search_hint">The show\'s name</string>
     <string name="no_shows">No show of that name.</string>
-    <string name="not_aired">not aired yet</string>
     <string name="searching">Looking for releases…</string>
     <string name="nothing_found">Nothing found.</string>
     <string name="release">Release</string>
@@ -68,8 +67,8 @@
     <string name="no_scanner">The QR code scanner is not available here. Scan the code with the Camera app, Episodist opens by itself.</string>
     <string name="seasons">Seasons</string>
     <string name="more">More options</string>
-    <string name="all_had">all episodes had</string>
-    <string name="had_of">%1$d of %2$d episodes had</string>
+    <string name="missing_of">%1$d of %2$d missing</string>
+    <string name="all_had_short">all had</string>
     <string name="missing_episode">episode %1$s missing</string>
     <string name="missing_episodes">episodes %1$s missing</string>
     <string name="has_missing_one">has the missing episode</string>
