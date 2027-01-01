@@ -1511,6 +1511,14 @@ fn source_rank(sources: &[String], source: Option<&str>) -> i64 {
         .map_or(-(sources.len() as i64) - 1, |p| -(p as i64))
 }
 
+/// What the settings prefer of a release besides its picture and codec (higher is better): its
+/// dynamic range, its source ("WEB" with the stream's own codec, "H264", not encoded by its
+/// group: a WEB-DL, as the scene says it since 2020; judged so for its picture too), not dubbed.
+pub fn taste(c: &Candidate, prefs: &Prefs) -> (i64, i64, bool) {
+    let source = if c.info.source == Some("WEB") && !c.info.encoded { Some("WEB-DL") } else { c.info.source };
+    (range_rank(&prefs.ranges, &c.info), source_rank(&prefs.sources, source), !c.info.dubbed)
+}
+
 fn score(c: &Candidate, prefs: &Prefs, group: Option<&str>) -> Score {
     let g = c.info.group.as_deref();
     let seeders = c.release.seeders.unwrap_or(0);
@@ -1535,9 +1543,7 @@ fn score(c: &Candidate, prefs: &Prefs, group: Option<&str>) -> Score {
         picture,
         codec,
         range_rank(&prefs.ranges, &c.info),
-        // ("WEB" with the stream's own codec, "H264", not encoded by its group: a WEB-DL, as the
-        // scene says it since 2020; judged so for its picture too)
-        source_rank(&prefs.sources, if c.info.source == Some("WEB") && !c.info.encoded { Some("WEB-DL") } else { c.info.source }),
+        taste(c, prefs).1,
         !c.info.dubbed,
         seeders,
     )
