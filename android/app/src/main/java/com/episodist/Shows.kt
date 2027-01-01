@@ -12,6 +12,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
@@ -26,6 +27,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.pluralStringResource
@@ -256,11 +258,17 @@ fun ShowScreen(pc: Pc, show: Show, checkedAtFirst: Set<Int>, snackbar: SnackbarH
 @Composable
 private fun Release(showId: Long, season: Int, o: Options?, picked: Option?, pick: (Option) -> Unit, again: () -> Unit) {
     var open by remember { mutableStateOf(false) }
-    // ("Release" small above it: the group's name stands out)
-    val label: @Composable () -> Unit = { Text(stringResource(R.string.release)) }
+    // (in the season's tile, under its name: a box of its own, lighter, as an attachment
+    // in a mail of Gmail: the season's part, not another row)
+    Surface(
+        shape = androidx.compose.foundation.shape.RoundedCornerShape(20.dp),
+        // (the lightest surface, a fine outline: seen apart from the tile, in a dark theme and a light one)
+        color = MaterialTheme.colorScheme.surfaceBright,
+        border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+    ) {
     when {
         o == null -> ListItem(
-            overlineContent = label,
             headlineContent = {
                 // what the PC does for it now
                 val phase = Watcher.phases.collectAsState().value[showId to season]
@@ -270,24 +278,27 @@ private fun Release(showId: Long, season: Int, o: Options?, picked: Option?, pic
             colors = rowColors(),
         )
         o.state == "failed" -> ListItem(
-            overlineContent = label,
             headlineContent = { Text(if (o.whyCode == "prowlarr_down") stringResource(R.string.prowlarr_down, o.address ?: "") else o.why ?: "", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) },
             trailingContent = { TextButton(again) { Text(stringResource(R.string.try_again)) } },
             colors = rowColors(),
         )
         o.options.isEmpty() -> ListItem(
-            overlineContent = label,
             headlineContent = { Text(stringResource(R.string.nothing_found), style = MaterialTheme.typography.bodyMedium) },
             colors = rowColors(),
         )
-        else -> ListItem(
-            overlineContent = label,
-            headlineContent = { picked?.let { OptionLines(it, o.missing.size) } },
-            // its page at its source (several, one an episode: a menu of them)
-            trailingContent = picked?.pages?.takeIf { it.isNotEmpty() }?.let { pages -> { PagesButton(pages) } },
-            colors = rowColors(),
-            modifier = Modifier.clickable { open = true },
-        )
+        // (no label, as an attachment has none: a download icon says it is what will be
+        // downloaded; small and close to the text, not a list item's wide icon column)
+        else -> Row(
+            Modifier.fillMaxWidth().clickable { open = true }.padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(Icons.Filled.Download, stringResource(R.string.release), tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+            Column(Modifier.weight(1f)) { picked?.let { OptionLines(it, o.missing.size, LocalContentColor.current) } }
+            // (▾, as a drop-down choice has it: tapped, the others; each one's page in there, ↗)
+            Icon(Icons.Filled.ArrowDropDown, null, tint = LocalContentColor.current.copy(alpha = 0.8f))
+        }
+    }
     }
     if (open && o != null) {
         AlertDialog(
@@ -302,9 +313,11 @@ private fun Release(showId: Long, season: Int, o: Options?, picked: Option?, pic
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             RadioButton(selected, null)
-                            Column(Modifier.padding(start = 16.dp)) {
+                            Column(Modifier.padding(start = 16.dp).weight(1f)) {
                                 OptionLines(x, o.missing.size)
                             }
+                            // its page at its source (several, one an episode: a menu of them)
+                            x.pages.takeIf { it.isNotEmpty() }?.let { PagesButton(it, nudge = false) }
                         }
                     }
                 }
@@ -317,13 +330,13 @@ private fun Release(showId: Long, season: Int, o: Options?, picked: Option?, pic
 
 /** ↗: a release's page at its source, opened in the browser; several (one an episode): a menu. */
 @Composable
-private fun PagesButton(pages: List<Pair<String, String>>) {
+private fun PagesButton(pages: List<Pair<String, String>>, nudge: Boolean = true) {
     val context = androidx.compose.ui.platform.LocalContext.current
     var menu by remember { mutableStateOf(false) }
     val go = { url: String -> runCatching { context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))) } }
     Box {
         // (moved right by half its touch area: the icon under the checkboxes above)
-        IconButton({ if (pages.size == 1) go(pages[0].second) else menu = true }, Modifier.offset(x = 12.dp)) {
+        IconButton({ if (pages.size == 1) go(pages[0].second) else menu = true }, if (nudge) Modifier.offset(x = 12.dp) else Modifier) {
             Icon(Icons.AutoMirrored.Filled.OpenInNew, stringResource(R.string.release_page))
         }
         DropdownMenu(menu, { menu = false }) {
@@ -335,8 +348,9 @@ private fun PagesButton(pages: List<Pair<String, String>>) {
 /** A release, a line each: its group (none: left out), what it is ("1080p WEB-DL H.264";
  * without a group, what else its name says beside), its seeders and size, its picture in stars. */
 @Composable
-private fun OptionLines(o: Option, of: Int) {
-    val grey = MaterialTheme.colorScheme.onSurfaceVariant
+private fun OptionLines(o: Option, of: Int, text: Color = MaterialTheme.colorScheme.onSurface) {
+    // (in the colour given: on a selected tile, its own; the second lines a little fainter)
+    val grey = if (text == MaterialTheme.colorScheme.onSurface) MaterialTheme.colorScheme.onSurfaceVariant else text.copy(alpha = 0.8f)
     val small = MaterialTheme.typography.bodyMedium
     val noGroup = o.group.startsWith("=")
     // (without a group, what else its name says on a line of its own, no dash needed)
@@ -351,19 +365,19 @@ private fun OptionLines(o: Option, of: Int) {
         // (the stars on the text's baseline, as its capitals: their bottom a little above theirs)
         Row {
             if (noGroup) Text(what, Modifier.weight(1f).alignByBaseline(), style = small, color = grey, maxLines = 1, onTextLayout = { cut = it.getLineEnd(0, visibleEnd = true) })
-            else Text(if (o.community != null) "${o.group} (${o.community})" else o.group, Modifier.weight(1f).alignByBaseline(), style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            else Text(if (o.community != null) "${o.group} (${o.community})" else o.group, Modifier.weight(1f).alignByBaseline(), style = MaterialTheme.typography.bodyLarge, color = text, maxLines = 1, overflow = TextOverflow.Ellipsis)
             // (a little higher still: looks in the middle of the capitals)
             PictureStars(o.picture, Modifier.alignBy { it.measuredHeight * 7 / 8 }.offset(y = (-1).dp))
         }
         val rest = if (noGroup) cut?.let { what.substring(it.coerceAtMost(what.length)).trimStart() } ?: "" else what
         if (rest.isNotEmpty()) Text(rest, style = small, color = grey, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        Text(optionFacts(o, of), style = small, color = grey)
+        Text(optionFacts(o, of, grey), style = small, color = grey)
     }
 }
 
 /** "same as your episodes, 3 of the 4 missing, ~49 seeders, 2.8 GB/episode" */
 @Composable
-private fun optionFacts(o: Option, of: Int): androidx.compose.ui.text.AnnotatedString {
+private fun optionFacts(o: Option, of: Int, grey: Color = MaterialTheme.colorScheme.onSurfaceVariant): androidx.compose.ui.text.AnnotatedString {
     // (each part, and whether it is said dimmer: the least sure)
     val parts = mutableListOf<Pair<String, Boolean>>()
     // (the group the season's episodes came from)
@@ -389,7 +403,7 @@ private fun optionFacts(o: Option, of: Int): androidx.compose.ui.text.AnnotatedS
     // (bigger than its picture needs: a mammoth, kept on the size's line; said to a screen
     // reader by the stars)
     o.perEpisode?.let { parts += stringResource(R.string.per_episode, size(it)) + (if (o.picture == "needlessly_big") "\u00A0🦣" else "") to false }
-    val dim = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
+    val dim = grey.copy(alpha = grey.alpha * 0.6f)
     return buildAnnotatedString {
         parts.forEachIndexed { i, (t, dimmer) ->
             if (i > 0) append(", ")

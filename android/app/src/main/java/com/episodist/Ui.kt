@@ -1,5 +1,6 @@
 package com.episodist
 
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -13,9 +14,10 @@ import androidx.compose.ui.unit.dp
 /** A section's rows, each on its own tile (as Android 16's settings have them): the group's
  * outer corners round, its inner ones small, a thin gap between. */
 class GroupScope {
-    val rows = mutableListOf<@Composable () -> Unit>()
-    fun row(content: @Composable () -> Unit) {
-        rows += content
+    val rows = mutableListOf<Pair<Boolean, @Composable () -> Unit>>()
+    /** A row; `selected`: its tile in the selected colour (a season chosen, with what goes with it). */
+    fun row(selected: Boolean = false, content: @Composable () -> Unit) {
+        rows += selected to content
     }
 }
 
@@ -25,14 +27,14 @@ fun Group(title: String?, build: GroupScope.() -> Unit) {
     title?.let { Section(it) }
     val rows = GroupScope().apply(build).rows
     Column(Modifier.padding(horizontal = 16.dp).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        rows.forEachIndexed { i, row ->
+        rows.forEachIndexed { i, (selected, row) ->
             val big = 24.dp
             val small = 4.dp
             val shape = RoundedCornerShape(
                 topStart = if (i == 0) big else small, topEnd = if (i == 0) big else small,
                 bottomStart = if (i == rows.lastIndex) big else small, bottomEnd = if (i == rows.lastIndex) big else small,
             )
-            Surface(shape = shape, color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth()) {
+            Surface(shape = shape, color = if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth().animateContentSize()) {
                 Column(Modifier.padding(vertical = 4.dp)) { row() }
             }
         }
@@ -52,7 +54,19 @@ fun Section(text: String) {
 
 /** The rows on a card: its colour through them. */
 @Composable
-fun rowColors() = ListItemDefaults.colors(containerColor = Color.Transparent)
+fun rowColors(): ListItemColors {
+    // (the text in the tile's own colour for text: on a selected tile's colour, its dark one; the
+    // second lines a little fainter)
+    val text = LocalContentColor.current
+    return ListItemDefaults.colors(
+        containerColor = Color.Transparent,
+        headlineColor = text,
+        overlineColor = text.copy(alpha = 0.8f),
+        supportingColor = text.copy(alpha = 0.8f),
+        leadingIconColor = text.copy(alpha = 0.8f),
+        trailingIconColor = text.copy(alpha = 0.8f),
+    )
+}
 
 /** A note on a screen (why something can't be done). */
 @Composable
