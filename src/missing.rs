@@ -153,6 +153,13 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
     // source…), then more seeders of the whole, fewer torrents; then as ranked
     let library = if let SeasonSearch::Done { group, .. } = hunt { group.clone() } else { None };
     let place = |o: &SeasonOption| ranked.iter().zip(&kinds).position(|(c, k)| same_group(&c.info.group.clone().unwrap_or_else(|| format!("={}", c.release.title)), &o.group) && *k == o.quality);
+    // their pictures told apart as groups from the best: the best begins one, those at most a
+    // twentieth of the ideal worse than it in it (1080p: 0.45 Mb/s), the first further begins the next (no fixed steps:
+    // 4.49 and 4.51 Mb/s alike as 4.4 and 4.6 are; nor a chain of ones a little apart each
+    // drifting far): within a group their seeders decide
+    let value = |o: &SeasonOption| place(o).map_or(0.6, |i| ranked[i].picture_value(prefs.runtime));
+    let groups = groups_from_best(&out.iter().map(value).collect::<Vec<_>>(), 0.05);
+    let picture_group: std::collections::HashMap<(String, String), i64> = out.iter().zip(&groups).map(|(o, g)| ((o.group.clone(), o.quality.clone()), -(*g as i64))).collect();
     let key = |o: &SeasonOption| {
         let first = place(o).map(|i| &ranked[i]);
         let dead = o.seeders == Some(0);
@@ -187,7 +194,8 @@ pub fn season_options(hunt: &SeasonSearch, season: u32, prefs: &crate::release::
         // (then as its first release is ranked, all of that (the sound wanted, its picture to the
         // tenth, range, source…) but for its seeders; those of the whole instead (its weakest
         // torrent's, as told), then fewer torrents (a pack before an episode each))
-        let ranked_so = first.map(|c| crate::release::rank_but_seeders(c, language.as_deref(), prefs));
+        let group_of_picture = picture_group.get(&(o.group.clone(), o.quality.clone())).copied().unwrap_or(i64::MIN);
+        let ranked_so = first.map(|c| crate::release::rank_but_seeders(c, language.as_deref(), prefs, group_of_picture));
         (dead, !ours, std::cmp::Reverse(count), enough, resolution, picture, ranked_so, std::cmp::Reverse(o.seeders.unwrap_or(-1)), o.torrents, place(o).unwrap_or(usize::MAX))
     };
     out.sort_by_key(|o| key(o));
@@ -318,6 +326,27 @@ fn kinds(ranked: &[crate::release::Candidate], missing: &[MissingEpisode]) -> Ve
             if at == 0 { base } else { format!("{base}|~{at}") }
         })
         .collect()
+}
+
+/// Values told apart as groups from the best: the highest begins the first (0), those at most
+/// `within` under it in it, the first further begins the next, and so on (each value's group).
+fn groups_from_best(values: &[f64], within: f64) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..values.len()).collect();
+    order.sort_by(|a, b| values[*b].total_cmp(&values[*a]));
+    let mut out = vec![0; values.len()];
+    let (mut anchor, mut at) = (None::<f64>, 0);
+    for i in order {
+        match anchor {
+            Some(a) if a - values[i] <= within + 1e-9 => {}
+            Some(_) => {
+                at += 1;
+                anchor = Some(values[i]);
+            }
+            None => anchor = Some(values[i]),
+        }
+        out[i] = at;
+    }
+    out
 }
 
 /// What an option without a group says besides what it is, to tell it apart: of one torrent, the
@@ -811,5 +840,16 @@ mod option_rest_tests {
         // (no site nor description: what they begin with)
         let o = super::SeasonOption { group: "=1923 (2022) S02E05- Only Gunshots to Guide Us".into(), torrents: 2, ..Default::default() };
         assert_eq!(super::option_rest(&o).as_deref(), Some("1923 (2022)"));
+    }
+}
+
+#[cfg(test)]
+mod picture_groups_tests {
+    #[test]
+    fn groups_from_the_best() {
+        // (4.4 and 4.6 Mb/s over 9 alike, as 4.49 and 4.51)
+        assert_eq!(super::groups_from_best(&[0.49, 0.51], 0.1), vec![0, 0]);
+        // (a little apart each, no chain: 0.9 and 0.78 not alike)
+        assert_eq!(super::groups_from_best(&[0.9, 0.86, 0.82, 0.78], 0.05), vec![0, 0, 1, 1]);
     }
 }

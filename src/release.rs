@@ -1255,15 +1255,20 @@ impl Candidate {
     /// twice it (a remux, 30 GB an episode) worse the bigger. Not known: as 0.6 of the ideal.
     /// (Steps of a tenth: ones about as big are alike, their seeders decide.)
     pub fn picture(&self, runtime: Option<u32>) -> i64 {
+        (self.picture_value(runtime) * 10.0).round() as i64
+    }
+
+    /// The same not in steps: 1.0 the ideal (options tell themselves apart by it, see
+    /// missing::season_options).
+    pub fn picture_value(&self, runtime: Option<u32>) -> f64 {
         let r = self.picture_ratio(runtime).unwrap_or(0.6);
-        let s = if r <= 1.0 {
+        if r <= 1.0 {
             r
         } else if r <= 2.0 {
             1.0
         } else {
             1.0 - (r - 2.0) * 0.5
-        };
-        (s * 10.0).round() as i64
+        }
     }
 }
 
@@ -1663,11 +1668,13 @@ pub fn ranked(found: &[Release], show: &str, original: Option<&str>, season: u32
 /// How `ranked` orders a release, but for its own seeders (the last of its score): an option's
 /// releases told apart by all else as a release is, then by the option's seeders (its weakest
 /// release's) and how many torrents it has.
-pub fn rank_but_seeders(c: &Candidate, original: Option<&str>, prefs: &Prefs) -> impl Ord {
+/// `picture`: its picture as the options are told apart by it (higher is better), in the place
+/// of its own.
+pub fn rank_but_seeders(c: &Candidate, original: Option<&str>, prefs: &Prefs, picture: i64) -> impl Ord {
     let quality = prefs.qualities.iter().position(|q| Some(q.as_str()) == c.info.quality).unwrap_or(usize::MAX);
     let sound = c.info.sound_rank(&prefs.sounds, original).unwrap_or(usize::MAX);
-    let (a, b, d, e, f, g, h, i, j, _seeders) = score(c, prefs, None);
-    (picture_tier(c, prefs), quality, sound, std::cmp::Reverse((a, b, d, e, f, g, h, i, j)))
+    let (a, b, d, e, _picture, g, h, i, j, _seeders) = score(c, prefs, None);
+    (picture_tier(c, prefs), quality, sound, std::cmp::Reverse((a, b, d, e, picture, g, h, i, j)))
 }
 
 /// Under this share of the ideal bit rate a picture is poor (two stars or fewer).
