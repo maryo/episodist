@@ -154,10 +154,13 @@ fun ShowScreen(pc: Pc, show: Show, checkedAtFirst: Set<Int>, snackbar: SnackbarH
         try {
             settings = Api.settings(pc)
             settings?.languages?.forEach { subtitles[it] = true }
-            seasons = Api.seasons(pc, show.id).second
-            // (one season missing: checked, searched at once; several: none, each searched only
-            // when checked, so many seasons do not search all at once)
-            if (checkedAtFirst.size == 1) for (s in checkedAtFirst) {
+            val got = Api.seasons(pc, show.id).second
+            seasons = got
+            // (one season to download: checked, searched at once, opened from the missing ones or
+            // found by a search alike; several: none, each searched only when checked, so many
+            // seasons do not search all at once)
+            val one = checkedAtFirst.takeIf { it.isNotEmpty() } ?: got.filter { it.missing.isNotEmpty() }.map { it.number }.toSet()
+            if (one.size == 1) for (s in one) {
                 checked[s] = true
                 look(s)
             }
