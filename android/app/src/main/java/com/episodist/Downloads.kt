@@ -42,7 +42,7 @@ private data class Group(val show: String, val showId: Long, val season: Int, va
 }
 
 @Composable
-fun DownloadsScreen(pc: Pc, jobs: List<Job>) {
+fun DownloadsScreen(pc: Pc, jobs: List<Job>, open: (Show) -> Unit = {}) {
     val reachable by Watcher.reachable.collectAsState()
     // running or failed, by show and season (done ones a while, as the PC keeps them), in the
     // PC's order: who goes first (set by "download first", here or in the PC's window)
@@ -76,7 +76,7 @@ fun DownloadsScreen(pc: Pc, jobs: List<Job>) {
                         layout(c.maxWidth, p.height) { p.place(-12.dp.roundToPx(), 0) }
                     }) {
                         Group(stringResource(R.string.downloaded_history)) {
-                            for (d in history) row { FinishedRow(d) { scope.launch { runCatching { Api.historyRemove(pc, d.ids) }; history = history.filter { it.id != d.id } } } }
+                            for (d in history) row { FinishedRow(d, { d.keys.firstOrNull()?.let { open(Show(it.show, d.show, d.show)) } }) { scope.launch { runCatching { Api.historyRemove(pc, d.ids) }; history = history.filter { it.id != d.id } } } }
                         }
                     }
                 }
@@ -85,10 +85,11 @@ fun DownloadsScreen(pc: Pc, jobs: List<Job>) {
     }
 }
 
-/** One download done: the show, what it brought, how big, when; held: taken out (the files stay). */
+/** One season downloaded: the show, what it brought, how big, when; tapped: the show opened (what
+ * it was, recommended and forgotten); held: taken out (the files stay). */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun FinishedRow(d: Api.Finished, remove: () -> Unit) {
+private fun FinishedRow(d: Api.Finished, open: () -> Unit, remove: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     val seasons = d.keys.map { it.season }.distinct()
     val eps = d.keys.map { it.episode }.sorted()
@@ -102,7 +103,7 @@ private fun FinishedRow(d: Api.Finished, remove: () -> Unit) {
             headlineContent = { Text(d.show, maxLines = 1, overflow = TextOverflow.Ellipsis) },
             supportingContent = { Text("$what, ${size(d.size)}, ${whenDone(d.id)}", maxLines = 1, overflow = TextOverflow.Ellipsis) },
             colors = rowColors(),
-            modifier = Modifier.combinedClickable(onClick = {}, onLongClick = { menu = true }),
+            modifier = Modifier.combinedClickable(onClick = open, onLongClick = { menu = true }),
         )
         DropdownMenu(menu, { menu = false }) {
             DropdownMenuItem({ Text(stringResource(R.string.history_remove)) }, { menu = false; remove() })

@@ -291,7 +291,7 @@ fun Main(pc: Pc, unpair: () -> Unit) {
                         scope.launch { snackbar.showSnackbar(sent) }
                     }
                 }
-                tab == 0 -> DownloadsScreen(pc, jobs)
+                tab == 0 -> DownloadsScreen(pc, jobs) { opened = it to emptySet() }
                 tab == 1 -> SearchScreen(pc) { opened = it to emptySet() }
                 else -> MissingScreen(pc) { s, seasons -> opened = s to seasons }
             }
