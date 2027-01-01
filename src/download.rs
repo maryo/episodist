@@ -73,6 +73,10 @@ pub struct Progress {
     pub total: i64,
     /// Bytes a second coming in
     pub rate: i64,
+    /// The same on average, of the last 45 s or so (30 samples, as qBittorrent): the time left
+    /// told by it, not jumping with the speed
+    #[serde(default)]
+    pub avg_rate: i64,
     /// Seeds and other peers connected to
     pub seeds: i32,
     pub peers: i32,
@@ -102,9 +106,11 @@ pub fn rate_text(bytes_a_second: i64, czech: bool) -> String {
 }
 
 impl Progress {
-    /// Seconds still to go at the rate now (none when nothing comes).
+    /// Seconds still to go at the average rate (as qBittorrent: what is left over the mean of the
+    /// last 30 samples; none when paused or nothing comes).
     pub fn eta(&self) -> Option<i64> {
-        (self.rate > 0).then(|| (self.total - self.done).max(0) / self.rate)
+        let rate = if self.avg_rate > 0 { self.avg_rate } else { self.rate };
+        (!self.paused && rate > 0).then(|| (self.total - self.done).max(0) / rate)
     }
 }
 
@@ -1268,6 +1274,7 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
     let mut lengths: std::collections::HashMap<i32, f64> = std::collections::HashMap::new();
     // (how it goes logged a minute apart)
     let mut logged = Instant::now();
+    let mut speeds: std::collections::VecDeque<(Instant, i64)> = std::collections::VecDeque::new();
     let mut logged_why = Instant::now();
     // how far the current episode was whole from its start, when (the last minute)
     let mut grew: std::collections::VecDeque<(Instant, i64)> = std::collections::VecDeque::new();
@@ -1762,6 +1769,19 @@ pub fn download(source: &Source, release: &str, show: &str, wanted: &[Wanted], l
                 done: picked.iter().map(|(i, _)| shown(*i)).sum(),
                 total,
                 rate: if paused { 0 } else { i64::from(s.download_payload_rate) },
+                avg_rate: {
+                    // (a sample each 1.5 s, the last 30: qBittorrent's; cleared when paused, as
+                    // it does when stopped)
+                    if paused {
+                        speeds.clear();
+                    } else if speeds.back().is_none_or(|(t, _): &(Instant, i64)| t.elapsed() >= Duration::from_millis(1500)) {
+                        speeds.push_back((Instant::now(), i64::from(s.download_payload_rate)));
+                        if speeds.len() > 30 {
+                            speeds.pop_front();
+                        }
+                    }
+                    if speeds.is_empty() { 0 } else { speeds.iter().map(|(_, r)| r).sum::<i64>() / speeds.len() as i64 }
+                },
                 seeds: s.num_seeds,
                 peers: (s.num_peers - s.num_seeds).max(0),
                 metadata: false,

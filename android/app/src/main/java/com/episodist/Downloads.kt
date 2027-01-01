@@ -83,6 +83,8 @@ private fun GroupCard(pc: Pc, g: Group) {
     val done = going.sumOf { it.done } + doneSize
     val total = going.sumOf { it.total } + doneSize
     val rateNow = going.sumOf { it.rate }
+    // (the time left by the speed on average, as qBittorrent: not jumping with it)
+    val rateAvg = going.sumOf { if (it.avgRate > 0) it.avgRate else it.rate }
     val line = when {
         failed != null -> stringResource(R.string.failed, failed.why)
         // (paused: how much is there still said, the speed not; that it is paused said by its ▶
@@ -162,7 +164,7 @@ private fun GroupCard(pc: Pc, g: Group) {
                 )
                 // (its speed beside its percentage, while it goes)
                 // (and the time left at it: "3,0 MB/s, 12 min")
-                if (going.isNotEmpty() && !paused && going.any { !it.metadata }) Text(rate(rateNow) + (if (rateNow > 0 && total > done) ", " + left((total - done) / rateNow) else ""), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (going.isNotEmpty() && !paused && going.any { !it.metadata }) Text(rate(rateNow) + (if (rateAvg > 0 && total > done) ", " + left((total - done) / rateAvg) else ""), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 // (folded: whether its first episode plays, the icon alone; unfolded, each episode
                 // says it. Paused, or not known yet to play on (after going on, till measured):
                 // grey, what is there plays)

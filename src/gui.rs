@@ -8824,6 +8824,8 @@ impl Component for RenameWindow {
                 // (not known yet to play on: after going on or starting anew, till measured)
                 let sure = mine.iter().all(|(_, d)| !matches!(d, Downloading::Going(g) if !g.sure && !g.playable.is_empty()));
                 let rate = mine.iter().filter_map(|(_, d)| if let Downloading::Going(g) = d { Some(g.rate) } else { None }).max().unwrap_or(0);
+                // (the time left by the speed on average, as qBittorrent: not jumping with it)
+                let avg_rate = mine.iter().filter_map(|(_, d)| if let Downloading::Going(g) = d { Some(if g.avg_rate > 0 { g.avg_rate } else { g.rate }) } else { None }).max().unwrap_or(0);
                 let keys: Vec<(u64, u32, u32)> = mine.iter().map(|(k, _)| *k).collect();
                 let paused = keys.iter().all(|k| self.download_paused(*k));
                 let n = keys.len();
@@ -8900,7 +8902,7 @@ impl Component for RenameWindow {
                 }
                 // (its speed, and the time left at it: "3,0 MB/s, 12 min")
                 let speed = if coming {
-                    let left = (rate > 0 && total > done).then(|| left_text((total - done) as u64 / rate as u64)).map(|t| format!(", {t}")).unwrap_or_default();
+                    let left = (avg_rate > 0 && total > done).then(|| left_text((total - done) as u64 / avg_rate as u64)).map(|t| format!(", {t}")).unwrap_or_default();
                     format!("{}{left}", episodist::download::rate_text(rate, czech()))
                 } else {
                     String::new()

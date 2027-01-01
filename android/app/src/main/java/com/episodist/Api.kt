@@ -29,7 +29,7 @@ data class Key(val show: Long, val season: Int, val episode: Int) {
 /** How a download goes, as the PC's downloading process tells it. */
 sealed class Status {
     object Waiting : Status()
-    data class Going(val done: Long, val total: Long, val rate: Long, val metadata: Boolean, val playable: List<String>, val files: List<Triple<String, Long, Long>>, val seeds: Int = 0, val peers: Int = 0, val sure: Boolean = true) : Status()
+    data class Going(val done: Long, val total: Long, val rate: Long, val metadata: Boolean, val playable: List<String>, val files: List<Triple<String, Long, Long>>, val seeds: Int = 0, val peers: Int = 0, val sure: Boolean = true, val avgRate: Long = 0) : Status()
     data class Retrying(val why: String, val inSecs: Long) : Status()
     object Done : Status()
     data class Failed(val why: String) : Status()
@@ -375,7 +375,7 @@ object Api {
                     g.optLong("done"), g.optLong("total"), g.optLong("rate"), g.optBoolean("metadata"),
                     (0 until p.length()).map { p.getString(it) },
                     (0 until f.length()).map { j -> f.getJSONArray(j).let { Triple(it.getString(0), it.getLong(1), it.getLong(2)) } },
-                    g.optInt("seeds"), g.optInt("peers"), g.optBoolean("sure", true),
+                    g.optInt("seeds"), g.optInt("peers"), g.optBoolean("sure", true), g.optLong("avg_rate"),
                 )
             }
             s.has("Failed") -> Status.Failed(s.getString("Failed"))
