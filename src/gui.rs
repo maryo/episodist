@@ -3107,10 +3107,9 @@ impl RenameWindow {
             let engine = engine.clone();
             let report = context.completion();
             std::thread::spawn(move || {
-                let today = episodist::plan::days_ago(0);
                 let mut aired: HashMap<u32, Vec<u32>> = HashMap::new();
                 let Ok(episodes) = engine.client.episodes(id) else { return };
-                for e in episodes.iter().filter(|e| e.season > 0 && e.airdate.as_deref().is_some_and(|d| !d.is_empty() && d <= today.as_str())) {
+                for e in episodes.iter().filter(|e| e.season > 0 && e.aired()) {
                     if let Some(n) = e.number {
                         aired.entry(e.season).or_default().push(n);
                     }
@@ -6913,9 +6912,8 @@ impl Component for RenameWindow {
                 n.busy = false;
                 match take(&slot) {
                     Some(Ok(episodes)) => {
-                        let today = episodist::plan::days_ago(0);
                         let mut seasons: Vec<(u32, Vec<(u32, String)>)> = Vec::new();
-                        for e in episodes.iter().filter(|e| e.airdate.as_deref().is_some_and(|d| d <= today.as_str())) {
+                        for e in episodes.iter().filter(|e| e.aired()) {
                             let Some(number) = e.number else { continue };
                             match seasons.iter_mut().find(|(s, _)| *s == e.season) {
                                 Some((_, list)) => list.push((number, e.name.clone())),

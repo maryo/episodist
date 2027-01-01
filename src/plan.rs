@@ -1104,7 +1104,7 @@ mod tests {
     }
 
     fn ep(season: u32, number: u32, name: &str) -> Episode {
-        Episode { season, number: Some(number), name: name.into(), airdate: Some("2020-01-01".into()), runtime: None }
+        Episode { season, number: Some(number), name: name.into(), airdate: Some("2020-01-01".into()), airstamp: None, runtime: None }
     }
 
     fn with_ctx(episodes: &[Episode], f: impl FnOnce(&FileCtx)) {

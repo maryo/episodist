@@ -44,10 +44,13 @@ data class Job(val keys: List<Key>, val show: String, val release: String, val s
 data class Show(val id: Long, val name: String, val label: String)
 
 /** An episode of a season: its number, title, aired, had (in the library or downloading). */
-data class Episode(val number: Int, val title: String, val aired: Boolean, val had: Boolean)
+/** An episode; not aired yet: when it airs (Unix seconds), if known to the second. */
+data class Episode(val number: Int, val title: String, val aired: Boolean, val had: Boolean, val airsAt: Long? = null)
 
 data class Season(val number: Int, val episodes: List<Episode>) {
     val missing get() = episodes.filter { it.aired && !it.had }
+    /** None aired yet: when its first one airs (Unix seconds), if known. */
+    val firstAirs get() = if (episodes.any { it.aired }) null else episodes.mapNotNull { it.airsAt }.minOrNull()
 }
 
 /** A release to choose for a season: a group in a quality (as the PC's dialog has them). */
@@ -244,7 +247,7 @@ object Api {
             val e = so.getJSONArray("episodes")
             Season(so.getInt("season"), (0 until e.length()).map { j ->
                 val eo = e.getJSONObject(j)
-                Episode(eo.getInt("episode"), eo.optString("title"), eo.optBoolean("aired"), eo.optBoolean("had"))
+                Episode(eo.getInt("episode"), eo.optString("title"), eo.optBoolean("aired"), eo.optBoolean("had"), if (eo.isNull("airs_at") || !eo.has("airs_at")) null else eo.getLong("airs_at"))
             })
         }
     }

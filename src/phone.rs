@@ -97,7 +97,6 @@ pub fn answer(method: &str, path: &str, body: &[u8], queued: &[(u64, u32, u32)])
             let client = client();
             let show = client.show(id).map_err(|e| format!("{e:#}"))?;
             let episodes = client.episodes(id).map_err(|e| format!("{e:#}"))?;
-            let today = episodist::plan::days_ago(0);
             let mut seasons: Vec<u32> = episodes.iter().filter(|e| e.season > 0 && e.number.is_some()).map(|e| e.season).collect();
             seasons.sort_unstable();
             seasons.dedup();
@@ -110,8 +109,9 @@ pub fn answer(method: &str, path: &str, body: &[u8], queued: &[(u64, u32, u32)])
                         .filter(|e| e.season == s)
                         .filter_map(|e| {
                             let n = e.number?;
-                            let aired = e.airdate.as_deref().is_some_and(|d| !d.is_empty() && d <= today.as_str());
-                            Some(serde_json::json!({ "episode": n, "title": e.name, "aired": aired, "had": had.get(&s).is_some_and(|h| h.contains(&n)) }))
+                            let aired = e.aired();
+                            // (not aired yet: when, to the second, for "airs tomorrow at 3:00")
+                            Some(serde_json::json!({ "episode": n, "title": e.name, "aired": aired, "airs_at": e.airs_at(), "had": had.get(&s).is_some_and(|h| h.contains(&n)) }))
                         })
                         .collect();
                     serde_json::json!({ "season": s, "episodes": eps })
@@ -301,7 +301,6 @@ fn download(c: &Config, body: &[u8]) -> Result<serde_json::Value, String> {
 fn library_missing(c: &Config, queued: &[(u64, u32, u32)]) -> Vec<serde_json::Value> {
     let (Some(lib), Ok(_)) = (library(c), rules(c)) else { return Vec::new() };
     let client = episodist::tvmaze::new_client(false);
-    let today = episodist::plan::days_ago(0);
     let mut out = Vec::new();
     let mut folders: Vec<std::path::PathBuf> = std::fs::read_dir(&lib.root).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
     folders.sort();
@@ -315,7 +314,7 @@ fn library_missing(c: &Config, queued: &[(u64, u32, u32)]) -> Vec<serde_json::Va
         };
         let Some(show) = show else { continue };
         let Ok(episodes) = client.episodes(show.id) else { continue };
-        let aired: Vec<(u32, u32)> = episodes.iter().filter(|e| e.season > 0 && e.airdate.as_deref().is_some_and(|d| !d.is_empty() && d <= today.as_str())).filter_map(|e| Some((e.season, e.number?))).collect();
+        let aired: Vec<(u32, u32)> = episodes.iter().filter(|e| e.season > 0 && e.aired()).filter_map(|e| Some((e.season, e.number?))).collect();
         let mut seasons: Vec<u32> = aired.iter().map(|(s, _)| *s).collect();
         seasons.sort_unstable();
         seasons.dedup();

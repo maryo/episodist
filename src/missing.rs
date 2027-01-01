@@ -297,19 +297,18 @@ pub fn search_seasons(
                 return;
             }
         };
-        let today = crate::plan::days_ago(0);
         let mut sources: Option<Result<usize, String>> = None;
         // (its other names: asked of TVmaze once, when a season is searched)
         let mut names_asked: Option<Vec<String>> = None;
         // (its episodes aired: how many a season, a pack, has)
-        let aired: Vec<(u32, String)> = episodes.iter().filter_map(|e| Some((e.season, e.airdate.clone().filter(|d| d.as_str() <= today.as_str())?))).collect();
+        let aired: Vec<(u32, String)> = episodes.iter().filter(|e| e.aired()).filter_map(|e| Some((e.season, e.airdate.clone()?))).collect();
         for &season in seasons {
             let have = present.get(&season).cloned().unwrap_or_default();
             // (the year the season ended: a release that says a later one is another show)
             let last_year: Option<i32> = episodes.iter().filter(|e| e.season == season).filter_map(|e| e.airdate.as_deref()?.get(..4)?.parse().ok()).max();
             let missing: Vec<MissingEpisode> = episodes
                 .iter()
-                .filter(|e| e.season == season && e.airdate.as_deref().is_some_and(|d| d <= today.as_str()))
+                .filter(|e| e.season == season && e.aired())
                 // (an episode without its length: the show's usual one)
                 .filter_map(|e| Some(MissingEpisode { episode: e.number?, title: e.name.clone(), runtime: e.runtime.or(show.average_runtime).map(|m| played(show, m)) }))
                 .filter(|m| !have.contains(&m.episode))

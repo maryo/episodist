@@ -192,7 +192,7 @@ mod tests {
     use crate::parse::default_rules;
 
     fn ep(season: u32, number: u32, name: &str) -> Episode {
-        Episode { season, number: Some(number), name: name.into(), airdate: None, runtime: None }
+        Episode { season, number: Some(number), name: name.into(), airdate: None, airstamp: None, runtime: None }
     }
 
     fn sib(stem: &str) -> Sibling {

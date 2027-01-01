@@ -167,8 +167,10 @@ fun ShowScreen(pc: Pc, show: Show, checkedAtFirst: Set<Int>, snackbar: SnackbarH
             error = unreachable
         }
     }
-    // (a season none of whose episodes aired yet: not shown, nothing to do with it)
-    val list = seasons?.filter { s -> s.episodes.any { it.aired } }
+    // (a season none of whose episodes aired yet: not shown, nothing to do with it; unless its
+    // first one airs within a week: shown greyed, when it airs said)
+    val week = System.currentTimeMillis() / 1000 + 7 * 86_400
+    val list = seasons?.filter { s -> s.episodes.any { it.aired } || (s.firstAirs ?: Long.MAX_VALUE) <= week }
     if (list == null) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             error?.let { Note(it, error = true) } ?: CircularProgressIndicator()
@@ -191,7 +193,9 @@ fun ShowScreen(pc: Pc, show: Show, checkedAtFirst: Set<Int>, snackbar: SnackbarH
                         val enabled = can && missing > 0
                         // (on one line, short, at its right: most seasons are missing whole or had
                         // whole, so a whole one says just how many episodes it brings)
+                        val airs = s.firstAirs
                         val state = when {
+                            airs != null -> airsWhen(airs)
                             missing == 0 -> stringResource(R.string.all_had_short)
                             missing == aired -> pluralStringResource(R.plurals.n_episodes, missing, missing)
                             else -> stringResource(R.string.missing_of, missing, aired)
@@ -517,5 +521,19 @@ fun MissingScreen(pc: Pc, open: (Show, Set<Int>) -> Unit) {
             }
         }
     }
+    }
+}
+
+/** When an episode airs, in the phone's time: "dnes, 21:00", "zítra, 3:00", "za 4 dny". */
+@Composable
+private fun airsWhen(at: Long): String {
+    val zone = java.time.ZoneId.systemDefault()
+    val time = java.time.Instant.ofEpochSecond(at).atZone(zone)
+    val days = java.time.temporal.ChronoUnit.DAYS.between(java.time.LocalDate.now(zone), time.toLocalDate()).toInt()
+    val clock = time.toLocalTime().format(java.time.format.DateTimeFormatter.ofPattern("H:mm"))
+    return when (days) {
+        0 -> stringResource(R.string.airs_today, clock)
+        1 -> stringResource(R.string.airs_tomorrow, clock)
+        else -> pluralStringResource(R.plurals.airs_in_days, days, days)
     }
 }

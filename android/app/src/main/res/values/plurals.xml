@@ -40,4 +40,8 @@
         <item quantity="one">for %1$d episode – may be incomplete</item>
         <item quantity="other">for %1$d episodes – may be incomplete</item>
     </plurals>
+    <plurals name="airs_in_days">
+        <item quantity="one">in %1$d day</item>
+        <item quantity="other">in %1$d days</item>
+    </plurals>
 </resources>

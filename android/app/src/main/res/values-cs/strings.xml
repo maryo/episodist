@@ -67,6 +67,8 @@
     <string name="no_scanner">Skener QR kódů tu není k dispozici. Naskenujte kód aplikací Fotoaparát, Episodist se otevře sám.</string>
     <string name="seasons">Řady</string>
     <string name="more">Další možnosti</string>
+    <string name="airs_today">dnes, %1$s</string>
+    <string name="airs_tomorrow">zítra, %1$s</string>
     <string name="missing_of">chybí %1$d z %2$d</string>
     <string name="all_had_short">máte všechny</string>
     <string name="missing_episode">chybí díl %1$s</string>

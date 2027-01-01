@@ -114,9 +114,52 @@ pub struct Episode {
     pub number: Option<u32>,
     pub name: String,
     pub airdate: Option<String>,
+    /// When it airs, to the second (UTC: "2026-01-02T01:00:00+00:00"); None: its date only
+    #[serde(default)]
+    pub airstamp: Option<String>,
     /// Minutes (None: not known)
     #[serde(default)]
     pub runtime: Option<u32>,
+}
+
+impl Episode {
+    /// Aired by now: at its very moment (TVmaze's airstamp: a show of Japan aired at 1:00 there is
+    /// there at 17:00 the day before here, one of New York in the evening only the next night),
+    /// else by its date.
+    pub fn aired(&self) -> bool {
+        match self.airstamp.as_deref().and_then(unix_of) {
+            Some(t) => t <= now_secs() as i64,
+            None => self.airdate.as_deref().is_some_and(|d| !d.is_empty() && d <= crate::plan::days_ago(0).as_str()),
+        }
+    }
+
+    /// When it airs (Unix seconds), not aired yet and known to the second
+    pub fn airs_at(&self) -> Option<i64> {
+        self.airstamp.as_deref().and_then(unix_of).filter(|t| *t > now_secs() as i64)
+    }
+}
+
+/// Unix seconds of "YYYY-MM-DDTHH:MM:SS" with an offset ("+01:00", "Z"; none: UTC).
+fn unix_of(s: &str) -> Option<i64> {
+    let n = |r: std::ops::Range<usize>| -> Option<i64> { s.get(r)?.parse().ok() };
+    let (y, m, d, hh, mm, ss) = (n(0..4)?, n(5..7)?, n(8..10)?, n(11..13)?, n(14..16)?, n(17..19).unwrap_or(0));
+    // days since 1970-01-01 of a civil date (Howard Hinnant's algorithm)
+    let (y2, m2) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let doy = (153 * m2 + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let rest = s.get(19..).unwrap_or("");
+    let offset = match rest.chars().next() {
+        Some(c @ ('+' | '-')) => {
+            let h: i64 = rest.get(1..3)?.parse().ok()?;
+            let mi: i64 = rest.get(4..6).and_then(|x| x.parse().ok()).unwrap_or(0);
+            (h * 3600 + mi * 60) * if c == '-' { -1 } else { 1 }
+        }
+        _ => 0,
+    };
+    Some(days * 86_400 + hh * 3600 + mm * 60 + ss - offset)
 }
 
 pub struct Client {
@@ -428,5 +471,21 @@ mod tests {
     fn encoding() {
         assert_eq!(super::encode("Doctor Who & Co"), "Doctor%20Who%20%26%20Co");
         assert_eq!(super::encode("Série"), "S%C3%A9rie");
+    }
+}
+
+#[cfg(test)]
+mod air_tests {
+    use super::unix_of;
+
+    #[test]
+    fn airstamps() {
+        assert_eq!(unix_of("1970-01-01T00:00:00+00:00"), Some(0));
+        assert_eq!(unix_of("2026-01-02T01:00:00+00:00"), Some(1_767_315_600));
+        // Tokyo at 1:00 is 16:00 UTC the day before; New York at 21:00 is 2:00 UTC the next day
+        assert_eq!(unix_of("2026-01-02T01:00:00+09:00"), unix_of("2026-01-01T16:00:00Z"));
+        assert_eq!(unix_of("2026-01-01T21:00:00-05:00"), unix_of("2026-01-02T02:00:00+00:00"));
+        assert_eq!(unix_of("2024-02-29T12:00:00"), Some(1_709_208_000));
+        assert_eq!(unix_of("bad"), None);
     }
 }

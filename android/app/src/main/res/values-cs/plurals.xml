@@ -60,4 +60,10 @@
         <item quantity="many">na %1$d dílu – možná neúplné</item>
         <item quantity="other">na %1$d dílů – možná neúplné</item>
     </plurals>
+    <plurals name="airs_in_days">
+        <item quantity="one">za %1$d den</item>
+        <item quantity="few">za %1$d dny</item>
+        <item quantity="many">za %1$d dne</item>
+        <item quantity="other">za %1$d dní</item>
+    </plurals>
 </resources>
