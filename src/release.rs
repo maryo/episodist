@@ -1190,7 +1190,7 @@ impl Picture {
 
     /// Its stars in halves (2 to 10), from the bit rate over the ideal one: each star's band split
     /// (four stars 0.7 to 0.9: 4 to 0.8, 4.5 from it); at most what its resolution can show
-    /// (1080p and above five, 720p two, lower one).
+    /// (1080p and above five, 720p two and a half, lower one).
     pub fn half_stars(ratio: f64, quality: Option<&str>) -> u8 {
         let half = match ratio {
             r if r < 0.175 => 2,
@@ -1205,7 +1205,7 @@ impl Picture {
         };
         let most = match quality {
             Some("2160p" | "1440p" | "1080p") => 10,
-            Some("720p") => 4,
+            Some("720p") => 5,
             _ => 2,
         };
         half.min(most)
